@@ -1,0 +1,150 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+use laideskla::{config::ConfigDocument, selftest};
+pub(crate) const VERSION_LABEL: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+
+#[cfg(windows)]
+mod win32_host;
+#[cfg(windows)]
+mod win32_shell;
+#[cfg(windows)]
+mod win32_shortcut_review;
+#[cfg(windows)]
+mod win32_system;
+#[cfg(windows)]
+mod windows_ui;
+
+fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        let base = std::env::var_os("TEMP")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let _ = std::fs::write(
+            base.join("LaiDeskLa-rust-panic.txt"),
+            format!("panic: {info}"),
+        );
+    }));
+    if std::env::args().any(|argument| argument.eq_ignore_ascii_case("--selftest")) {
+        match selftest() {
+            Ok(()) => {
+                #[cfg(not(windows))]
+                println!("LaiDeskLa Rust selftest: PASS (25/25)");
+                #[cfg(windows)]
+                write_selftest_log("PASS (25/25)");
+            }
+            Err(error) => {
+                #[cfg(not(windows))]
+                eprintln!("LaiDeskLa Rust selftest: FAIL: {error}");
+                #[cfg(windows)]
+                write_selftest_log(&format!("FAIL: {error}"));
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if std::env::args().any(|argument| argument.eq_ignore_ascii_case("--first-run-probe")) {
+        // Headless first-run check: bootstrap against LAIDESKLA_CONFIG_DIR /
+        // LAIDESKLA_ROOT (or the real defaults) and report what exists.
+        let mut config = ConfigDocument::load_default();
+        let root = config.partition_root_or_default();
+        match config.ensure_first_run(&root) {
+            Ok(created) => {
+                let report = format!(
+                    "PASS root={} created={} fences={}",
+                    root.display(),
+                    created.len(),
+                    config.fences().len()
+                );
+                #[cfg(not(windows))]
+                println!("LaiDeskLa first-run probe: {report}");
+                #[cfg(windows)]
+                write_probe_log("LaiDeskLa-first-run-probe.txt", &report);
+            }
+            Err(error) => {
+                #[cfg(not(windows))]
+                eprintln!("LaiDeskLa first-run probe: FAIL: {error}");
+                #[cfg(windows)]
+                write_probe_log("LaiDeskLa-first-run-probe.txt", &format!("FAIL: {error}"));
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    #[cfg(windows)]
+    {
+        let arguments = std::env::args_os().collect::<Vec<_>>();
+        for (option, log_name) in [
+            ("--icon-probe", "LaiDeskLa-rust-icon-probe.txt"),
+            (
+                "--shellmenu-probe",
+                "LaiDeskLa-rust-shellmenu-probe.txt",
+            ),
+        ] {
+            let Some(index) = arguments.iter().position(|argument| argument == option) else {
+                continue;
+            };
+            let Some(path) = arguments.get(index + 1).map(std::path::PathBuf::from) else {
+                write_probe_log(log_name, &format!("Missing path after {option}"));
+                std::process::exit(2);
+            };
+            let result = if option == "--icon-probe" {
+                win32_shortcut_review::run_icon_probe(&path)
+            } else {
+                windows_ui::run_shellmenu_probe(&path)
+                    .map(|action| format!("Shell menu closed: {action:?}"))
+            };
+            write_probe_log(
+                log_name,
+                &match result {
+                    Ok(report) => format!("PASS: {report}"),
+                    Err(error) => format!("FAIL: {error}"),
+                },
+            );
+            return;
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let instance = match win32_system::acquire_single_instance() {
+            Ok(Some(handle)) => handle,
+            Ok(None) => return,
+            Err(error) => {
+                write_selftest_log(&format!("single-instance error: {error}"));
+                std::process::exit(1);
+            }
+        };
+        let config = ConfigDocument::load_default();
+        let result = windows_ui::run(config);
+        win32_system::release_single_instance(instance);
+        if let Err(error) = result {
+            write_selftest_log(&format!("startup error: {error}"));
+            std::process::exit(1);
+        }
+    }
+    #[cfg(not(windows))]
+    let config = ConfigDocument::load_default();
+    #[cfg(not(windows))]
+    {
+        let workspace = config.workspace_path_or_default();
+        println!("LaiDeskLa 来桌面啦 {VERSION_LABEL}");
+        println!("Windows desktop preview: build and run on Windows");
+        println!("workspace config: {}", workspace.display());
+    }
+}
+
+#[cfg(windows)]
+fn write_selftest_log(message: &str) {
+    write_probe_log("LaiDeskLa-rust-selftest.txt", message);
+}
+
+#[cfg(windows)]
+fn write_probe_log(file_name: &str, message: &str) {
+    let base = std::env::var_os("TEMP")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("TMP").map(std::path::PathBuf::from))
+        .unwrap_or_else(std::env::temp_dir);
+    let _ = std::fs::write(base.join(file_name), message);
+}

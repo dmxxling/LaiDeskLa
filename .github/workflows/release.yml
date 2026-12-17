@@ -1,0 +1,35 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Build
+        run: cargo build -p laideskla --release
+
+      - name: Package
+        shell: pwsh
+        run: Copy-Item target/release/laideskla.exe LaiDeskLa.exe
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: LaiDeskLa ${{ github.ref_name }}
+          body_path: .github/release-notes.md
+          files: LaiDeskLa.exe
