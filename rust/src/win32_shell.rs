@@ -40,8 +40,12 @@ const FOF_NOCONFIRMATION: u32 = 0x10;
 const FOF_NOERRORUI: u32 = 0x400;
 const TPM_RETURNCMD: u32 = 0x100;
 const TPM_RIGHTBUTTON: u32 = 2;
+const CMF_EXPLORE: u32 = 0x0004;
+const CMF_CANRENAME: u32 = 0x0010;
+const CMF_EXTENDEDVERBS: u32 = 0x0100;
 const MF_SEPARATOR: u32 = 0x800;
 const MF_STRING: u32 = 0;
+const WM_NULL: u32 = 0;
 const WM_INITMENUPOPUP: u32 = 0x117;
 const WM_DRAWITEM: u32 = 0x2b;
 const WM_MEASUREITEM: u32 = 0x2c;
@@ -92,8 +96,11 @@ const IID_ICONTEXTMENU3: Guid = Guid::new(
     0x11d0,
     [0x8d, 0x10, 0, 0xa0, 0xc9, 0x0f, 0x27, 0x19],
 );
+const CLSID_SHELL_LINK: Guid = Guid::new(0x00021401, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+const IID_ISHELLLINKW: Guid = Guid::new(0x000214f9, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
 
 const IID_IDROPTARGET: Guid = Guid::new(0x00000122, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+const IID_IDROPSOURCE: Guid = Guid::new(0x00000121, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
 const IID_IUNKNOWN: Guid = Guid::new(0, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
 const IID_IDATAOBJECT: Guid = Guid::new(0x0000010e, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
 #[repr(C)]
@@ -225,6 +232,11 @@ struct ShellFolderVtbl {
         *mut *mut c_void,
     ) -> i32,
 }
+#[repr(C)]
+struct ShellLinkVtbl {
+    u: UnknownVtbl,
+    get_path: unsafe extern "system" fn(*mut c_void, *mut u16, i32, *mut c_void, u32) -> i32,
+}
 
 #[link(name = "shell32")]
 extern "system" {
@@ -265,11 +277,24 @@ extern "system" {
     ) -> u32;
     fn SetForegroundWindow(hwnd: HWND) -> i32;
     fn GetAncestor(hwnd: HWND, flags: u32) -> HWND;
+    fn PostMessageW(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> i32;
+    fn OpenClipboard(hwnd: HWND) -> i32;
+    fn CloseClipboard() -> i32;
+    fn EmptyClipboard() -> i32;
+    fn SetClipboardData(format: u32, handle: *mut c_void) -> *mut c_void;
+    fn GetClipboardData(format: u32) -> *mut c_void;
 }
 #[link(name = "ole32")]
 extern "system" {
     fn OleInitialize(reserved: *mut c_void) -> i32;
     fn OleUninitialize();
+    fn CoCreateInstance(
+        clsid: *const Guid,
+        outer: *mut c_void,
+        context: u32,
+        iid: *const Guid,
+        object: *mut *mut c_void,
+    ) -> i32;
     fn CoTaskMemFree(p: *mut c_void);
     fn RegisterDragDrop(hwnd: HWND, target: *mut c_void) -> i32;
     fn RevokeDragDrop(hwnd: HWND) -> i32;
@@ -282,12 +307,78 @@ extern "system" {
     fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
     fn GlobalLock(h: *mut c_void) -> *mut c_void;
     fn GlobalUnlock(h: *mut c_void) -> i32;
+    fn GlobalFree(h: *mut c_void) -> *mut c_void;
 }
 
 fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     s.as_ref().encode_wide().chain(Some(0)).collect()
 }
+
+/// Returns the location shown for a Shell item in an Explorer-style tooltip.
+/// For shortcut files this is the target's containing folder (or target folder
+/// itself); for all other items it is the item's own path.
+pub fn tooltip_location(path: &Path) -> PathBuf {
+    let fallback = path.to_path_buf();
+    if !path
+        .extension()
+        .is_some_and(|extension| extension.to_string_lossy().eq_ignore_ascii_case("lnk"))
+    {
+        return fallback;
+    }
+
+    unsafe {
+        if com_acquire().is_err() {
+            return fallback;
+        }
+        let location = (|| {
+            let mut link = null_mut();
+            let hr = CoCreateInstance(
+                &CLSID_SHELL_LINK,
+                null_mut(),
+                1,
+                &IID_ISHELLLINKW,
+                &mut link,
+            );
+            if hr < 0 || link.is_null() {
+                return None;
+            }
+            let slot = *(link as *mut *mut ShellLinkVtbl);
+            let mut buffer = vec![0u16; 32_768];
+            let hr = ((*slot).get_path)(
+                link,
+                buffer.as_mut_ptr(),
+                buffer.len() as i32,
+                null_mut(),
+                0,
+            );
+            let result = if hr >= 0 {
+                let length = buffer
+                    .iter()
+                    .position(|unit| *unit == 0)
+                    .unwrap_or(buffer.len());
+                if length == 0 {
+                    None
+                } else {
+                    use std::os::windows::ffi::OsStringExt;
+                    let target = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length]));
+                    if target.is_dir() {
+                        Some(target)
+                    } else {
+                        target.parent().map(|parent| parent.to_path_buf())
+                    }
+                }
+            } else {
+                None
+            };
+            release(link);
+            result
+        })();
+        com_release();
+        location.unwrap_or(fallback)
+    }
+}
+
 fn hr_error(what: &str, hr: i32) -> String {
     format!("{what} failed (HRESULT 0x{:08x})", hr as u32)
 }
@@ -297,42 +388,87 @@ pub enum ShellMenuAction {
     None,
     MoveBack,
     Reveal,
+    DeleteToRecycleBin,
 }
 static MENU: OnceLock<Mutex<Option<MenuPtrs>>> = OnceLock::new();
 unsafe impl Send for MenuPtrs {}
 #[derive(Clone, Copy)]
 struct MenuPtrs(*mut c_void, *mut c_void);
 
-/// Shows the real Shell context menu.  Shell command IDs are allocated in 1..=0x7ffd;
-/// the two application commands use 0x7ffe/0x7fff to avoid collision.
+/// Shows the real Shell context menu. Shell commands use 1..=0x7ffc; application
+/// commands occupy 0x7ffd..=0x7fff to avoid collisions.
 pub fn show_item_context_menu(
     owner: HWND,
     path: &Path,
     screen_x: i32,
     screen_y: i32,
 ) -> Result<ShellMenuAction, String> {
+    show_items_context_menu(owner, &[path.to_path_buf()], screen_x, screen_y)
+}
+
+pub fn show_items_context_menu(
+    owner: HWND,
+    paths: &[PathBuf],
+    screen_x: i32,
+    screen_y: i32,
+) -> Result<ShellMenuAction, String> {
+    if paths.is_empty() {
+        return Ok(ShellMenuAction::None);
+    }
     unsafe {
-        let n = wide(path);
-        let mut pidl = null_mut();
-        let mut attrs = 0;
-        let hr = SHParseDisplayName(n.as_ptr(), null_mut(), &mut pidl, 0, &mut attrs);
-        if hr < 0 || pidl.is_null() {
-            return Err(hr_error("SHParseDisplayName", hr));
-        }
-        let mut folder = null_mut();
-        let mut child = null_mut();
-        let result = (|| {
-            let hr = SHBindToParent(pidl, &IID_ISHELLFOLDER, &mut folder, &mut child);
-            if hr < 0 {
+        let mut folder: *mut c_void = null_mut();
+        let mut pidls = Vec::with_capacity(paths.len());
+        let mut children = Vec::with_capacity(paths.len());
+        for path in paths {
+            let name = wide(path);
+            let mut pidl = null_mut();
+            let mut attrs = 0;
+            let hr = SHParseDisplayName(name.as_ptr(), null_mut(), &mut pidl, 0, &mut attrs);
+            if hr < 0 || pidl.is_null() {
+                for old in pidls {
+                    CoTaskMemFree(old);
+                }
+                if !folder.is_null() {
+                    release(folder);
+                }
+                return Err(hr_error("SHParseDisplayName", hr));
+            }
+            let mut parent = null_mut();
+            let mut child = null_mut();
+            let hr = SHBindToParent(pidl, &IID_ISHELLFOLDER, &mut parent, &mut child);
+            if hr < 0 || parent.is_null() || child.is_null() {
+                CoTaskMemFree(pidl);
+                for old in pidls {
+                    CoTaskMemFree(old);
+                }
+                if !parent.is_null() {
+                    release(parent);
+                }
+                if !folder.is_null() {
+                    release(folder);
+                }
                 return Err(hr_error("SHBindToParent", hr));
             }
-            let mut menu = null_mut();
+            if folder.is_null() {
+                folder = parent;
+            } else {
+                release(parent);
+            }
+            pidls.push(pidl);
+            children.push(child);
+        }
+
+        let mut menu = null_mut();
+        let mut popup = null_mut();
+        let mut menu2 = null_mut();
+        let mut menu3 = null_mut();
+        let result = (|| {
             let slot = *(folder as *mut *mut ShellFolderVtbl);
             let hr = ((*slot).get_ui)(
                 folder,
                 owner,
-                1,
-                &child,
+                children.len() as u32,
+                children.as_ptr(),
                 &IID_ICONTEXTMENU,
                 null_mut(),
                 &mut menu,
@@ -341,25 +477,34 @@ pub fn show_item_context_menu(
                 return Err(hr_error("IShellFolder::GetUIObjectOf", hr));
             }
             let cv = *(menu as *mut *mut ContextMenuVtbl);
-            let popup = CreatePopupMenu();
+            popup = CreatePopupMenu();
             if popup.is_null() {
-                release(menu);
                 return Err("CreatePopupMenu failed".into());
             }
-            let hr = ((*cv).query)(menu, popup, 0, 1, 0x7ffd, 0x0004 | 0x0010);
+            // Request the real Shell menu with rename and extended verbs. The
+            // Win11 Explorer top command strip is Explorer-hosted; this shows
+            // the actual legacy/extended menu for the selected filesystem items.
+            let hr = ((*cv).query)(
+                menu,
+                popup,
+                0,
+                1,
+                0x7ffc,
+                CMF_EXPLORE | CMF_CANRENAME | CMF_EXTENDEDVERBS,
+            );
             if hr < 0 {
-                DestroyMenu(popup);
-                release(menu);
                 return Err(hr_error("IContextMenu::QueryContextMenu", hr));
             }
             let sep = wide("");
             AppendMenuW(popup, MF_SEPARATOR, 0, sep.as_ptr());
+            let delete_text = wide("删除到回收站");
             let move_text = wide("移回桌面");
             let reveal_text = wide("在资源管理器中显示");
+            AppendMenuW(popup, MF_STRING, 0x7ffd, delete_text.as_ptr());
             AppendMenuW(popup, MF_STRING, 0x7ffe, move_text.as_ptr());
             AppendMenuW(popup, MF_STRING, 0x7fff, reveal_text.as_ptr());
-            let menu2 = qi(menu, &IID_ICONTEXTMENU2).unwrap_or(null_mut());
-            let menu3 = qi(menu, &IID_ICONTEXTMENU3).unwrap_or(null_mut());
+            menu2 = qi(menu, &IID_ICONTEXTMENU2).unwrap_or(null_mut());
+            menu3 = qi(menu, &IID_ICONTEXTMENU3).unwrap_or(null_mut());
             let root = GetAncestor(owner, 2);
             if !root.is_null() {
                 SetForegroundWindow(root);
@@ -374,11 +519,12 @@ pub fn show_item_context_menu(
                 owner,
                 null(),
             );
+            PostMessageW(owner, WM_NULL, 0, 0);
             *lock.lock().unwrap() = None;
-            release(menu3);
-            release(menu2);
             let mut action = ShellMenuAction::None;
-            if id == 0x7ffe {
+            if id == 0x7ffd {
+                action = ShellMenuAction::DeleteToRecycleBin;
+            } else if id == 0x7ffe {
                 action = ShellMenuAction::MoveBack;
             } else if id == 0x7fff {
                 action = ShellMenuAction::Reveal;
@@ -396,19 +542,28 @@ pub fn show_item_context_menu(
                 };
                 let invoke = ((*cv).invoke)(menu, &info);
                 if invoke < 0 {
-                    DestroyMenu(popup);
-                    release(menu);
                     return Err(hr_error("IContextMenu::InvokeCommand", invoke));
                 }
             }
-            DestroyMenu(popup);
-            release(menu);
             Ok(action)
         })();
+        *MENU.get_or_init(|| Mutex::new(None)).lock().unwrap() = None;
+        if !menu3.is_null() {
+            release(menu3);
+        }
+        if !menu2.is_null() {
+            release(menu2);
+        }
+        if !popup.is_null() {
+            DestroyMenu(popup);
+        }
+        if !menu.is_null() {
+            release(menu);
+        }
         if !folder.is_null() {
             release(folder);
         }
-        if !pidl.is_null() {
+        for pidl in pidls {
             CoTaskMemFree(pidl);
         }
         result
@@ -460,6 +615,7 @@ struct PointL {
 struct DropTarget {
     vtbl: *const DropTargetVtbl,
     refs: AtomicU32,
+    allowed_effects: AtomicU32,
     callback: unsafe fn(HWND, Vec<PathBuf>, bool, i32, i32),
     hwnd: HWND,
 }
@@ -502,24 +658,33 @@ unsafe extern "system" fn dt_release(this: *mut c_void) -> u32 {
     }
 }
 unsafe extern "system" fn dt_enter(
+    this: *mut c_void,
     _: *mut c_void,
-    _: *mut c_void,
-    _: u32,
+    key: u32,
     _: PointL,
     effect: *mut u32,
 ) -> i32 {
-    *effect = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+    if effect.is_null() {
+        return E_FAIL;
+    }
+    let target = &*(this as *mut DropTarget);
+    let allowed = *effect;
+    target.allowed_effects.store(allowed, Ordering::Release);
+    *effect = choose_drop_effect(allowed, key);
     S_OK
 }
-unsafe extern "system" fn dt_over(_: *mut c_void, key: u32, _: PointL, effect: *mut u32) -> i32 {
-    *effect = if key & MK_CONTROL != 0 {
-        DROPEFFECT_COPY
-    } else {
-        DROPEFFECT_MOVE
-    };
+unsafe extern "system" fn dt_over(this: *mut c_void, key: u32, _: PointL, effect: *mut u32) -> i32 {
+    if effect.is_null() {
+        return E_FAIL;
+    }
+    let target = &*(this as *mut DropTarget);
+    let allowed = target.allowed_effects.load(Ordering::Acquire);
+    *effect = choose_drop_effect(allowed, key);
     S_OK
 }
-unsafe extern "system" fn dt_leave(_: *mut c_void) -> i32 {
+unsafe extern "system" fn dt_leave(this: *mut c_void) -> i32 {
+    let target = &*(this as *mut DropTarget);
+    target.allowed_effects.store(0, Ordering::Release);
     S_OK
 }
 unsafe extern "system" fn dt_drop(
@@ -529,20 +694,40 @@ unsafe extern "system" fn dt_drop(
     pt: PointL,
     effect: *mut u32,
 ) -> i32 {
+    if effect.is_null() {
+        return E_FAIL;
+    }
     let t = &*(this as *mut DropTarget);
+    let allowed = t.allowed_effects.swap(0, Ordering::AcqRel);
+    let chosen = choose_drop_effect(allowed, key);
+    if chosen == 0 {
+        *effect = 0;
+        return S_OK;
+    }
     let paths = read_hdrop(data);
     if paths.is_empty() {
         *effect = 0;
         return S_OK;
     }
-    let copy = key & MK_CONTROL != 0;
-    *effect = if copy {
-        DROPEFFECT_COPY
-    } else {
-        DROPEFFECT_MOVE
-    };
+    let copy = chosen == DROPEFFECT_COPY;
+    *effect = chosen;
     (t.callback)(t.hwnd, paths, copy, pt.x, pt.y);
     S_OK
+}
+fn choose_drop_effect(allowed: u32, key: u32) -> u32 {
+    if key & MK_CONTROL != 0 {
+        if allowed & DROPEFFECT_COPY != 0 {
+            DROPEFFECT_COPY
+        } else {
+            0
+        }
+    } else if allowed & DROPEFFECT_MOVE != 0 {
+        DROPEFFECT_MOVE
+    } else if allowed & DROPEFFECT_COPY != 0 {
+        DROPEFFECT_COPY
+    } else {
+        0
+    }
 }
 static DT_VTBL: DropTargetVtbl = DropTargetVtbl {
     u: UnknownVtbl {
@@ -585,17 +770,118 @@ fn read_hdrop(data: *mut c_void) -> Vec<PathBuf> {
             ReleaseStgMedium(&mut m);
             return vec![];
         }
-        let h = m.u.h_global;
-        let count = DragQueryFileW(h, u32::MAX, null_mut(), 0);
-        let mut out = Vec::with_capacity(count as usize);
-        for i in 0..count {
-            let n = DragQueryFileW(h, i, null_mut(), 0);
-            let mut b = vec![0u16; n as usize + 1];
-            DragQueryFileW(h, i, b.as_mut_ptr(), b.len() as u32);
-            out.push(PathBuf::from(String::from_utf16_lossy(&b[..n as usize])));
-        }
+        let out = read_hdrop_handle(m.u.h_global);
         ReleaseStgMedium(&mut m);
         out
+    }
+}
+
+unsafe fn read_hdrop_handle(handle: *mut c_void) -> Vec<PathBuf> {
+    if handle.is_null() {
+        return vec![];
+    }
+    let count = DragQueryFileW(handle, u32::MAX, null_mut(), 0);
+    let mut out = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let n = DragQueryFileW(handle, i, null_mut(), 0);
+        let mut buffer = vec![0u16; n as usize + 1];
+        DragQueryFileW(handle, i, buffer.as_mut_ptr(), buffer.len() as u32);
+        out.push(PathBuf::from(String::from_utf16_lossy(
+            &buffer[..n as usize],
+        )));
+    }
+    out
+}
+
+/// Reads ordinary files copied or cut in Explorer or another compatible Shell view.
+pub fn read_file_clipboard() -> Result<Option<(Vec<PathBuf>, bool)>, String> {
+    unsafe {
+        if OpenClipboard(null_mut()) == 0 {
+            return Err("OpenClipboard failed".into());
+        }
+        let handle = GetClipboardData(CF_HDROP as u32);
+        if handle.is_null() {
+            CloseClipboard();
+            return Ok(None);
+        }
+        let paths = read_hdrop_handle(handle);
+        let effect_name = wide("Preferred DropEffect");
+        let effect_format = RegisterClipboardFormatW(effect_name.as_ptr());
+        let effect_handle = GetClipboardData(effect_format as u32);
+        let copy = if effect_handle.is_null() {
+            true
+        } else {
+            let value = GlobalLock(effect_handle) as *const u32;
+            if value.is_null() {
+                true
+            } else {
+                let effect = *value;
+                GlobalUnlock(effect_handle);
+                effect & DROPEFFECT_MOVE == 0
+            }
+        };
+        CloseClipboard();
+        if paths.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some((paths, copy)))
+        }
+    }
+}
+
+/// Places a list of filesystem paths on the standard Windows file clipboard.
+pub fn write_file_clipboard(paths: &[PathBuf], copy: bool) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err("no file paths to copy".into());
+    }
+    unsafe {
+        let drop_handle =
+            make_hdrop(paths).ok_or_else(|| "GlobalAlloc for CF_HDROP failed".to_owned())?;
+        let effect_handle = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size_of::<u32>());
+        if effect_handle.is_null() {
+            GlobalFree(drop_handle);
+            return Err("GlobalAlloc for Preferred DropEffect failed".into());
+        }
+        let effect_ptr = GlobalLock(effect_handle) as *mut u32;
+        if effect_ptr.is_null() {
+            GlobalFree(drop_handle);
+            GlobalFree(effect_handle);
+            return Err("GlobalLock for Preferred DropEffect failed".into());
+        }
+        *effect_ptr = if copy {
+            DROPEFFECT_COPY
+        } else {
+            DROPEFFECT_MOVE
+        };
+        GlobalUnlock(effect_handle);
+
+        if OpenClipboard(null_mut()) == 0 {
+            GlobalFree(drop_handle);
+            GlobalFree(effect_handle);
+            return Err("OpenClipboard failed".into());
+        }
+        if EmptyClipboard() == 0 {
+            CloseClipboard();
+            GlobalFree(drop_handle);
+            GlobalFree(effect_handle);
+            return Err("EmptyClipboard failed".into());
+        }
+        let effect_name = wide("Preferred DropEffect");
+        let effect_format = RegisterClipboardFormatW(effect_name.as_ptr());
+        if SetClipboardData(effect_format as u32, effect_handle).is_null() {
+            CloseClipboard();
+            GlobalFree(drop_handle);
+            GlobalFree(effect_handle);
+            return Err("SetClipboardData for Preferred DropEffect failed".into());
+        }
+        if SetClipboardData(CF_HDROP as u32, drop_handle).is_null() {
+            EmptyClipboard();
+            CloseClipboard();
+            GlobalFree(drop_handle);
+            return Err("SetClipboardData for CF_HDROP failed".into());
+        }
+        CloseClipboard();
+        Ok(())
     }
 }
 
@@ -615,6 +901,7 @@ pub fn register_drop_target(hwnd: HWND, callback: DropCallback) -> Result<(), St
         let t = Box::into_raw(Box::new(DropTarget {
             vtbl: &DT_VTBL,
             refs: AtomicU32::new(1),
+            allowed_effects: AtomicU32::new(0),
             callback,
             hwnd,
         }));
@@ -658,7 +945,14 @@ struct DropSource {
     vtbl: *const DropSourceVtbl,
     refs: AtomicU32,
 }
-unsafe extern "system" fn ds_qi(this: *mut c_void, _: *const Guid, out: *mut *mut c_void) -> i32 {
+unsafe extern "system" fn ds_qi(this: *mut c_void, iid: *const Guid, out: *mut *mut c_void) -> i32 {
+    if iid.is_null() || out.is_null() {
+        return E_NOINTERFACE;
+    }
+    if *iid != IID_IUNKNOWN && *iid != IID_IDROPSOURCE {
+        *out = null_mut();
+        return E_NOINTERFACE;
+    }
     *out = this;
     ds_add(this);
     S_OK
@@ -725,6 +1019,7 @@ struct DataObject {
     refs: AtomicU32,
     paths: Vec<PathBuf>,
     preferred: u16,
+    preferred_effect: u32,
 }
 unsafe extern "system" fn do_qi(this: *mut c_void, iid: *const Guid, out: *mut *mut c_void) -> i32 {
     if *iid != IID_IUNKNOWN && *iid != IID_IDATAOBJECT {
@@ -774,7 +1069,11 @@ unsafe extern "system" fn do_get(
             return E_FAIL;
         }
         let p = GlobalLock(h) as *mut u32;
-        *p = DROPEFFECT_MOVE;
+        if p.is_null() {
+            GlobalFree(h);
+            return E_FAIL;
+        }
+        *p = x.preferred_effect;
         GlobalUnlock(h);
         (*m).tymed = TYMED_HGLOBAL;
         (*m).u.h_global = h;
@@ -868,6 +1167,10 @@ fn make_hdrop(paths: &[PathBuf]) -> Option<*mut c_void> {
             return None;
         }
         let q = GlobalLock(h) as *mut u8;
+        if q.is_null() {
+            GlobalFree(h);
+            return None;
+        }
         std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const u8, q, bytes.len() * 2);
         let d = q as *mut DropFiles;
         (*d).p_files = size_of::<DropFiles>() as u32;
@@ -890,6 +1193,7 @@ pub fn start_drag_files(hwnd: HWND, paths: &[PathBuf]) -> Result<u32, String> {
             refs: AtomicU32::new(1),
             paths: paths.to_vec(),
             preferred,
+            preferred_effect: DROPEFFECT_MOVE,
         }));
         let source = Box::into_raw(Box::new(DropSource {
             vtbl: &DS_VTBL,
@@ -914,9 +1218,19 @@ pub fn start_drag_files(hwnd: HWND, paths: &[PathBuf]) -> Result<u32, String> {
 }
 
 pub fn delete_to_recycle_bin(path: &Path) -> io::Result<()> {
+    delete_items_to_recycle_bin(&[path.to_path_buf()])
+}
+
+pub fn delete_items_to_recycle_bin(paths: &[PathBuf]) -> io::Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
     unsafe {
-        let p = wide(path);
-        let mut from = p.clone();
+        let mut from = Vec::new();
+        for path in paths {
+            from.extend(wide(path).into_iter().take_while(|unit| *unit != 0));
+            from.push(0);
+        }
         from.push(0);
         let mut op = ShFileOp {
             hwnd: null_mut(),
@@ -961,5 +1275,30 @@ pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
         } else {
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chooses_only_effects_allowed_by_the_drag_source() {
+        assert_eq!(choose_drop_effect(DROPEFFECT_COPY, 0), DROPEFFECT_COPY);
+        assert_eq!(choose_drop_effect(DROPEFFECT_MOVE, 0), DROPEFFECT_MOVE);
+        assert_eq!(
+            choose_drop_effect(DROPEFFECT_COPY, MK_CONTROL),
+            DROPEFFECT_COPY
+        );
+        assert_eq!(choose_drop_effect(DROPEFFECT_MOVE, MK_CONTROL), 0);
+        assert_eq!(
+            choose_drop_effect(DROPEFFECT_COPY | DROPEFFECT_MOVE, 0),
+            DROPEFFECT_MOVE
+        );
+        assert_eq!(
+            choose_drop_effect(DROPEFFECT_COPY | DROPEFFECT_MOVE, MK_CONTROL),
+            DROPEFFECT_COPY
+        );
+        assert_eq!(choose_drop_effect(0, 0), 0);
     }
 }

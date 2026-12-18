@@ -1,61 +1,100 @@
 #![cfg(windows)]
 
+use crate::bounded_cache::BoundedCache;
 use crate::win32_host;
 use crate::win32_shell;
 use crate::win32_shortcut_review;
 use crate::win32_system;
 use crate::VERSION_LABEL;
 use laideskla::config::{
-    display_entry_name, list_workspace_entries, ConfigDocument, FenceInfo, WorkspaceEntry,
+    display_entry_name, list_workspace_entries, ConfigDocument, FenceDraft, FenceInfo,
+    WorkspaceEntry,
 };
 use laideskla::file_ops;
-use laideskla::layout::DesktopLayout;
+use laideskla::geometry::{GeometryGate, GeometryNotice, GeometrySnapshot};
+use laideskla::layout::{overflow_indices, DesktopLayout};
+use laideskla::messages::{
+    WM_DEFER_EMBED, WM_DEFER_SHELL_RECOVERY, WM_DIRECTORY_CHANGED, WM_MONITOR_UPDATE,
+};
+use laideskla::monitor::bar as monitor_bar;
 use laideskla::partitions::scan_block;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use laideskla::recovery::{
+    classify_taskbar_created, recovery_attempt_allowed, recovery_log_fields, RecoveryTrigger,
+    TaskbarCreatedDisposition, MAX_RECOVERY_ATTEMPTS,
+};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::fs;
 use std::mem::zeroed;
 use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{
+    GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM,
+};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject,
-    DrawTextW, Ellipse, EndPaint, FillRect, GetDC, GetSysColor, GetTextExtentPoint32W,
-    InvalidateRect, ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+    BeginPaint, ClientToScreen, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW,
+    Ellipse, EndPaint, FillRect, GetDC, GetSysColor, GetTextExtentPoint32W, InvalidateRect,
+    ReleaseDC, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
     CLEARTYPE_QUALITY, COLOR_DESKTOP, DEFAULT_CHARSET, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, PAINTSTRUCT,
-    TRANSPARENT,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, PAINTSTRUCT, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::UI::Controls::{
+    InitCommonControlsEx, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, NMTTDISPINFOW, TOOLTIPS_CLASSW,
+    TTF_SUBCLASS, TTM_ADDTOOLW, TTM_DELTOOLW, TTM_SETMAXTIPWIDTH, TTN_GETDISPINFOW, TTS_ALWAYSTIP,
+    TTS_NOPREFIX, TTTOOLINFOW,
+};
 use windows_sys::Win32::UI::HiDpi::{
-    GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F2, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    SetFocus, VK_APPS, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F10, VK_F2, VK_HOME,
+    VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{
-    SHGetFileInfoW, ShellExecuteW, ABN_POSCHANGED, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+    SHGetFileInfoW, SHGetFolderPathW, ShellExecuteW, ABN_POSCHANGED, CSIDL_DESKTOPDIRECTORY,
+    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFP_TYPE_CURRENT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallWindowProcW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, DrawIconEx, GetClientRect, GetCursorPos,
-    GetMessageW, GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, KillTimer, PostMessageW,
-    PostQuitMessage, RegisterClassW, SendMessageW, SetTimer, SetWindowLongPtrW, ShowWindow,
-    TrackPopupMenu, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, DI_NORMAL,
-    ES_AUTOHSCROLL, GWLP_WNDPROC, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SW_HIDE,
-    SW_SHOW, SW_SHOWNA, SW_SHOWNORMAL, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WM_WINDOWPOSCHANGED,
-    WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    DestroyMenu, DestroyWindow, DispatchMessageW, DrawIconEx, GetClassNameW, GetClientRect,
+    GetCursorPos, GetDlgCtrlID, GetDlgItem, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsChild, IsWindow,
+    IsWindowVisible, KillTimer, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage,
+    RegisterClassW, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CS_DBLCLKS,
+    CS_HREDRAW, CS_VREDRAW, DI_NORMAL, ES_AUTOHSCROLL, GWLP_WNDPROC, GWL_EXSTYLE, LBS_HASSTRINGS,
+    LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LWA_ALPHA, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SW_HIDE, SW_SHOW, SW_SHOWNA,
+    SW_SHOWNORMAL, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
+    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DISPLAYCHANGE, WM_DRAWITEM,
+    WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_NOTIFY, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 #[link(name = "user32")]
 unsafe extern "system" {
     fn SetCapture(hwnd: HWND) -> HWND;
     fn ReleaseCapture() -> i32;
+    fn GetKeyState(key: i32) -> i16;
+    fn RegisterHotKey(hwnd: HWND, id: i32, modifiers: u32, key: u32) -> i32;
+    fn UnregisterHotKey(hwnd: HWND, id: i32) -> i32;
+    fn OpenClipboard(hwnd: HWND) -> i32;
+    fn EmptyClipboard() -> i32;
+    fn SetClipboardData(format: u32, data: *mut c_void) -> *mut c_void;
+    fn CloseClipboard() -> i32;
+    fn UpdateWindow(hwnd: HWND) -> i32;
 }
 
 #[repr(C)]
@@ -73,6 +112,10 @@ struct WinSystemTime {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetLocalTime(time: *mut WinSystemTime);
+    fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+    fn GlobalLock(memory: *mut c_void) -> *mut c_void;
+    fn GlobalUnlock(memory: *mut c_void) -> i32;
+    fn GlobalFree(memory: *mut c_void) -> *mut c_void;
     fn CreateFileW(
         path: *const u16,
         access: u32,
@@ -96,6 +139,12 @@ unsafe extern "system" {
     fn CloseHandle(handle: *mut c_void) -> i32;
 }
 
+#[link(name = "wtsapi32")]
+unsafe extern "system" {
+    fn WTSRegisterSessionNotification(hwnd: HWND, flags: u32) -> i32;
+    fn WTSUnRegisterSessionNotification(hwnd: HWND) -> i32;
+}
+
 const BAR_HEIGHT_DIP: i32 = 28;
 const BAR_BG: u32 = 0x0021_241e;
 const BAR_BORDER: u32 = 0x003f_453a;
@@ -104,6 +153,8 @@ const BUTTON_ACTIVE: u32 = 0x0044_4f35;
 const BUTTON_IDLE: u32 = 0x002f_332b;
 const TEXT_MAIN: u32 = 0x00ed_e9e8;
 const TEXT_MUTED: u32 = 0x00a0_a89a;
+/// Accent green (#63d0a3): the bar dot, and monitor values above their threshold.
+const BAR_ACCENT: u32 = 0x00a3_d063;
 // Font alignment with C# v1.4.3 (TopBarWindow.xaml / FolderBox.cs): WPF
 // default family is Segoe UI with Microsoft YaHei UI fallback for CJK,
 // 13 DIP bar text (12 DIP version / box labels), SemiBold for "Desktop"
@@ -118,9 +169,14 @@ const FONT_FACE: &str = "Segoe UI";
 const FONT_SYMBOL_FACE: &str = "Segoe UI Symbol";
 const FONT_NORMAL: i32 = 400;
 const FONT_SEMIBOLD: i32 = 600;
+const FONT_BOLD: i32 = 700;
 const FONT_BAR_DIP: i32 = 13;
 const FONT_SMALL_DIP: i32 = 12;
-static FONT_CACHE: OnceLock<Mutex<HashMap<(u32, i32, i32, bool), usize>>> = OnceLock::new();
+const FONT_MONITOR_DIP: i32 = 14;
+const FONT_MONITOR_ARROW_DIP: i32 = 18;
+/// `(dpi, size DIP, weight, symbol face)` → cached `HFONT`.
+type FontKey = (u32, i32, i32, bool);
+static FONT_CACHE: OnceLock<Mutex<HashMap<FontKey, usize>>> = OnceLock::new();
 unsafe fn ui_font(dpi: u32, size_dip: i32, weight: i32) -> HFONT {
     ui_font_face(dpi, size_dip, weight, false)
 }
@@ -153,10 +209,39 @@ unsafe fn ui_font_face(dpi: u32, size_dip: i32, weight: i32, symbol: bool) -> HF
 }
 const TIMER_REFRESH: usize = 1;
 const TIMER_DEBOUNCE: usize = 2;
-const WM_DIRECTORY_CHANGED: u32 = 0x8000 + 31;
-const WM_DEFER_EMBED: u32 = 0x8000 + 32;
+const TIMER_RECONFIGURE: usize = 4;
+const TIMER_FULLSCREEN: usize = 5;
+const WM_DEVICECHANGE_MESSAGE: u32 = 0x0219;
+const WM_POWERBROADCAST_MESSAGE: u32 = 0x0218;
+const WM_WTSSESSION_CHANGE_MESSAGE: u32 = 0x02b1;
+const WM_DPICHANGED_MESSAGE: u32 = 0x02e0;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+const PBT_APMRESUMECRITICAL: usize = 0x0006;
+const WTS_SESSION_LOCK: usize = 0x0007;
+const WTS_SESSION_UNLOCK: usize = 0x0008;
+const DBT_DEVICEARRIVAL: usize = 0x8000;
+const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
+const WM_CONTEXTMENU: u32 = 0x007b;
+const MK_SHIFT: usize = 0x0004;
+const MK_CONTROL: usize = 0x0008;
 const CLASS_BAR: &str = "LaiDeskLaRustTopBarV22";
 const CLASS_BOX: &str = "LaiDeskLaRustFenceBoxV22";
+const CLASS_SETTINGS: &str = "LaiDeskLaRustSettingsV25";
+const CLASS_SEARCH: &str = "LaiDeskLaRustSearchV26";
+const CLASS_OVERFLOW: &str = "LaiDeskLaRustOverflowV27";
+const GLOBAL_SEARCH_HOTKEY_ID: i32 = 0x7f26;
+const SEARCH_EDIT_ID: usize = 3001;
+const SEARCH_LIST_ID: usize = 3002;
+const OVERFLOW_LIST_ID: usize = 3101;
+const SEARCH_REFRESH_TIMER: usize = 3;
+const EN_CHANGE: usize = 0x0300;
+const LBN_DBLCLK: usize = 2;
+const LB_RESETCONTENT: u32 = 0x0184;
+const LB_ADDSTRING: u32 = 0x0180;
+const LB_SETCURSEL: u32 = 0x0186;
+const LB_GETCURSEL: u32 = 0x0188;
+const EM_SETSEL: u32 = 0x00b1;
 // Top-bar layout (DIP), mirroring C# v1.4.3 TopBarWindow.xaml:
 // [dot Desktop][2][3][4]   [shortcut review]      version [search] [work] date/time
 const BAR_BTN_X: i32 = 95;
@@ -168,13 +253,36 @@ const BAR_SEARCH_W: i32 = 210;
 // 82 DIP fit the bitmap font; real 13 DIP text + lock needs ~90.
 const BAR_WORK_W: i32 = 90;
 const BAR_CLOCK_W: i32 = 138;
-fn bar_dip_width(screen_width: i32, dpi: u32) -> i32 { screen_width * 96 / dpi as i32 }
-fn bar_clock_x(screen_width: i32, dpi: u32) -> i32 { bar_dip_width(screen_width, dpi) - 12 - BAR_CLOCK_W }
-fn bar_work_x(screen_width: i32, dpi: u32) -> i32 { bar_clock_x(screen_width, dpi) - 8 - BAR_WORK_W }
-fn bar_search_x(screen_width: i32, dpi: u32) -> i32 { bar_work_x(screen_width, dpi) - 8 - BAR_SEARCH_W }
+// Monitor line (scheme A): right-aligned in the middle column, ending 8 DIP before the
+// version slot (which starts 48 DIP left of the search box) and starting 8 DIP after
+// the shortcut-review button. Never taller than the existing 28 DIP bar.
+const BAR_MONITOR_GAP_DIP: i32 = 8;
+fn bar_dip_width(screen_width: i32, dpi: u32) -> i32 {
+    screen_width * 96 / dpi as i32
+}
+fn bar_clock_x(screen_width: i32, dpi: u32) -> i32 {
+    bar_dip_width(screen_width, dpi) - 12 - BAR_CLOCK_W
+}
+fn bar_work_x(screen_width: i32, dpi: u32) -> i32 {
+    bar_clock_x(screen_width, dpi) - 8 - BAR_WORK_W
+}
+fn bar_search_x(screen_width: i32, dpi: u32) -> i32 {
+    bar_work_x(screen_width, dpi) - 8 - BAR_SEARCH_W
+}
+/// Right edge of the monitor line: the version label keeps its 48 DIP slot.
+fn bar_monitor_right(screen_width: i32, dpi: u32) -> i32 {
+    bar_search_x(screen_width, dpi) - 48 - BAR_MONITOR_GAP_DIP
+}
+/// Left limit of the monitor line: just right of the shortcut-review button.
+fn bar_monitor_left(_screen_width: i32, _dpi: u32) -> i32 {
+    BAR_REVIEW_X + BAR_REVIEW_W + BAR_MONITOR_GAP_DIP
+}
 fn bar_block_at(x: i32, screen_width: i32, dpi: u32) -> u8 {
     if x >= scale(bar_work_x(screen_width, dpi), dpi)
-        && x < scale(bar_work_x(screen_width, dpi) + BAR_WORK_W, dpi) { return 5; }
+        && x < scale(bar_work_x(screen_width, dpi) + BAR_WORK_W, dpi)
+    {
+        return 5;
+    }
     if x >= scale(BAR_BTN_X, dpi) && x < scale(BAR_BTN_X + 3 * BAR_BTN_STEP, dpi) {
         return (2 + (x - scale(BAR_BTN_X, dpi)) / scale(BAR_BTN_STEP, dpi)) as u8;
     }
@@ -184,11 +292,53 @@ fn bar_block_at(x: i32, screen_width: i32, dpi: u32) -> u8 {
 #[derive(Clone)]
 struct BoxState {
     hwnd: HWND,
+    tooltip_hwnd: HWND,
+    tooltip_tool_ids: Vec<usize>,
+    tooltip_text: Vec<u16>,
     fence: FenceInfo,
     entries: Vec<WorkspaceEntry>,
+    /// Keyboard focus item; it remains separate from the multi-selection set.
     selected: Option<usize>,
+    selection: HashSet<usize>,
+    selection_anchor: Option<usize>,
     signature: u64,
 }
+struct CachedIcon(usize);
+
+impl Drop for CachedIcon {
+    fn drop(&mut self) {
+        unsafe { DestroyIcon(self.0 as _) };
+    }
+}
+
+struct DirectoryWatcher {
+    handle: *mut c_void,
+    thread: Option<JoinHandle<()>>,
+    stopping: Arc<AtomicBool>,
+}
+
+unsafe impl Send for DirectoryWatcher {}
+
+impl Drop for DirectoryWatcher {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        unsafe {
+            if !self.handle.is_null() {
+                CancelIoEx(self.handle, null_mut());
+            }
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        unsafe {
+            if !self.handle.is_null() {
+                CloseHandle(self.handle);
+                self.handle = null_mut();
+            }
+        }
+    }
+}
+
 struct AppState {
     config: ConfigDocument,
     root: PathBuf,
@@ -202,22 +352,62 @@ struct AppState {
     bar_height: i32,
     dpi: u32,
     layout: DesktopLayout,
-    icon_cache: HashMap<String, usize>,
+    icon_cache: BoundedCache<Arc<CachedIcon>>,
     icon_loading: HashSet<String>,
     missing_since: HashMap<u8, Instant>,
-    watcher_handle: *mut c_void,
+    watcher: Option<DirectoryWatcher>,
     shutting_down: bool,
     drag: Option<(u8, usize)>,
     drop_target: Option<(u8, usize, usize)>,
     search: String,
     search_hwnd: HWND,
+    search_popup_hwnd: HWND,
+    search_popup_edit: HWND,
+    search_popup_list: HWND,
+    search_results: Vec<SearchResult>,
+    search_previous_foreground: HWND,
+    search_hotkey_registered: bool,
+    overflow_popup_hwnd: HWND,
+    overflow_list_hwnd: HWND,
+    overflow_items: Vec<PathBuf>,
+    settings_hwnd: HWND,
+    /// Background sampling thread; `None` when the monitor line is switched off.
+    monitor: Option<laideskla::monitor::MonitorThread>,
+    tray_registered: bool,
+    shell_recovery_pending: bool,
+    /// Bounded retries for a deferred Explorer recovery, so a shell that
+    /// refuses the tray/AppBar cannot turn into a once-per-second log loop.
+    shell_recovery_attempts: u32,
+    /// The `DefView` the boxes were attached to when the recovery trigger
+    /// arrived; logged as `old-defview` on every recovery pass.
+    shell_recovery_old_defview: HWND,
+    /// Last applied primary-screen geometry; gates duplicate notifications and
+    /// recognises the echoes our own AppBar rebuild produces.
+    geometry: GeometryGate,
+    session_notifications: bool,
+    fullscreen_hidden: bool,
+    foreground_hwnd: HWND,
+}
+#[derive(Clone)]
+struct SearchResult {
+    path: PathBuf,
+    display: String,
+    rank: u8,
+    label: String,
 }
 // All access occurs on the UI thread (the mutex only makes callback access explicit).
 // HWND is a raw Win32 handle and does not carry Rust thread-safety markers.
 unsafe impl Send for AppState {}
 static STATE: OnceLock<Mutex<AppState>> = OnceLock::new();
 static SEARCH_OLD_PROC: OnceLock<isize> = OnceLock::new();
+static SEARCH_POPUP_EDIT_OLD_PROC: OnceLock<isize> = OnceLock::new();
+static SEARCH_POPUP_LIST_OLD_PROC: OnceLock<isize> = OnceLock::new();
+static OVERFLOW_LIST_OLD_PROC: OnceLock<isize> = OnceLock::new();
 static SEARCH_BRUSH: OnceLock<usize> = OnceLock::new();
+static SEARCH_POPUP_BRUSH: OnceLock<usize> = OnceLock::new();
+static TASKBAR_CREATED_MESSAGE: OnceLock<u32> = OnceLock::new();
+static SETTINGS_PAGE: AtomicUsize = AtomicUsize::new(0);
+static SETTINGS_BLOCK: AtomicUsize = AtomicUsize::new(2);
 fn state() -> &'static Mutex<AppState> {
     STATE.get().expect("window state initialized")
 }
@@ -228,25 +418,36 @@ pub fn run(mut config: ConfigDocument) -> Result<(), String> {
     }
     let dpi = unsafe { GetDpiForSystem() }.max(96);
     let width = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800);
+    let screen_height =
+        unsafe { GetSystemMetrics(windows_sys::Win32::UI::WindowsAndMessaging::SM_CYSCREEN) }
+            .max(600);
     let bottom = work_area_bottom(width);
     let bar_height = scale(BAR_HEIGHT_DIP, dpi);
     let root = config.partition_root_or_default();
+    if let Some(issue) = config.load_issue() {
+        log_error(&format!("config load failed: {issue}"));
+    }
+    let config_path = config
+        .load_path()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "<unavailable>".to_owned());
+    log_error(&format!("startup: config path={config_path}"));
+    log_error(&format!("startup: primary DPI={dpi}"));
+    log_error(&format!("startup: primary screen={width}x{screen_height}"));
     match config.ensure_first_run(&root) {
         Ok(created) if !created.is_empty() => {
-            log_error(&format!("first run: created {} default partition(s) under {}", created.len(), root.display()));
+            log_error(&format!(
+                "first run: created {} default partition(s) under {}",
+                created.len(),
+                root.display()
+            ));
         }
         Ok(_) => {}
         Err(error) => log_error(&format!("first run bootstrap failed: {error}")),
     }
-    let config_source = config
-        .source()
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|| "<unavailable>".to_owned());
     log_error(&format!(
-        "startup: config={config_source} root={} dpi={dpi} screen={}x{} bar_height={bar_height}",
-        root.display(),
-        width,
-        bottom
+        "startup: root={} work-area-bottom={bottom} bar-height={bar_height}",
+        root.display()
     ));
     let callback = unsafe { win32_host::register_appbar_message()? };
     let mut boxes = HashMap::new();
@@ -287,8 +488,13 @@ pub fn run(mut config: ConfigDocument) -> Result<(), String> {
                 block,
                 BoxState {
                     hwnd: null_mut(),
+                    tooltip_hwnd: null_mut(),
+                    tooltip_tool_ids: Vec::new(),
+                    tooltip_text: vec![0; 4096],
                     entries: list_workspace_entries(&fence.path),
                     selected: None,
+                    selection: HashSet::new(),
+                    selection_anchor: None,
                     signature: 0,
                     fence,
                 },
@@ -321,15 +527,34 @@ pub fn run(mut config: ConfigDocument) -> Result<(), String> {
             bar_height,
             dpi,
             layout,
-            icon_cache: HashMap::new(),
+            icon_cache: BoundedCache::new(),
             icon_loading: HashSet::new(),
             missing_since: HashMap::new(),
-            watcher_handle: null_mut(),
+            watcher: None,
             shutting_down: false,
             drag: None,
             drop_target: None,
             search: String::new(),
             search_hwnd: null_mut(),
+            search_popup_hwnd: null_mut(),
+            search_popup_edit: null_mut(),
+            search_popup_list: null_mut(),
+            search_results: Vec::new(),
+            search_previous_foreground: null_mut(),
+            search_hotkey_registered: false,
+            overflow_popup_hwnd: null_mut(),
+            overflow_list_hwnd: null_mut(),
+            overflow_items: Vec::new(),
+            settings_hwnd: null_mut(),
+            monitor: None,
+            tray_registered: false,
+            shell_recovery_pending: false,
+            shell_recovery_attempts: 0,
+            shell_recovery_old_defview: null_mut(),
+            geometry: GeometryGate::new(),
+            session_notifications: false,
+            fullscreen_hidden: false,
+            foreground_hwnd: null_mut(),
         }))
         .map_err(|_| "window state was already initialized".to_owned())?;
     unsafe { message_loop() }
@@ -391,12 +616,23 @@ unsafe extern "system" fn shellmenu_probe_proc(
 
 unsafe fn message_loop() -> Result<(), String> {
     log_error("stage: message_loop entry");
+    let taskbar_message = match win32_host::register_taskbar_created_message() {
+        Ok(message) => message,
+        Err(error) => {
+            log_error(&error);
+            0
+        }
+    };
+    let _ = TASKBAR_CREATED_MESSAGE.set(taskbar_message);
     let instance = GetModuleHandleW(null());
     if instance.is_null() {
         return Err("GetModuleHandleW failed".into());
     }
     register_class(instance, CLASS_BAR, Some(topbar_proc))?;
     register_class(instance, CLASS_BOX, Some(box_proc))?;
+    register_class(instance, CLASS_SETTINGS, Some(settings_proc))?;
+    register_class(instance, CLASS_SEARCH, Some(search_popup_proc))?;
+    register_class(instance, CLASS_OVERFLOW, Some(overflow_popup_proc))?;
     let bar = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
         wide(CLASS_BAR).as_ptr(),
@@ -418,9 +654,14 @@ unsafe fn message_loop() -> Result<(), String> {
     {
         state().lock().unwrap().bar_hwnd = bar;
     }
+    let session_notifications = WTSRegisterSessionNotification(bar, 0) != 0;
+    state().lock().unwrap().session_notifications = session_notifications;
+    if !session_notifications {
+        log_error("WTSRegisterSessionNotification failed; lock/unlock notifications unavailable");
+    }
     let root = state().lock().unwrap().root.clone();
     match start_directory_watcher(&root, bar) {
-        Ok(handle) => state().lock().unwrap().watcher_handle = handle,
+        Ok(watcher) => state().lock().unwrap().watcher = Some(watcher),
         Err(error) => log_error(&format!("directory watcher: {error}")),
     }
     let (width, height, callback, show_bar) = {
@@ -442,7 +683,10 @@ unsafe fn message_loop() -> Result<(), String> {
         );
     }
     log_error("stage: watcher done");
-    let (dpi, screen_width) = { let s = state().lock().unwrap(); (s.dpi, s.screen_width) };
+    let (dpi, screen_width) = {
+        let s = state().lock().unwrap();
+        (s.dpi, s.screen_width)
+    };
     let edit = CreateWindowExW(
         0,
         wide("EDIT").as_ptr(),
@@ -493,6 +737,15 @@ unsafe fn message_loop() -> Result<(), String> {
     if show_bar {
         win32_host::register_appbar(bar, width, height, callback)?;
         state().lock().unwrap().appbar_registered = true;
+        let snapshot = current_geometry(bar);
+        state()
+            .lock()
+            .unwrap()
+            .geometry
+            .note_applied(snapshot, Instant::now());
+    } else {
+        let snapshot = current_geometry(bar);
+        state().lock().unwrap().geometry.note_layout(snapshot);
     }
     log_error("stage: after appbar");
     let embedded = ensure_embedded(true)?;
@@ -507,7 +760,45 @@ unsafe fn message_loop() -> Result<(), String> {
     }
     log_error("stage: tray");
     win32_system::add_tray_icon(bar)?;
+    state().lock().unwrap().tray_registered = true;
+    if let Err(error) = reconfigure_search_hotkey() {
+        log_error(&format!("global search hotkey unavailable: {error}"));
+        if let Err(balloon_error) = win32_system::show_tray_error(bar, "全局搜索热键不可用", &error)
+        {
+            log_error(&format!(
+                "search hotkey conflict balloon failed: {balloon_error}"
+            ));
+        }
+    }
+    let (config_load_issue, corrupt_backup) = {
+        let s = state().lock().unwrap();
+        (
+            s.config.load_issue().map(str::to_owned),
+            s.config
+                .corrupt_backup()
+                .map(|path| path.display().to_string()),
+        )
+    };
+    if let Some(issue) = config_load_issue {
+        let (title, message) = match corrupt_backup {
+            Some(backup) => (
+                "配置已备份并重建",
+                format!(
+                    "旧配置文件损坏，已备份为：\n{backup}\n并以默认配置重建，设置现在可以正常保存。\n{issue}"
+                ),
+            ),
+            None => (
+                "配置加载失败",
+                format!("配置文件加载失败，原文件未覆盖。\n{issue}"),
+            ),
+        };
+        if let Err(error) = win32_system::show_tray_error(bar, title, &message) {
+            log_error(&format!("tray config-error balloon failed: {error}"));
+        }
+    }
+    start_monitor();
     SetTimer(bar, TIMER_REFRESH, 1000, None);
+    SetTimer(bar, TIMER_FULLSCREEN, 250, None);
     log_error("stage: message loop");
     let mut msg: MSG = zeroed();
     while GetMessageW(&mut msg, null_mut_hwnd(), 0, 0) > 0 {
@@ -564,6 +855,15 @@ unsafe fn create_box_for_block(instance: HINSTANCE, block: u8) -> Result<(), Str
         b.hwnd = hwnd;
         !b.fence.hidden
     };
+    match create_box_tooltip(hwnd, instance) {
+        Ok(tooltip_hwnd) => {
+            if let Some(b) = state().lock().unwrap().boxes.get_mut(&block) {
+                b.tooltip_hwnd = tooltip_hwnd;
+            }
+            sync_box_tooltips(block);
+        }
+        Err(error) => log_error(&format!("block {block} tooltip: {error}")),
+    }
     ShowWindow(hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
     log_error(&format!(
         "box window: block {block} hwnd={hwnd:p} visible={visible}"
@@ -574,46 +874,572 @@ unsafe fn create_box_for_block(instance: HINSTANCE, block: u8) -> Result<(), Str
     Ok(())
 }
 
+unsafe fn create_box_tooltip(hwnd: HWND, instance: HINSTANCE) -> Result<HWND, String> {
+    static CONTROLS_READY: OnceLock<bool> = OnceLock::new();
+    let initialized = CONTROLS_READY.get_or_init(|| {
+        let controls = INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_WIN95_CLASSES,
+        };
+        unsafe { InitCommonControlsEx(&controls) != 0 }
+    });
+    if !initialized {
+        return Err("InitCommonControlsEx failed".into());
+    }
+    let tooltip = CreateWindowExW(
+        WS_EX_TOPMOST,
+        TOOLTIPS_CLASSW,
+        wide("").as_ptr(),
+        WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+        0,
+        0,
+        0,
+        0,
+        hwnd,
+        null_mut(),
+        instance,
+        null(),
+    );
+    if tooltip.is_null() {
+        return Err("tooltip control creation failed".into());
+    }
+    let dpi = state().lock().unwrap().dpi;
+    SendMessageW(tooltip, TTM_SETMAXTIPWIDTH, 0, scale(520, dpi) as LPARAM);
+    Ok(tooltip)
+}
+
+/// Register callback-backed tools only for occupied visible icon cells.
+unsafe fn sync_box_tooltips(block: u8) {
+    let (hwnd, current_tooltip) = {
+        let s = state().lock().unwrap();
+        let Some(b) = s.boxes.get(&block) else {
+            return;
+        };
+        (b.hwnd, b.tooltip_hwnd)
+    };
+    if hwnd.is_null() || IsWindow(hwnd) == 0 {
+        return;
+    }
+    let tooltip = if current_tooltip.is_null() || IsWindow(current_tooltip) == 0 {
+        if let Some(b) = state().lock().unwrap().boxes.get_mut(&block) {
+            b.tooltip_hwnd = null_mut();
+            b.tooltip_tool_ids.clear();
+        }
+        match create_box_tooltip(hwnd, GetModuleHandleW(null())) {
+            Ok(tooltip) => {
+                if let Some(b) = state().lock().unwrap().boxes.get_mut(&block) {
+                    if b.hwnd == hwnd {
+                        b.tooltip_hwnd = tooltip;
+                    }
+                }
+                tooltip
+            }
+            Err(error) => {
+                log_error(&format!("block {block} tooltip recreation: {error}"));
+                return;
+            }
+        }
+    } else {
+        current_tooltip
+    };
+    let (old_ids, entries, positions, layout, dpi) = {
+        let s = state().lock().unwrap();
+        let Some(b) = s.boxes.get(&block) else {
+            return;
+        };
+        (
+            b.tooltip_tool_ids.clone(),
+            b.entries.clone(),
+            b.fence.item_positions.clone(),
+            s.layout,
+            s.dpi,
+        )
+    };
+    if tooltip.is_null() {
+        return;
+    }
+    for id in old_ids {
+        let tool = TTTOOLINFOW {
+            cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+            hwnd,
+            uId: id,
+            ..Default::default()
+        };
+        SendMessageW(
+            tooltip,
+            TTM_DELTOOLW,
+            0,
+            &tool as *const TTTOOLINFOW as LPARAM,
+        );
+    }
+
+    let columns = layout.columns(block);
+    let rows = layout.visible_rows(block, dpi);
+    let cells = assigned_cells(&entries, &positions, columns);
+    let mut ids = Vec::new();
+    for (index, &(column, row)) in cells.iter().enumerate() {
+        if row >= rows {
+            continue;
+        }
+        let top = layout.grid_top_padding_px(dpi) + row as i32 * layout.cell_height_px;
+        let tool = TTTOOLINFOW {
+            cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+            uFlags: TTF_SUBCLASS,
+            hwnd,
+            uId: index + 1,
+            rect: RECT {
+                left: column as i32 * layout.cell_width_px,
+                top,
+                right: (column as i32 + 1) * layout.cell_width_px,
+                bottom: top + layout.cell_height_px,
+            },
+            lpszText: (-1isize) as *mut u16,
+            ..Default::default()
+        };
+        if SendMessageW(
+            tooltip,
+            TTM_ADDTOOLW,
+            0,
+            &tool as *const TTTOOLINFOW as LPARAM,
+        ) != 0
+        {
+            ids.push(index + 1);
+        }
+    }
+    if let Some(b) = state().lock().unwrap().boxes.get_mut(&block) {
+        if b.hwnd == hwnd && b.tooltip_hwnd == tooltip {
+            b.tooltip_tool_ids = ids;
+        }
+    }
+}
+
+unsafe fn box_tooltip_notification(hwnd: HWND, block: u8, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if lp == 0 {
+        return DefWindowProcW(hwnd, WM_NOTIFY, wp, lp);
+    }
+    let notification = lp as *mut NMTTDISPINFOW;
+    if (*notification).hdr.code != TTN_GETDISPINFOW {
+        return DefWindowProcW(hwnd, WM_NOTIFY, wp, lp);
+    }
+    let text_pointer = {
+        let mut s = state().lock().unwrap();
+        let Some(b) = s.boxes.get_mut(&block) else {
+            return 0;
+        };
+        if (*notification).hdr.hwndFrom != b.tooltip_hwnd {
+            return DefWindowProcW(hwnd, WM_NOTIFY, wp, lp);
+        }
+        let Some(entry) = (*notification)
+            .hdr
+            .idFrom
+            .checked_sub(1)
+            .and_then(|index| b.entries.get(index))
+        else {
+            return 0;
+        };
+        let name = display_entry_name(&entry.name);
+        let item_path = b.fence.path.join(&entry.name);
+        let location = win32_shell::tooltip_location(&item_path);
+        let text: Vec<u16> = format!("位置: {name} ({})", location.display())
+            .encode_utf16()
+            .collect();
+        let length = text.len().min(b.tooltip_text.len().saturating_sub(1));
+        b.tooltip_text.fill(0);
+        b.tooltip_text[..length].copy_from_slice(&text[..length]);
+        b.tooltip_text.as_mut_ptr()
+    };
+    (*notification).lpszText = text_pointer;
+    0
+}
+
 unsafe fn ensure_embedded(force: bool) -> Result<bool, String> {
     let def = win32_host::find_def_view();
-    if def.is_null() {
+    if def.is_null() || IsWindow(def) == 0 {
+        state().lock().unwrap().defview_hwnd = null_mut();
         return Ok(false);
     }
-    let old = {
-        let s = state().lock().unwrap();
-        s.defview_hwnd
+    let (old, windows) = {
+        let mut s = state().lock().unwrap();
+        let old = s.defview_hwnd;
+        let layout = s.layout;
+        let mut windows = Vec::new();
+        for (&block, box_state) in &mut s.boxes {
+            if !box_state.hwnd.is_null() && IsWindow(box_state.hwnd) == 0 {
+                box_state.hwnd = null_mut();
+                box_state.tooltip_hwnd = null_mut();
+                box_state.tooltip_tool_ids.clear();
+            }
+            if !box_state.hwnd.is_null() {
+                windows.push((block, box_state.hwnd, layout.rect(block).unwrap()));
+            }
+        }
+        (old, windows)
     };
-    let _ = force;
-    let _ = old;
-    // Always re-embed: Explorer raises SysListView32 above the boxes after
-    // startup/refresh, so HWND_TOP must be reasserted every refresh tick
-    // (C# ZoneOverlay does the same topmost check).
-    for block in 2..=5 {
-        let Some((hwnd, rect)) = ({
-            let s = state().lock().unwrap();
-            s.boxes
-                .get(&block)
-                .filter(|b| !b.hwnd.is_null())
-                .map(|b| (b.hwnd, s.layout.rect(block).unwrap()))
-        }) else {
-            continue;
-        };
-        win32_host::embed_in_def_view(hwnd, def, rect.left, rect.top, rect.width(), rect.height())?;
+    let def_changed = old != def;
+    for (block, hwnd, rect) in windows {
+        let needs_embed = force || def_changed || !win32_host::is_child_of_def_view(hwnd, def);
+        if needs_embed {
+            win32_host::embed_in_def_view(
+                hwnd,
+                def,
+                rect.left,
+                rect.top,
+                rect.width(),
+                rect.height(),
+            )
+            .map_err(|error| format!("embed block {block}: {error}"))?;
+        }
     }
     state().lock().unwrap().defview_hwnd = def;
     Ok(true)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GeometryTrigger {
+    /// Recompute and re-layout only when the geometry actually changed (or the
+    /// AppBar should be registered but is not).
+    Changed,
+    /// Explorer restarted: its AppBar registration is gone even when the
+    /// numbers are identical, so rebuild unconditionally once.
+    ShellRecovery,
+}
+
+/// Reads the primary-screen geometry the layout depends on. Pure read: no
+/// window, AppBar or state is touched.
+fn current_geometry(hwnd: HWND) -> GeometrySnapshot {
+    let width = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800);
+    let screen_height =
+        unsafe { GetSystemMetrics(windows_sys::Win32::UI::WindowsAndMessaging::SM_CYSCREEN) }
+            .max(600);
+    let dpi = unsafe {
+        if hwnd.is_null() {
+            GetDpiForSystem()
+        } else {
+            GetDpiForWindow(hwnd)
+        }
+    }
+    .max(96);
+    GeometrySnapshot::new(
+        width,
+        screen_height,
+        dpi,
+        scale(BAR_HEIGHT_DIP, dpi),
+        work_area_bottom(width),
+    )
+}
+
+unsafe fn reconfigure_primary_geometry(
+    hwnd: HWND,
+    trigger: GeometryTrigger,
+) -> Result<bool, String> {
+    let snapshot = current_geometry(hwnd);
+    let width = snapshot.screen_width;
+    let screen_height = snapshot.screen_height;
+    let dpi = snapshot.dpi;
+    let height = snapshot.bar_height;
+    let bottom = snapshot.work_bottom;
+    let (old_width, old_height, registered, show_bar, hidden, callback) = {
+        let s = state().lock().unwrap();
+        (
+            s.screen_width,
+            s.bar_height,
+            s.appbar_registered,
+            s.config.show_topbar(),
+            s.fullscreen_hidden,
+            s.appbar_callback,
+        )
+    };
+    let rebuild = trigger == GeometryTrigger::ShellRecovery;
+    if trigger == GeometryTrigger::Changed {
+        let s = state().lock().unwrap();
+        let registration_current = registered == show_bar;
+        if !s.geometry.needs_apply(snapshot) && registration_current {
+            // Equal geometry and the AppBar already matches the config: do not
+            // rebuild it, do not recover, do not even log. This equality gate
+            // is what stops the v2.9.0 self-trigger loop.
+            return Ok(false);
+        }
+    }
+    {
+        let mut s = state().lock().unwrap();
+        s.screen_width = width;
+        s.work_bottom = bottom;
+        s.dpi = dpi;
+        s.bar_height = height;
+        s.layout = DesktopLayout::primary(width, if show_bar { height } else { 0 }, bottom, dpi);
+        // AppBar positioning can synchronously send WM_WINDOWPOSCHANGED; keep
+        // the callback from notifying a registration while it is being rebuilt.
+        s.appbar_registered = false;
+    }
+
+    if rebuild && registered && !hwnd.is_null() {
+        win32_host::remove_appbar(hwnd, old_width, old_height, callback);
+    }
+    let appbar_result = if hwnd.is_null() {
+        Err("status-bar window is not available for AppBar recovery".to_owned())
+    } else if show_bar {
+        if rebuild || !registered {
+            win32_host::register_appbar(hwnd, width, height, callback)
+        } else {
+            win32_host::position_appbar(hwnd, width, height, callback)
+        }
+    } else {
+        if registered {
+            win32_host::remove_appbar(hwnd, old_width, old_height, callback);
+        }
+        Ok(())
+    };
+    let appbar_registered = show_bar && appbar_result.is_ok();
+    if let Err(error) = &appbar_result {
+        log_error(&format!("AppBar reconfiguration: {error}"));
+    }
+    state().lock().unwrap().appbar_registered = appbar_registered;
+    if rebuild && show_bar {
+        appbar_result?;
+    }
+
+    if !hwnd.is_null() {
+        ShowWindow(
+            hwnd,
+            if show_bar && !hidden {
+                SW_SHOWNA
+            } else {
+                SW_HIDE
+            },
+        );
+    }
+    let edit = state().lock().unwrap().search_hwnd;
+    if !edit.is_null() {
+        SetWindowPos(
+            edit,
+            null_mut(),
+            scale(bar_search_x(width, dpi), dpi),
+            scale(2, dpi),
+            scale(BAR_SEARCH_W, dpi),
+            scale(22, dpi),
+            0x0014, // SWP_NOZORDER | SWP_NOACTIVATE
+        );
+        SendMessageW(
+            edit,
+            0x0030,
+            ui_font(dpi, FONT_BAR_DIP, FONT_NORMAL) as usize,
+            1,
+        );
+        let left = scale(24, dpi) as isize;
+        let right = scale(6, dpi) as isize;
+        SendMessageW(edit, 0x00d3, 0x0001 | 0x0002, left | (right << 16));
+        InvalidateRect(edit, null(), 0);
+    }
+    refresh_all();
+    for block in 2..=5 {
+        sync_box_tooltips(block);
+    }
+    let _ = ensure_embedded(true)?;
+    if !hwnd.is_null() {
+        InvalidateRect(hwnd, null(), 0);
+    }
+    // Arm the echo window *after* the rebuild, so the display/work-area
+    // notifications it produced are recognised as self-triggered.
+    let (echoes, snapshot_changed) = {
+        let mut s = state().lock().unwrap();
+        let before = s.geometry.applied();
+        s.geometry.note_applied(snapshot, Instant::now());
+        (s.geometry.self_triggered_count(), before != Some(snapshot))
+    };
+    log_error(&format!(
+        "primary geometry updated: {width}x{screen_height}, dpi={dpi}, work-area-bottom={bottom}, trigger={trigger:?}, appbar-recreated={rebuild}, numbers-changed={snapshot_changed}, self-triggered-echoes={echoes}"
+    ));
+    Ok(true)
+}
+
+/// Returns a window handle as an unsigned value plus its current `IsWindow`
+/// state, for the recovery diagnostic log.
+unsafe fn defview_log_state(hwnd: HWND) -> (usize, bool) {
+    (hwnd as usize, !hwnd.is_null() && IsWindow(hwnd) != 0)
+}
+
+unsafe fn schedule_reconfiguration(hwnd: HWND) {
+    KillTimer(hwnd, TIMER_RECONFIGURE);
+    SetTimer(hwnd, TIMER_RECONFIGURE, 350, None);
+}
+
+/// Retries a deferred Explorer recovery more slowly than a display change, so
+/// a shell that is not ready yet does not produce a 350 ms log storm.
+unsafe fn schedule_recovery_retry(hwnd: HWND) {
+    KillTimer(hwnd, TIMER_RECONFIGURE);
+    SetTimer(hwnd, TIMER_RECONFIGURE, 1000, None);
+}
+
+unsafe fn recover_after_shell_restart(hwnd: HWND, source: RecoveryTrigger) {
+    let (stored_defview, attempts) = {
+        let mut s = state().lock().unwrap();
+        s.shell_recovery_pending = true;
+        s.shell_recovery_attempts = s.shell_recovery_attempts.saturating_add(1);
+        (s.shell_recovery_old_defview, s.shell_recovery_attempts)
+    };
+    let current_defview = win32_host::find_def_view();
+    let (old_handle, old_alive) = defview_log_state(stored_defview);
+    let (current_handle, current_alive) = defview_log_state(current_defview);
+    let fields = recovery_log_fields(source, old_handle, old_alive, current_handle, current_alive);
+    log_error(&format!(
+        "Explorer restart recovery pass {attempts}: {fields}"
+    ));
+    if !recovery_attempt_allowed(attempts) {
+        let mut s = state().lock().unwrap();
+        s.shell_recovery_pending = false;
+        s.shell_recovery_attempts = 0;
+        s.shell_recovery_old_defview = null_mut();
+        log_error(&format!(
+            "Explorer restart recovery gave up after {MAX_RECOVERY_ATTEMPTS} attempts: {fields}; the shell will refresh on the next TaskbarCreated or display event"
+        ));
+        return;
+    }
+    if current_defview.is_null() {
+        schedule_recovery_retry(hwnd);
+        return;
+    }
+    // The first pass after `TaskbarCreated` has to re-register the AppBar;
+    // a retry caused by a deferred re-embed must not keep tearing the AppBar
+    // down again (that would rebuild once per retry tick).
+    let geometry_trigger = {
+        let s = state().lock().unwrap();
+        if s.appbar_registered {
+            GeometryTrigger::Changed
+        } else {
+            GeometryTrigger::ShellRecovery
+        }
+    };
+    if let Err(error) = reconfigure_primary_geometry(hwnd, geometry_trigger) {
+        log_error(&format!(
+            "Explorer restart recovery deferred: {error}; {fields}"
+        ));
+        schedule_recovery_retry(hwnd);
+        return;
+    }
+    if let Err(error) = ensure_embedded(true) {
+        log_error(&format!(
+            "Explorer desktop-view re-embed deferred: {error}; {fields}"
+        ));
+        schedule_recovery_retry(hwnd);
+        return;
+    }
+    win32_system::remove_tray_icon(hwnd);
+    match win32_system::add_tray_icon(hwnd) {
+        Ok(()) => state().lock().unwrap().tray_registered = true,
+        Err(error) => {
+            state().lock().unwrap().tray_registered = false;
+            log_error(&format!(
+                "Explorer tray-icon recovery deferred: {error}; {fields}"
+            ));
+            schedule_recovery_retry(hwnd);
+            return;
+        }
+    }
+    {
+        let mut s = state().lock().unwrap();
+        s.shell_recovery_pending = false;
+        s.shell_recovery_attempts = 0;
+        s.shell_recovery_old_defview = null_mut();
+    }
+    log_error(&format!(
+        "Explorer restart recovery completed: {fields}; partitions, AppBar and tray icon refreshed"
+    ));
+}
+
+unsafe fn check_fullscreen_and_shell_layer(hwnd: HWND) {
+    let foreground = GetForegroundWindow();
+    let (last_foreground, width, height, show_bar, current_fullscreen, own_windows) = {
+        let s = state().lock().unwrap();
+        let own_windows = std::iter::once(s.bar_hwnd)
+            .chain(s.boxes.values().map(|box_state| box_state.hwnd))
+            .chain([s.search_hwnd, s.search_popup_hwnd, s.settings_hwnd])
+            .collect::<Vec<_>>();
+        (
+            s.foreground_hwnd,
+            s.screen_width,
+            GetSystemMetrics(windows_sys::Win32::UI::WindowsAndMessaging::SM_CYSCREEN),
+            s.config.show_topbar(),
+            s.fullscreen_hidden,
+            own_windows,
+        )
+    };
+    let foreground_changed = foreground != last_foreground;
+    let is_own_window = own_windows.iter().any(|&window| {
+        !window.is_null() && (foreground == window || IsChild(window, foreground) != 0)
+    });
+    let is_shell_desktop = is_shell_desktop_window(foreground);
+    let mut fullscreen = false;
+    if !foreground.is_null() && !is_own_window && !is_shell_desktop {
+        let mut rect: RECT = zeroed();
+        if GetWindowRect(foreground, &mut rect) != 0 {
+            fullscreen =
+                rect.left <= 0 && rect.top <= 0 && rect.right >= width && rect.bottom >= height;
+        }
+    }
+    let transition = fullscreen != current_fullscreen;
+    {
+        let mut s = state().lock().unwrap();
+        s.foreground_hwnd = foreground;
+        s.fullscreen_hidden = fullscreen;
+    }
+    if transition && show_bar {
+        ShowWindow(hwnd, if fullscreen { SW_HIDE } else { SW_SHOWNA });
+    }
+    if foreground_changed || transition {
+        if (transition && !fullscreen) || (foreground_changed && is_shell_desktop) {
+            if let Err(error) = ensure_embedded(true) {
+                log_error(&format!("foreground-change embed refresh: {error}"));
+            }
+        }
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
+
+unsafe fn is_shell_desktop_window(hwnd: HWND) -> bool {
+    let mut class_name = [0u16; 256];
+    let length = GetClassNameW(hwnd, class_name.as_mut_ptr(), class_name.len() as i32);
+    if length <= 0 {
+        return false;
+    }
+    matches!(
+        String::from_utf16_lossy(&class_name[..length as usize]).as_str(),
+        "Progman"
+            | "WorkerW"
+            | "SHELLDLL_DefView"
+            | "SysListView32"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "MultitaskingViewFrame"
+            | "TaskView"
+    )
+}
+
 unsafe fn refresh_all() {
+    {
+        let mut s = state().lock().unwrap();
+        for box_state in s.boxes.values_mut() {
+            if !box_state.hwnd.is_null() && IsWindow(box_state.hwnd) == 0 {
+                box_state.hwnd = null_mut();
+                box_state.tooltip_hwnd = null_mut();
+                box_state.tooltip_tool_ids.clear();
+            }
+        }
+    }
     let (root, old_bottom, dpi, width) = {
         let s = state().lock().unwrap();
         (s.root.clone(), s.work_bottom, s.dpi, s.screen_width)
     };
     let bottom = work_area_bottom(width);
-    if bottom != old_bottom {
+    let layout_changed = bottom != old_bottom;
+    if layout_changed {
         let mut s = state().lock().unwrap();
         s.work_bottom = bottom;
-        s.layout = DesktopLayout::primary(width, s.bar_height, bottom, dpi);
+        let bar_offset = if s.config.show_topbar() {
+            s.bar_height
+        } else {
+            0
+        };
+        s.layout = DesktopLayout::primary(width, bar_offset, bottom, dpi);
     }
     for block in 2..=5 {
         let mut parts = match scan_block(&root, block) {
@@ -680,7 +1506,7 @@ unsafe fn refresh_all() {
         let Some(part) = part else {
             continue;
         };
-        let (create_window, config_changed) = {
+        let (create_window, config_changed, tooltips_changed) = {
             let mut s = state().lock().unwrap();
             s.missing_since.remove(&block);
             let columns = s.layout.columns(block);
@@ -690,8 +1516,12 @@ unsafe fn refresh_all() {
                 let binding_changed = b.fence.sub != part.id.sub
                     || b.fence.path != part.path
                     || b.fence.title != part.title;
+                let mut tooltips_changed = binding_changed || layout_changed;
                 if b.fence.sub != part.id.sub {
                     b.fence.item_positions = positions;
+                    b.selected = None;
+                    b.selection.clear();
+                    b.selection_anchor = None;
                 }
                 b.fence.sub = part.id.sub;
                 b.fence.path = part.path.clone();
@@ -700,14 +1530,31 @@ unsafe fn refresh_all() {
                 sort_entries_by_positions(&mut entries, &b.fence.item_positions, columns);
                 let signature = entry_signature(&entries);
                 if signature != b.signature || entries != b.entries {
+                    tooltips_changed = true;
+                    let selected_names: HashSet<String> = b
+                        .selection
+                        .iter()
+                        .filter_map(|&i| b.entries.get(i).map(|entry| entry.name.clone()))
+                        .collect();
                     let selected_name = b
                         .selected
                         .and_then(|i| b.entries.get(i))
                         .map(|entry| entry.name.clone());
+                    let anchor_name = b
+                        .selection_anchor
+                        .and_then(|i| b.entries.get(i))
+                        .map(|entry| entry.name.clone());
                     b.entries = entries;
-                    b.selected = selected_name.and_then(|name| {
-                        b.entries.iter().position(|entry| entry.name == name)
-                    });
+                    b.selected = selected_name
+                        .and_then(|name| b.entries.iter().position(|entry| entry.name == name));
+                    b.selection = b
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, entry)| selected_names.contains(&entry.name).then_some(i))
+                        .collect();
+                    b.selection_anchor = anchor_name
+                        .and_then(|name| b.entries.iter().position(|entry| entry.name == name));
                     b.signature = signature;
                     if !b.hwnd.is_null() {
                         InvalidateRect(b.hwnd, null(), 0);
@@ -716,7 +1563,7 @@ unsafe fn refresh_all() {
                 if binding_changed {
                     changed_fence = Some(b.fence.clone());
                 }
-                (b.hwnd.is_null(), binding_changed)
+                (b.hwnd.is_null(), binding_changed, tooltips_changed)
             } else {
                 let fence = FenceInfo {
                     block,
@@ -735,13 +1582,18 @@ unsafe fn refresh_all() {
                     block,
                     BoxState {
                         hwnd: null_mut(),
+                        tooltip_hwnd: null_mut(),
+                        tooltip_tool_ids: Vec::new(),
+                        tooltip_text: vec![0; 4096],
                         fence,
                         entries,
                         selected: None,
+                        selection: HashSet::new(),
+                        selection_anchor: None,
                         signature,
                     },
                 );
-                (true, true)
+                (true, true, true)
             };
             if let Some(fence) = changed_fence {
                 s.config.update_fence(
@@ -765,6 +1617,8 @@ unsafe fn refresh_all() {
             if let Err(error) = create_box_for_block(instance, block) {
                 log_error(&error);
             }
+        } else if tooltips_changed {
+            sync_box_tooltips(block);
         }
     }
     let (bar, edit) = {
@@ -783,7 +1637,7 @@ unsafe fn refresh_all() {
 unsafe fn start_directory_watcher(
     root: &std::path::Path,
     owner: HWND,
-) -> Result<*mut c_void, String> {
+) -> Result<DirectoryWatcher, String> {
     let path = root
         .as_os_str()
         .encode_wide()
@@ -794,8 +1648,8 @@ unsafe fn start_directory_watcher(
         0x0001,                   // FILE_LIST_DIRECTORY
         0x0001 | 0x0002 | 0x0004, // share read/write/delete
         null_mut(),
-        3,           // OPEN_EXISTING
-        0x0200_0000, // FILE_FLAG_BACKUP_SEMANTICS
+        3,                         // OPEN_EXISTING
+        0x0200_0000 | 0x4000_0000, // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED
         null_mut(),
     );
     if handle.is_null() || handle as isize == -1 {
@@ -804,33 +1658,78 @@ unsafe fn start_directory_watcher(
             root.display()
         ));
     }
+    let event = CreateEventW(null(), 1, 0, null());
+    if event.is_null() {
+        CloseHandle(handle);
+        return Err("could not create the directory watcher event".into());
+    }
     let handle_value = handle as usize;
     let owner_value = owner as usize;
-    std::thread::spawn(move || {
-        let directory = handle_value as *mut c_void;
-        let window = owner_value as HWND;
-        let mut buffer = [0u8; 16 * 1024];
-        loop {
-            let mut bytes = 0u32;
-            let result = ReadDirectoryChangesW(
-                directory,
-                buffer.as_mut_ptr() as *mut c_void,
-                buffer.len() as u32,
-                1,
-                0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0010 | 0x0100,
-                &mut bytes,
-                null_mut(),
-                None,
-            );
-            if result == 0 {
-                break;
+    let event_value = event as usize;
+    let stopping = Arc::new(AtomicBool::new(false));
+    let worker_stopping = Arc::clone(&stopping);
+    let thread = std::thread::Builder::new()
+        .name("LaiDeskLa directory watcher".into())
+        .spawn(move || {
+            let directory = handle_value as *mut c_void;
+            let window = owner_value as HWND;
+            let event = event_value as *mut c_void;
+            let mut buffer = [0u8; 16 * 1024];
+            loop {
+                if worker_stopping.load(Ordering::SeqCst) {
+                    break;
+                }
+                let _ = ResetEvent(event);
+                let mut overlapped: OVERLAPPED = zeroed();
+                overlapped.hEvent = event;
+                let started = ReadDirectoryChangesW(
+                    directory,
+                    buffer.as_mut_ptr() as *mut c_void,
+                    buffer.len() as u32,
+                    1,
+                    0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0010 | 0x0100,
+                    null_mut(),
+                    &mut overlapped as *mut OVERLAPPED as *mut c_void,
+                    None,
+                );
+                if started == 0 && GetLastError() != 997 {
+                    let error = std::io::Error::last_os_error();
+                    if !worker_stopping.load(Ordering::SeqCst) {
+                        log_error(&format!("directory watcher stopped: {error}"));
+                    }
+                    break;
+                }
+                if WaitForSingleObject(event, u32::MAX) != 0 {
+                    if !worker_stopping.load(Ordering::SeqCst) {
+                        log_error("directory watcher event wait failed");
+                    }
+                    break;
+                }
+                let mut bytes = 0u32;
+                if GetOverlappedResult(directory, &overlapped, &mut bytes, 0) == 0 {
+                    let error = std::io::Error::last_os_error();
+                    if worker_stopping.load(Ordering::SeqCst) || error.raw_os_error() == Some(995) {
+                        break;
+                    }
+                    log_error(&format!("directory watcher completion failed: {error}"));
+                    break;
+                }
+                if bytes > 0 {
+                    PostMessageW(window, WM_DIRECTORY_CHANGED, 0, 0);
+                }
             }
-            if bytes > 0 {
-                PostMessageW(window, WM_DIRECTORY_CHANGED, 0, 0);
-            }
-        }
-    });
-    Ok(handle)
+            CloseHandle(event);
+        })
+        .map_err(|error| {
+            CloseHandle(event);
+            CloseHandle(handle);
+            format!("could not start directory watcher thread: {error}")
+        })?;
+    Ok(DirectoryWatcher {
+        handle,
+        thread: Some(thread),
+        stopping,
+    })
 }
 
 unsafe fn register_class(
@@ -861,11 +1760,97 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     if let Some(result) = win32_shell::handle_menu_message(msg, wp, lp) {
         return result as LRESULT;
     }
+    if TASKBAR_CREATED_MESSAGE.get().copied() == Some(msg) && msg != 0 {
+        // `TaskbarCreated` can also arrive while our own AppBar registration
+        // settles. A genuine Explorer restart destroys the desktop view the
+        // boxes are embedded in, so the stored DefView handle tells the two
+        // apart. Anything arriving during an in-flight recovery is coalesced.
+        let snapshot = current_geometry(hwnd);
+        let current_defview = win32_host::find_def_view();
+        let (pending, registered, stored_defview, geometry_matches) = {
+            let s = state().lock().unwrap();
+            (
+                s.shell_recovery_pending,
+                s.appbar_registered,
+                s.defview_hwnd,
+                s.geometry.applied() == Some(snapshot),
+            )
+        };
+        let (old_handle, old_alive) = defview_log_state(stored_defview);
+        let (current_handle, current_alive) = defview_log_state(current_defview);
+        let defview_intact = old_alive && current_defview == stored_defview;
+        let fields = recovery_log_fields(
+            RecoveryTrigger::TaskbarCreated,
+            old_handle,
+            old_alive,
+            current_handle,
+            current_alive,
+        );
+        match classify_taskbar_created(pending, registered, geometry_matches, defview_intact) {
+            TaskbarCreatedDisposition::Coalesce => {
+                log_error(&format!(
+                    "TaskbarCreated during an in-flight shell recovery: coalesced; {fields}"
+                ));
+                return 0;
+            }
+            TaskbarCreatedDisposition::IgnoreEcho => {
+                log_error(&format!(
+                    "ignored TaskbarCreated echo produced by our own AppBar rebuild: {fields}"
+                ));
+                return 0;
+            }
+            TaskbarCreatedDisposition::Recover => {}
+        }
+        log_error(&format!(
+            "TaskbarCreated accepted as Explorer restart: {fields}; appbar-registered={registered}; geometry-matches={geometry_matches}"
+        ));
+        {
+            let mut s = state().lock().unwrap();
+            s.appbar_registered = false;
+            s.tray_registered = false;
+            s.defview_hwnd = null_mut();
+            s.shell_recovery_old_defview = stored_defview;
+            s.shell_recovery_pending = true;
+            s.shell_recovery_attempts = 0;
+        }
+        PostMessageW(hwnd, WM_DEFER_SHELL_RECOVERY, 0, 0);
+        return 0;
+    }
+    if msg == win32_system::WAKE_MESSAGE {
+        let show_bar = {
+            let s = state().lock().unwrap();
+            s.config.show_topbar() && !s.fullscreen_hidden
+        };
+        if show_bar {
+            ShowWindow(hwnd, SW_SHOWNA);
+        }
+        refresh_all();
+        if let Err(error) = ensure_embedded(true) {
+            log_error(&format!("duplicate-start wake refresh: {error}"));
+        }
+        return 0;
+    }
     let callback = state().lock().unwrap().appbar_callback;
     if msg == win32_system::TRAY_MESSAGE {
-        let dividers_shown = state().lock().unwrap().config.show_dividers();
-        match win32_system::tray_action(hwnd, lp as u32, dividers_shown) {
+        let (dividers_shown, monitor_shown, watchdog_enabled) = {
+            let s = state().lock().unwrap();
+            (
+                s.config.show_dividers(),
+                s.config.show_monitor(),
+                s.config.watchdog_enabled(),
+            )
+        };
+        match win32_system::tray_action(
+            hwnd,
+            lp as u32,
+            dividers_shown,
+            monitor_shown,
+            watchdog_enabled,
+        ) {
             win32_system::TrayAction::ToggleBar => toggle_bar(hwnd),
+            win32_system::TrayAction::ToggleMonitor => {
+                set_monitor_enabled(!monitor_shown);
+            }
             win32_system::TrayAction::ToggleDividers => {
                 let boxes = {
                     let mut s = state().lock().unwrap();
@@ -889,6 +1874,23 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     log_error(&e);
                 }
             }
+            win32_system::TrayAction::ToggleWatchdog => {
+                let enabled = {
+                    let mut s = state().lock().unwrap();
+                    let enabled = !s.config.watchdog_enabled();
+                    s.config.set_watchdog_enabled(enabled);
+                    if let Err(error) = s.config.save() {
+                        log_error(&format!("config save after toggling watchdog: {error}"));
+                    }
+                    enabled
+                };
+                if enabled {
+                    if let Err(error) = win32_system::spawn_watchdog_guardian(std::process::id()) {
+                        log_error(&format!("watchdog guardian startup failed: {error}"));
+                    }
+                }
+            }
+            win32_system::TrayAction::OpenSettings => show_settings(hwnd),
             win32_system::TrayAction::Exit => {
                 DestroyWindow(hwnd);
             }
@@ -900,14 +1902,40 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         // Explorer delivers this via SendMessage, possibly reentrantly from
         // inside SHAppBarMessage/SetWindowPos. Embedding inline re-enters
         // window creation/positioning and the state mutex; defer to the loop.
-        PostMessageW(hwnd, WM_DEFER_EMBED, 0, 0);
+        let snapshot = current_geometry(hwnd);
+        let (registered, notice) = {
+            let mut s = state().lock().unwrap();
+            let registered = s.appbar_registered;
+            (
+                registered,
+                s.geometry.classify(snapshot, registered, Instant::now()),
+            )
+        };
+        if !registered {
+            // Mid-rebuild (or bar hidden): our own AppBar code already
+            // repositions everything; re-entering here caused the loop.
+            return 0;
+        }
+        if notice.needs_work() {
+            schedule_reconfiguration(hwnd);
+        } else if !notice.is_self_triggered() {
+            PostMessageW(hwnd, WM_DEFER_EMBED, 0, 0);
+        }
         return 0;
     }
     if msg == WM_DEFER_EMBED {
         let _ = ensure_embedded(true);
         return 0;
     }
+    if msg == WM_DEFER_SHELL_RECOVERY {
+        recover_after_shell_restart(hwnd, RecoveryTrigger::TaskbarCreated);
+        return 0;
+    }
     match msg {
+        WM_HOTKEY if wp as i32 == GLOBAL_SEARCH_HOTKEY_ID => {
+            show_search_popup(hwnd, "");
+            0
+        }
         WM_CTLCOLOREDIT => {
             let dc = wp as HDC;
             SetTextColor(dc, TEXT_MAIN);
@@ -945,11 +1973,12 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             0
         }
         WM_RBUTTONUP => {
-            bar_menu(
-                hwnd,
-                (lp as u32 & 0xffff) as i16 as i32,
-                ((lp as u32 >> 16) & 0xffff) as i16 as i32,
-            );
+            let x = (lp as u32 & 0xffff) as i16 as i32;
+            if x >= 0 && x < scale(BAR_BTN_X - 8, state().lock().unwrap().dpi) {
+                show_settings(hwnd);
+            } else {
+                bar_menu(hwnd, x, ((lp as u32 >> 16) & 0xffff) as i16 as i32);
+            }
             0
         }
         WM_DIRECTORY_CHANGED => {
@@ -966,8 +1995,63 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             refresh_all();
             0
         }
+        WM_TIMER if wp == TIMER_FULLSCREEN => {
+            check_fullscreen_and_shell_layer(hwnd);
+            0
+        }
+        WM_TIMER if wp == TIMER_RECONFIGURE => {
+            KillTimer(hwnd, TIMER_RECONFIGURE);
+            let shell_pending = state().lock().unwrap().shell_recovery_pending;
+            if shell_pending {
+                // Only a real TaskbarCreated sets this flag; the timer merely
+                // retries an already-deferred recovery.
+                recover_after_shell_restart(hwnd, RecoveryTrigger::RetryTimer);
+            } else if let Err(error) = reconfigure_primary_geometry(hwnd, GeometryTrigger::Changed)
+            {
+                log_error(&format!("display/session reconfiguration: {error}"));
+            }
+            0
+        }
+        // The sampler only says "a new snapshot is ready"; the paint reads it.
+        WM_MONITOR_UPDATE => {
+            if !state().lock().unwrap().shutting_down {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
-            refresh_all();
+            // Same numbers inside the post-rebuild window are our own AppBar
+            // echo: swallow them instead of scheduling another rebuild.
+            let snapshot = current_geometry(hwnd);
+            let notice = {
+                let mut s = state().lock().unwrap();
+                let registered = s.appbar_registered;
+                s.geometry.classify(snapshot, registered, Instant::now())
+            };
+            if notice == GeometryNotice::Apply {
+                schedule_reconfiguration(hwnd);
+            }
+            0
+        }
+        WM_POWERBROADCAST_MESSAGE
+            if matches!(
+                wp,
+                PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMECRITICAL
+            ) =>
+        {
+            schedule_reconfiguration(hwnd);
+            1
+        }
+        WM_WTSSESSION_CHANGE_MESSAGE if matches!(wp, WTS_SESSION_LOCK | WTS_SESSION_UNLOCK) => {
+            schedule_reconfiguration(hwnd);
+            0
+        }
+        WM_DEVICECHANGE_MESSAGE if matches!(wp, DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE) => {
+            schedule_reconfiguration(hwnd);
+            1
+        }
+        WM_DPICHANGED_MESSAGE => {
+            schedule_reconfiguration(hwnd);
             0
         }
         WM_WINDOWPOSCHANGED => {
@@ -987,15 +2071,35 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_DESTROY => {
             KillTimer(hwnd, TIMER_REFRESH);
             KillTimer(hwnd, TIMER_DEBOUNCE);
+            KillTimer(hwnd, TIMER_RECONFIGURE);
+            KillTimer(hwnd, TIMER_FULLSCREEN);
+            let _ = UnregisterHotKey(hwnd, GLOBAL_SEARCH_HOTKEY_ID);
             win32_system::remove_tray_icon(hwnd);
-            let (registered, width, height, callback, children, icons, watcher) = {
+            let (
+                registered,
+                width,
+                height,
+                callback,
+                children,
+                icons,
+                watcher,
+                session_notifications,
+                monitor,
+                settings,
+                search_popup,
+            ) = {
                 let mut s = state().lock().unwrap();
                 s.shutting_down = true;
                 let children = s.boxes.values().map(|b| b.hwnd).collect::<Vec<_>>();
-                let icons = s.icon_cache.values().copied().collect::<Vec<_>>();
-                s.icon_cache.clear();
-                let watcher = s.watcher_handle;
-                s.watcher_handle = null_mut();
+                let icons = s.icon_cache.clear();
+                let monitor = s.monitor.take();
+                let settings = s.settings_hwnd;
+                s.settings_hwnd = null_mut();
+                let search_popup = s.search_popup_hwnd;
+                s.search_popup_hwnd = null_mut();
+                let watcher = s.watcher.take();
+                let session_notifications = s.session_notifications;
+                s.session_notifications = false;
                 let registered = s.appbar_registered;
                 s.appbar_registered = false;
                 (
@@ -1006,23 +2110,34 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     children,
                     icons,
                     watcher,
+                    session_notifications,
+                    monitor,
+                    settings,
+                    search_popup,
                 )
             };
-            if !watcher.is_null() {
-                CancelIoEx(watcher, null_mut());
-                CloseHandle(watcher);
+            // Joins the sampling thread: PDH query and nvmlShutdown before process exit.
+            drop(monitor);
+            if session_notifications {
+                WTSUnRegisterSessionNotification(hwnd);
             }
+            // DirectoryWatcher::drop cancels the pending read and joins its worker.
+            drop(watcher);
             if registered {
                 win32_host::remove_appbar(hwnd, width, height, callback);
+            }
+            if !settings.is_null() {
+                DestroyWindow(settings);
+            }
+            if !search_popup.is_null() {
+                DestroyWindow(search_popup);
             }
             for child in children {
                 if !child.is_null() {
                     DestroyWindow(child);
                 }
             }
-            for icon in icons {
-                DestroyIcon(icon as _);
-            }
+            drop(icons);
             PostQuitMessage(0);
             0
         }
@@ -1045,7 +2160,11 @@ unsafe extern "system" fn search_edit_proc(
             s.search = String::from_utf16_lossy(&buf[..len as usize]);
             s.bar_hwnd
         };
-        show_search_results(owner);
+        let query = {
+            let s = state().lock().unwrap();
+            s.search.clone()
+        };
+        show_search_popup(owner, &query);
         return 0;
     }
     if msg == WM_PAINT {
@@ -1110,6 +2229,421 @@ unsafe extern "system" fn search_edit_proc(
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
+unsafe extern "system" fn search_popup_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CREATE => {
+            let dpi = state().lock().unwrap().dpi;
+            let edit = CreateWindowExW(
+                WS_EX_CLIENTEDGE,
+                wide("EDIT").as_ptr(),
+                wide("").as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+                scale(18, dpi),
+                scale(16, dpi),
+                scale(584, dpi),
+                scale(32, dpi),
+                hwnd,
+                SEARCH_EDIT_ID as *mut c_void,
+                GetModuleHandleW(null()),
+                null(),
+            );
+            let list = CreateWindowExW(
+                WS_EX_CLIENTEDGE,
+                wide("LISTBOX").as_ptr(),
+                wide("").as_ptr(),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_TABSTOP
+                    | WS_VSCROLL
+                    | LBS_NOTIFY as u32
+                    | LBS_HASSTRINGS as u32
+                    | LBS_NOINTEGRALHEIGHT as u32,
+                scale(18, dpi),
+                scale(58, dpi),
+                scale(584, dpi),
+                scale(350, dpi),
+                hwnd,
+                SEARCH_LIST_ID as *mut c_void,
+                GetModuleHandleW(null()),
+                null(),
+            );
+            if !edit.is_null() {
+                let old = SetWindowLongPtrW(
+                    edit,
+                    GWLP_WNDPROC,
+                    search_popup_edit_proc as *const () as usize as isize,
+                );
+                if old != 0 {
+                    let _ = SEARCH_POPUP_EDIT_OLD_PROC.set(old);
+                }
+                SendMessageW(
+                    edit,
+                    0x1501,
+                    1,
+                    wide("输入名称、拼音或路径").as_ptr() as LPARAM,
+                );
+                SendMessageW(
+                    edit,
+                    0x0030,
+                    ui_font(dpi, FONT_BAR_DIP, FONT_NORMAL) as usize,
+                    1,
+                );
+            }
+            if !list.is_null() {
+                let old = SetWindowLongPtrW(
+                    list,
+                    GWLP_WNDPROC,
+                    search_popup_list_proc as *const () as usize as isize,
+                );
+                if old != 0 {
+                    let _ = SEARCH_POPUP_LIST_OLD_PROC.set(old);
+                }
+                SendMessageW(
+                    list,
+                    0x0030,
+                    ui_font(dpi, FONT_BAR_DIP, FONT_NORMAL) as usize,
+                    1,
+                );
+            }
+            let mut s = state().lock().unwrap();
+            s.search_popup_edit = edit;
+            s.search_popup_list = list;
+            0
+        }
+        WM_SIZE => {
+            let (edit, list, dpi) = {
+                let s = state().lock().unwrap();
+                (s.search_popup_edit, s.search_popup_list, s.dpi)
+            };
+            let mut client: RECT = zeroed();
+            GetClientRect(hwnd, &mut client);
+            if !edit.is_null() {
+                MoveWindow(
+                    edit,
+                    scale(18, dpi),
+                    scale(16, dpi),
+                    (client.right - scale(36, dpi)).max(scale(100, dpi)),
+                    scale(32, dpi),
+                    1,
+                );
+            }
+            if !list.is_null() {
+                MoveWindow(
+                    list,
+                    scale(18, dpi),
+                    scale(58, dpi),
+                    (client.right - scale(36, dpi)).max(scale(100, dpi)),
+                    (client.bottom - scale(74, dpi)).max(scale(80, dpi)),
+                    1,
+                );
+            }
+            0
+        }
+        WM_COMMAND => {
+            let id = wp & 0xffff;
+            let notify = (wp >> 16) & 0xffff;
+            if id == SEARCH_EDIT_ID && notify == EN_CHANGE {
+                SetTimer(hwnd, SEARCH_REFRESH_TIMER, 120, None);
+                return 0;
+            }
+            if id == SEARCH_LIST_ID && notify == LBN_DBLCLK {
+                open_selected_search_result(hwnd);
+                return 0;
+            }
+            0
+        }
+        WM_TIMER if wp == SEARCH_REFRESH_TIMER => {
+            KillTimer(hwnd, SEARCH_REFRESH_TIMER);
+            refresh_search_popup(hwnd);
+            0
+        }
+        WM_CTLCOLORBTN | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            let dc = wp as HDC;
+            SetTextColor(dc, TEXT_MAIN);
+            SetBkColor(dc, BAR_BG);
+            *SEARCH_POPUP_BRUSH.get_or_init(|| CreateSolidBrush(BAR_BG) as usize) as HBRUSH
+                as LRESULT
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut paint: PAINTSTRUCT = zeroed();
+            let dc = BeginPaint(hwnd, &mut paint);
+            let mut client: RECT = zeroed();
+            GetClientRect(hwnd, &mut client);
+            let brush = *SEARCH_POPUP_BRUSH.get_or_init(|| CreateSolidBrush(BAR_BG) as usize);
+            FillRect(dc, &client, brush as HBRUSH);
+            EndPaint(hwnd, &paint);
+            0
+        }
+        WM_CLOSE => {
+            hide_search_popup(hwnd, true);
+            0
+        }
+        WM_DESTROY => {
+            KillTimer(hwnd, SEARCH_REFRESH_TIMER);
+            let mut s = state().lock().unwrap();
+            if s.search_popup_hwnd == hwnd {
+                s.search_popup_hwnd = null_mut();
+            }
+            s.search_popup_edit = null_mut();
+            s.search_popup_list = null_mut();
+            s.search_results.clear();
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe extern "system" fn search_popup_edit_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    if msg == WM_KEYDOWN {
+        match wp as u16 {
+            VK_ESCAPE => {
+                let popup = state().lock().unwrap().search_popup_hwnd;
+                hide_search_popup(popup, true);
+                return 0;
+            }
+            VK_DOWN | VK_UP => {
+                let (popup, list) = {
+                    let s = state().lock().unwrap();
+                    (s.search_popup_hwnd, s.search_popup_list)
+                };
+                refresh_search_popup(popup);
+                let result_count = state().lock().unwrap().search_results.len();
+                if !list.is_null() && result_count > 0 {
+                    let index = if wp as u16 == VK_UP {
+                        result_count - 1
+                    } else {
+                        0
+                    };
+                    SendMessageW(list, LB_SETCURSEL, index, 0);
+                    SetFocus(list);
+                }
+                return 0;
+            }
+            VK_RETURN => {
+                let popup = state().lock().unwrap().search_popup_hwnd;
+                open_selected_search_result(popup);
+                return 0;
+            }
+            _ => {}
+        }
+    }
+    if let Some(old) = SEARCH_POPUP_EDIT_OLD_PROC.get().copied() {
+        let procedure: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+            std::mem::transmute(old);
+        return CallWindowProcW(Some(procedure), hwnd, msg, wp, lp);
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+unsafe extern "system" fn search_popup_list_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    if msg == WM_KEYDOWN {
+        match wp as u16 {
+            VK_ESCAPE => {
+                let popup = state().lock().unwrap().search_popup_hwnd;
+                hide_search_popup(popup, true);
+                return 0;
+            }
+            VK_RETURN => {
+                let popup = state().lock().unwrap().search_popup_hwnd;
+                open_selected_search_result(popup);
+                return 0;
+            }
+            _ => {}
+        }
+    }
+    if let Some(old) = SEARCH_POPUP_LIST_OLD_PROC.get().copied() {
+        let procedure: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+            std::mem::transmute(old);
+        return CallWindowProcW(Some(procedure), hwnd, msg, wp, lp);
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+unsafe fn show_search_popup(owner: HWND, initial_query: &str) {
+    let (mut popup, dpi, width, height) = {
+        let s = state().lock().unwrap();
+        (
+            s.search_popup_hwnd,
+            s.dpi,
+            s.screen_width,
+            GetSystemMetrics(windows_sys::Win32::UI::WindowsAndMessaging::SM_CYSCREEN),
+        )
+    };
+    let already_visible = !popup.is_null() && IsWindowVisible(popup) != 0;
+    if !already_visible {
+        let mut previous = GetForegroundWindow();
+        if previous.is_null() || previous == popup {
+            previous = owner;
+        }
+        state().lock().unwrap().search_previous_foreground = previous;
+    }
+    if popup.is_null() {
+        let instance = GetModuleHandleW(null());
+        let popup_width = scale(620, dpi);
+        let popup_height = scale(430, dpi);
+        popup = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            wide(CLASS_SEARCH).as_ptr(),
+            wide("LaiDeskLa 搜索").as_ptr(),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU | 0x0200_0000,
+            ((width - popup_width) / 2).max(0),
+            ((height - popup_height) / 3).max(0),
+            popup_width,
+            popup_height,
+            null_mut_hwnd(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        if popup.is_null() {
+            log_error("search popup: CreateWindowExW failed");
+            return;
+        }
+        state().lock().unwrap().search_popup_hwnd = popup;
+    }
+    let edit = state().lock().unwrap().search_popup_edit;
+    if !edit.is_null() && (!already_visible || !initial_query.is_empty()) {
+        SendMessageW(edit, 0x000c, 0, wide(initial_query).as_ptr() as LPARAM);
+        SendMessageW(
+            edit,
+            EM_SETSEL,
+            initial_query.encode_utf16().count(),
+            initial_query.encode_utf16().count() as LPARAM,
+        );
+    }
+    ShowWindow(popup, SW_SHOWNORMAL);
+    SetForegroundWindow(popup);
+    if !edit.is_null() {
+        SetFocus(edit);
+    }
+    refresh_search_popup(popup);
+}
+
+unsafe fn hide_search_popup(popup: HWND, restore_focus: bool) {
+    let (window, previous) = {
+        let mut s = state().lock().unwrap();
+        let window = if popup.is_null() {
+            s.search_popup_hwnd
+        } else {
+            popup
+        };
+        let previous = s.search_previous_foreground;
+        s.search_previous_foreground = null_mut();
+        (window, previous)
+    };
+    if !window.is_null() {
+        ShowWindow(window, SW_HIDE);
+    }
+    if restore_focus && !previous.is_null() && previous != window {
+        SetForegroundWindow(previous);
+    }
+}
+
+unsafe fn refresh_search_popup(popup: HWND) {
+    if popup.is_null() {
+        return;
+    }
+    KillTimer(popup, SEARCH_REFRESH_TIMER);
+    let edit = state().lock().unwrap().search_popup_edit;
+    if edit.is_null() {
+        return;
+    }
+    let length = GetWindowTextLengthW(edit).max(0) as usize;
+    let mut buffer = vec![0u16; length + 1];
+    let copied = GetWindowTextW(edit, buffer.as_mut_ptr(), buffer.len() as i32).max(0) as usize;
+    let query = String::from_utf16_lossy(&buffer[..copied]);
+    let (root, scope, pinyin) = {
+        let mut s = state().lock().unwrap();
+        s.search = query.clone();
+        (
+            s.root.clone(),
+            s.config.search_scope(),
+            s.config.pinyin_initials(),
+        )
+    };
+    let results = build_search_results(&root, &scope, &query, pinyin);
+    let list = {
+        let mut s = state().lock().unwrap();
+        s.search_results = results;
+        s.search_popup_list
+    };
+    if list.is_null() {
+        return;
+    }
+    SendMessageW(list, LB_RESETCONTENT, 0, 0);
+    let labels = state()
+        .lock()
+        .unwrap()
+        .search_results
+        .iter()
+        .map(|result| result.label.clone())
+        .collect::<Vec<_>>();
+    for label in labels {
+        let text = wide(&label);
+        SendMessageW(list, LB_ADDSTRING, 0, text.as_ptr() as LPARAM);
+    }
+    if !state().lock().unwrap().search_results.is_empty() {
+        SendMessageW(list, LB_SETCURSEL, 0, 0);
+    }
+}
+
+unsafe fn open_selected_search_result(popup: HWND) {
+    let (edit, list, cached_query) = {
+        let s = state().lock().unwrap();
+        (s.search_popup_edit, s.search_popup_list, s.search.clone())
+    };
+    let length = if edit.is_null() {
+        0
+    } else {
+        GetWindowTextLengthW(edit).max(0) as usize
+    };
+    let mut buffer = vec![0u16; length + 1];
+    if !edit.is_null() {
+        GetWindowTextW(edit, buffer.as_mut_ptr(), buffer.len() as i32);
+    }
+    if String::from_utf16_lossy(&buffer[..length]) != cached_query {
+        refresh_search_popup(popup);
+    }
+    let results = state().lock().unwrap().search_results.clone();
+    if list.is_null() || results.is_empty() {
+        return;
+    }
+    let selected = SendMessageW(list, LB_GETCURSEL, 0, 0);
+    let Some(result) = results.get(if selected < 0 { 0 } else { selected as usize }) else {
+        return;
+    };
+    let path = wide(&result.path.to_string_lossy());
+    hide_search_popup(popup, false);
+    if ShellExecuteW(
+        popup,
+        wide("open").as_ptr(),
+        path.as_ptr(),
+        null(),
+        null(),
+        SW_SHOWNORMAL,
+    ) as isize
+        <= 32
+    {
+        log_error(&format!("search open failed: {}", result.path.display()));
+    }
+}
+
 unsafe extern "system" fn box_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if let Some(result) = win32_shell::handle_menu_message(msg, wp, lp) {
         return result as LRESULT;
@@ -1123,12 +2657,13 @@ unsafe extern "system" fn box_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         .map(|(n, _)| *n)
         .unwrap_or(0);
     match msg {
+        WM_NOTIFY => box_tooltip_notification(hwnd, block, wp, lp),
         WM_PAINT => {
             paint_box(hwnd, block);
             0
         }
         WM_LBUTTONDOWN => {
-            select_at(block, hwnd, lp);
+            select_at(block, hwnd, lp, wp);
             SetCapture(hwnd);
             SetFocus(hwnd);
             0
@@ -1139,20 +2674,31 @@ unsafe extern "system" fn box_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_LBUTTONUP => {
             ReleaseCapture();
+            let badge_clicked = overflow_badge_hit(block, hwnd, lp);
             let drag = {
                 let mut s = state().lock().unwrap();
                 s.drop_target = None;
                 s.drag.take()
             };
-            if let Some((b, i)) = drag {
-                if b == block {
-                    reorder_to_cell(block, hwnd, i, lp);
+            if !badge_clicked {
+                if let Some((b, i)) = drag {
+                    if b == block {
+                        reorder_to_cell(block, hwnd, i, lp);
+                    }
                 }
+            } else {
+                show_overflow_popup(block, hwnd);
             }
+            InvalidateRect(hwnd, null(), 0);
             0
         }
         WM_MOUSEMOVE => {
-            if wp & 1 != 0 {
+            let dragging = state()
+                .lock()
+                .unwrap()
+                .drag
+                .is_some_and(|(drag_block, _)| drag_block == block);
+            if wp & 1 != 0 && dragging {
                 let x = (lp as u32 & 0xffff) as i16 as i32;
                 let y = ((lp as u32 >> 16) & 0xffff) as i16 as i32;
                 update_drop_target(block, hwnd, x, y);
@@ -1161,7 +2707,11 @@ unsafe extern "system" fn box_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             0
         }
         WM_RBUTTONUP => {
-            context_at(block, hwnd, lp);
+            context_at(block, hwnd, lp, wp);
+            0
+        }
+        WM_CONTEXTMENU => {
+            context_menu_message(block, hwnd, lp);
             0
         }
         WM_KEYDOWN => {
@@ -1172,35 +2722,94 @@ unsafe extern "system" fn box_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_NCHITTEST => 1,
         WM_DESTROY => {
             win32_shell::unregister_drop_target(hwnd);
+            let tooltip = state()
+                .lock()
+                .unwrap()
+                .boxes
+                .get(&block)
+                .map(|b| b.tooltip_hwnd)
+                .unwrap_or(null_mut());
+            if !tooltip.is_null() {
+                DestroyWindow(tooltip);
+            }
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
 
-unsafe fn select_at(block: u8, hwnd: HWND, lp: LPARAM) {
+unsafe fn select_at(block: u8, hwnd: HWND, lp: LPARAM, modifiers: WPARAM) {
     let x = (lp as u32 & 0xffff) as i16 as i32;
     let y = ((lp as u32 >> 16) & 0xffff) as i16 as i32;
     let Some(i) = hit_index(block, hwnd, x, y) else {
-        if let Some(b) = state().lock().unwrap().boxes.get_mut(&block) {
+        let mut s = state().lock().unwrap();
+        if let Some(b) = s.boxes.get_mut(&block) {
             b.selected = None;
-            InvalidateRect(hwnd, null(), 0);
+            b.selection.clear();
+            b.selection_anchor = None;
         }
+        s.drag = None;
+        s.drop_target = None;
+        drop(s);
+        InvalidateRect(hwnd, null(), 0);
         return;
     };
     {
         let mut s = state().lock().unwrap();
         let cols = s.layout.columns(block);
+        let rows = s.layout.visible_rows(block, s.dpi);
         let cell = s.boxes.get(&block).and_then(|b| {
             assigned_cells(&b.entries, &b.fence.item_positions, cols)
                 .get(i)
                 .copied()
         });
-        if let Some(b) = s.boxes.get_mut(&block) {
-            b.selected = Some(i);
+        let can_drag = if let Some(b) = s.boxes.get_mut(&block) {
+            let control = modifiers & MK_CONTROL != 0;
+            let shift = modifiers & MK_SHIFT != 0;
+            if shift {
+                let cells = assigned_cells(&b.entries, &b.fence.item_positions, cols);
+                let anchor = b
+                    .selection_anchor
+                    .or(b.selected)
+                    .filter(|&anchor| cells.get(anchor).is_some_and(|(_, row)| *row < rows))
+                    .unwrap_or(i);
+                if !control {
+                    b.selection.clear();
+                }
+                b.selection
+                    .retain(|&index| cells.get(index).is_some_and(|(_, row)| *row < rows));
+                for index in
+                    laideskla::layout::indices_between_visible_cells(&cells, anchor, i, rows)
+                {
+                    b.selection.insert(index);
+                }
+                b.selected = Some(i);
+                b.selection_anchor = Some(anchor);
+            } else if control {
+                if !b.selection.insert(i) {
+                    b.selection.remove(&i);
+                }
+                b.selected = Some(i);
+                b.selection_anchor.get_or_insert(i);
+            } else {
+                if !b.selection.contains(&i) {
+                    b.selection.clear();
+                    b.selection.insert(i);
+                    b.selection_anchor = Some(i);
+                }
+                b.selected = Some(i);
+            }
+            b.selection.contains(&i)
+        } else {
+            false
+        };
+        if can_drag {
+            s.drag = Some((block, i));
+            s.drop_target = cell.map(|(c, r)| (block, c, r));
+        } else {
+            s.drag = None;
+            s.drop_target = None;
         }
-        s.drag = Some((block, i));
-        s.drop_target = cell.map(|(c, r)| (block, c, r));
         InvalidateRect(hwnd, null(), 0);
     }
 }
@@ -1229,81 +2838,395 @@ unsafe fn open_at(block: u8, lp: LPARAM) {
     );
 }
 unsafe fn key_at(block: u8, hwnd: HWND, key: u16) {
+    let control = key_is_down(VK_CONTROL);
+    let shift = key_is_down(VK_SHIFT);
     if key == VK_ESCAPE {
-        if let Some(b) = state().lock().unwrap().boxes.get_mut(&block) {
-            b.selected = None;
-            InvalidateRect(hwnd, null(), 0);
+        clear_selection(block, hwnd);
+        return;
+    }
+    if control && key == b'A' as u16 {
+        select_all(block, hwnd);
+        return;
+    }
+    if control && (key == b'C' as u16 || key == b'X' as u16) {
+        let paths = selected_paths(block);
+        if let Err(error) = win32_shell::write_file_clipboard(&paths, key == b'C' as u16) {
+            log_error(&format!("clipboard copy/cut: {error}"));
         }
         return;
     }
-    let sel = state()
-        .lock()
-        .unwrap()
-        .boxes
-        .get(&block)
-        .and_then(|b| b.selected);
-    let Some(i) = sel else { return };
+    if control && key == b'V' as u16 {
+        paste_clipboard_into(block, hwnd);
+        return;
+    }
+    if key == VK_APPS || (key == VK_F10 && shift) {
+        context_keyboard(block, hwnd);
+        return;
+    }
+    if control && key == VK_SPACE {
+        toggle_focus_selection(block, hwnd);
+        return;
+    }
+    if matches!(
+        key,
+        VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_PRIOR | VK_NEXT
+    ) {
+        navigate_selection(block, key, control, shift);
+        return;
+    }
     if key == VK_RETURN {
-        let e = state().lock().unwrap().boxes.get(&block).unwrap().entries[i].clone();
-        let p = state()
-            .lock()
-            .unwrap()
-            .boxes
-            .get(&block)
-            .unwrap()
-            .fence
-            .path
-            .join(e.name);
-        let w = wide(&p.to_string_lossy());
-        ShellExecuteW(
-            hwnd,
-            wide("open").as_ptr(),
-            w.as_ptr(),
-            null(),
-            null(),
-            SW_SHOWNORMAL,
-        );
+        let mut paths = selected_paths(block);
+        if paths.is_empty() {
+            if let Some((path, _)) = selected_path_opt(block) {
+                paths.push(path);
+            }
+        }
+        for path in paths {
+            let target = wide(&path.to_string_lossy());
+            ShellExecuteW(
+                hwnd,
+                wide("open").as_ptr(),
+                target.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            );
+        }
     } else if key == VK_DELETE {
-        let (p, _) = selected_path(block);
-        if let Err(e) = win32_shell::delete_to_recycle_bin(&p) {
-            log_error(&format!("delete: {e}"));
+        let paths = selected_paths(block);
+        if let Err(error) = win32_shell::delete_items_to_recycle_bin(&paths) {
+            log_error(&format!("delete: {error}"));
         }
         refresh_all();
     } else if key == VK_F2 {
         rename_selected(block, hwnd);
-    } else if key == VK_LEFT || key == VK_RIGHT || key == VK_UP || key == VK_DOWN {
-        move_selection(block, key);
     }
 }
-unsafe fn context_at(block: u8, hwnd: HWND, lp: LPARAM) {
+
+unsafe fn key_is_down(key: u16) -> bool {
+    GetKeyState(key as i32) < 0
+}
+
+fn selected_paths(block: u8) -> Vec<PathBuf> {
+    let s = state().lock().unwrap();
+    let Some(b) = s.boxes.get(&block) else {
+        return vec![];
+    };
+    let rows = s.layout.visible_rows(block, s.dpi);
+    let cells = assigned_cells(&b.entries, &b.fence.item_positions, s.layout.columns(block));
+    let mut selected: Vec<usize> = b.selection.iter().copied().collect();
+    selected.retain(|&index| cells.get(index).is_some_and(|(_, row)| *row < rows));
+    selected.sort_unstable();
+    selected
+        .into_iter()
+        .filter_map(|index| b.entries.get(index))
+        .map(|entry| b.fence.path.join(&entry.name))
+        .collect()
+}
+
+unsafe fn clear_selection(block: u8, hwnd: HWND) {
+    let mut s = state().lock().unwrap();
+    if let Some(b) = s.boxes.get_mut(&block) {
+        b.selected = None;
+        b.selection.clear();
+        b.selection_anchor = None;
+    }
+    s.drag = None;
+    s.drop_target = None;
+    drop(s);
+    ReleaseCapture();
+    InvalidateRect(hwnd, null(), 0);
+}
+
+unsafe fn select_all(block: u8, hwnd: HWND) {
+    let mut s = state().lock().unwrap();
+    let cols = s.layout.columns(block);
+    let rows = s.layout.visible_rows(block, s.dpi);
+    if let Some(b) = s.boxes.get_mut(&block) {
+        let cells = assigned_cells(&b.entries, &b.fence.item_positions, cols);
+        let mut visible: Vec<usize> = cells
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (_, row))| (*row < rows).then_some(index))
+            .collect();
+        visible.sort_by_key(|&index| (cells[index].1, cells[index].0));
+        b.selection = visible.iter().copied().collect();
+        b.selected = visible.first().copied();
+        b.selection_anchor = b.selected;
+    }
+    drop(s);
+    InvalidateRect(hwnd, null(), 0);
+}
+
+unsafe fn toggle_focus_selection(block: u8, hwnd: HWND) {
+    let mut s = state().lock().unwrap();
+    let columns = s.layout.columns(block);
+    let rows = s.layout.visible_rows(block, s.dpi);
+    if let Some(b) = s.boxes.get_mut(&block) {
+        let Some(index) = b.selected.filter(|&i| i < b.entries.len()) else {
+            return;
+        };
+        if !assigned_cells(&b.entries, &b.fence.item_positions, columns)
+            .get(index)
+            .is_some_and(|(_, row)| *row < rows)
+        {
+            return;
+        }
+        if !b.selection.insert(index) {
+            b.selection.remove(&index);
+        }
+        b.selection_anchor.get_or_insert(index);
+    }
+    drop(s);
+    InvalidateRect(hwnd, null(), 0);
+}
+
+unsafe fn navigate_selection(block: u8, key: u16, control: bool, shift: bool) {
+    let mut s = state().lock().unwrap();
+    let layout = s.layout;
+    let dpi = s.dpi;
+    let cols = layout.columns(block);
+    let rows = layout.visible_rows(block, dpi);
+    let Some(b) = s.boxes.get_mut(&block) else {
+        return;
+    };
+    if b.entries.is_empty() {
+        return;
+    }
+    let all_cells = assigned_cells(&b.entries, &b.fence.item_positions, cols);
+    let visible_indices: Vec<usize> = all_cells
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (_, row))| (*row < rows).then_some(index))
+        .collect();
+    if visible_indices.is_empty() {
+        return;
+    }
+    let cells: Vec<(usize, usize)> = visible_indices
+        .iter()
+        .map(|&index| all_cells[index])
+        .collect();
+    b.selection.retain(|index| visible_indices.contains(index));
+    let current_slot = b
+        .selected
+        .and_then(|index| visible_indices.iter().position(|&visible| visible == index))
+        .or_else(|| {
+            visible_indices
+                .iter()
+                .position(|index| b.selection.contains(index))
+        })
+        .unwrap_or_else(|| {
+            cells
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (column, row))| (row, column))
+                .map(|(index, _)| index)
+                .unwrap_or(0)
+        });
+    let target = if key == VK_HOME || key == VK_END {
+        let item = cells
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (column, row))| (row, column));
+        let last = cells
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, (column, row))| (row, column));
+        if key == VK_HOME { item } else { last }.map(|(index, _)| index)
+    } else if key == VK_PRIOR || key == VK_NEXT {
+        let (column, row) = cells[current_slot];
+        let page_rows = rows.max(1);
+        let target_row = if key == VK_PRIOR {
+            row.saturating_sub(page_rows.saturating_sub(1))
+        } else {
+            row.saturating_add(page_rows.saturating_sub(1))
+        };
+        cells
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (candidate_column, candidate_row))| {
+                (
+                    candidate_row.abs_diff(target_row),
+                    candidate_column.abs_diff(column),
+                )
+            })
+            .map(|(index, _)| index)
+    } else {
+        let direction = match key {
+            VK_LEFT => laideskla::layout::GridDirection::Left,
+            VK_RIGHT => laideskla::layout::GridDirection::Right,
+            VK_UP => laideskla::layout::GridDirection::Up,
+            _ => laideskla::layout::GridDirection::Down,
+        };
+        laideskla::layout::directional_neighbor(&cells, current_slot, direction)
+            .or(Some(current_slot))
+    };
+    let Some(target_slot) = target else {
+        return;
+    };
+    let target = visible_indices[target_slot];
+    if shift {
+        let anchor = b
+            .selection_anchor
+            .filter(|anchor| visible_indices.contains(anchor))
+            .unwrap_or(visible_indices[current_slot]);
+        let anchor_slot = visible_indices
+            .iter()
+            .position(|&index| index == anchor)
+            .unwrap_or(current_slot);
+        if !control {
+            b.selection.clear();
+        }
+        for slot in laideskla::layout::indices_between_cells(&cells, anchor_slot, target_slot) {
+            b.selection.insert(visible_indices[slot]);
+        }
+        b.selected = Some(target);
+        b.selection_anchor = Some(anchor);
+    } else if control {
+        b.selected = Some(target);
+    } else {
+        b.selection.clear();
+        b.selection.insert(target);
+        b.selected = Some(target);
+        b.selection_anchor = Some(target);
+    }
+    let hwnd = b.hwnd;
+    drop(s);
+    if !hwnd.is_null() {
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
+
+unsafe fn paste_clipboard_into(block: u8, hwnd: HWND) {
+    let (paths, copy) = match win32_shell::read_file_clipboard() {
+        Ok(Some((paths, copy))) => (paths, copy),
+        Ok(None) => return,
+        Err(error) => {
+            log_error(&format!("clipboard paste: {error}"));
+            return;
+        }
+    };
+    let mut point = {
+        let s = state().lock().unwrap();
+        if !s.boxes.contains_key(&block) {
+            return;
+        }
+        windows_sys::Win32::Foundation::POINT {
+            x: 2,
+            y: s.layout.grid_top_padding_px(s.dpi),
+        }
+    };
+    if ClientToScreen(hwnd, &mut point) == 0 {
+        log_error("ClientToScreen failed for clipboard paste");
+        return;
+    }
+    drop_callback(hwnd, paths, copy, point.x, point.y);
+}
+
+unsafe fn context_menu_message(block: u8, hwnd: HWND, lp: LPARAM) {
+    let screen_x = (lp as u32 & 0xffff) as i16 as i32;
+    let screen_y = ((lp as u32 >> 16) & 0xffff) as i16 as i32;
+    if screen_x == -1 && screen_y == -1 {
+        context_keyboard(block, hwnd);
+        return;
+    }
+    let mut point = windows_sys::Win32::Foundation::POINT {
+        x: screen_x,
+        y: screen_y,
+    };
+    if ScreenToClient(hwnd, &mut point) != 0 {
+        let packed = ((point.x as u16 as u32) | ((point.y as u16 as u32) << 16)) as LPARAM;
+        context_at(block, hwnd, packed, 0);
+    }
+}
+
+unsafe fn context_keyboard(block: u8, hwnd: HWND) {
+    let selected_point = {
+        let s = state().lock().unwrap();
+        let Some(b) = s.boxes.get(&block) else {
+            return;
+        };
+        let rows = s.layout.visible_rows(block, s.dpi);
+        b.selected
+            .filter(|&index| index < b.entries.len())
+            .and_then(|index| {
+                assigned_cells(&b.entries, &b.fence.item_positions, s.layout.columns(block))
+                    .get(index)
+                    .copied()
+            })
+            .filter(|(_, row)| *row < rows)
+            .map(|cell| {
+                (
+                    cell.0 as i32 * s.layout.cell_width_px + s.layout.cell_width_px / 2,
+                    s.layout.grid_top_padding_px(s.dpi)
+                        + cell.1 as i32 * s.layout.cell_height_px
+                        + s.layout.cell_height_px / 2,
+                )
+            })
+    };
+    if let Some((x, y)) = selected_point {
+        let packed = ((x as u16 as u32) | ((y as u16 as u32) << 16)) as LPARAM;
+        context_at(block, hwnd, packed, 0);
+    } else {
+        let padding = {
+            let s = state().lock().unwrap();
+            s.layout.grid_top_padding_px(s.dpi)
+        };
+        blank_context_menu(block, hwnd, 8, padding + 8);
+    }
+}
+
+unsafe fn context_at(block: u8, hwnd: HWND, lp: LPARAM, _modifiers: WPARAM) {
     let x = (lp as u32 & 0xffff) as i16 as i32;
     let y = ((lp as u32 >> 16) & 0xffff) as i16 as i32;
     let Some(i) = hit_index(block, hwnd, x, y) else {
+        clear_selection(block, hwnd);
         blank_context_menu(block, hwnd, x, y);
         return;
     };
-    let (p, sx, sy) = {
-        let s = state().lock().unwrap();
-        let b = s.boxes.get(&block).unwrap();
-        (b.fence.path.join(&b.entries[i].name), x, y)
-    };
-    let mut screen = windows_sys::Win32::Foundation::POINT { x: sx, y: sy };
+    {
+        let mut s = state().lock().unwrap();
+        if let Some(b) = s.boxes.get_mut(&block) {
+            if !b.selection.contains(&i) {
+                b.selection.clear();
+                b.selection.insert(i);
+                b.selection_anchor = Some(i);
+            }
+            b.selected = Some(i);
+        }
+    }
+    InvalidateRect(hwnd, null(), 0);
+    let paths = selected_paths(block);
+    if paths.is_empty() {
+        return;
+    }
+    let mut screen = windows_sys::Win32::Foundation::POINT { x, y };
     if ClientToScreen(hwnd, &mut screen) == 0 {
         log_error("ClientToScreen failed for context menu");
         return;
     }
-    let a = win32_shell::show_item_context_menu(hwnd, &p, screen.x, screen.y);
-    match a {
+    let action = win32_shell::show_items_context_menu(hwnd, &paths, screen.x, screen.y);
+    match action {
         Ok(win32_shell::ShellMenuAction::MoveBack) => {
-            if let Err(e) = file_ops::move_into(&p, desktop_fallback()) {
-                log_error(&format!("move back: {e}"));
+            for path in &paths {
+                if let Err(error) = file_ops::move_into(path, desktop_fallback()) {
+                    log_error(&format!("move back {}: {error}", path.display()));
+                }
+            }
+            refresh_all();
+        }
+        Ok(win32_shell::ShellMenuAction::DeleteToRecycleBin) => {
+            if let Err(error) = win32_shell::delete_items_to_recycle_bin(&paths) {
+                log_error(&format!("context menu delete: {error}"));
             }
             refresh_all();
         }
         Ok(win32_shell::ShellMenuAction::Reveal) => {
-            let _ = win32_shell::reveal_in_explorer(&p);
+            if let Some(path) = paths.first() {
+                let _ = win32_shell::reveal_in_explorer(path);
+            }
         }
-        Err(e) => log_error(&e),
+        Err(error) => log_error(&error),
         _ => {}
     }
 }
@@ -1320,6 +3243,11 @@ unsafe fn blank_context_menu(block: u8, hwnd: HWND, x: i32, y: i32) {
     if menu.is_null() {
         return;
     }
+    let has_files_to_paste = win32_shell::read_file_clipboard().ok().flatten().is_some();
+    if has_files_to_paste {
+        AppendMenuW(menu, MF_STRING, 3, wide("粘贴").as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, wide("").as_ptr());
+    }
     AppendMenuW(menu, MF_STRING, 1, wide("打开此分区文件夹").as_ptr());
     AppendMenuW(menu, MF_STRING, 2, wide("隐藏此分区").as_ptr());
     let mut point = windows_sys::Win32::Foundation::POINT { x, y };
@@ -1330,6 +3258,7 @@ unsafe fn blank_context_menu(block: u8, hwnd: HWND, x: i32, y: i32) {
     let selected = TrackPopupMenu(menu, 0x0100 | 0x0002, point.x, point.y, 0, hwnd, null());
     DestroyMenu(menu);
     match selected {
+        3 => paste_clipboard_into(block, hwnd),
         1 => {
             let operation = wide("open");
             let target = wide(&directory.to_string_lossy());
@@ -1391,14 +3320,30 @@ unsafe fn drop_callback(hwnd: HWND, paths: Vec<PathBuf>, copy: bool, x: i32, y: 
         .find(|(_, b)| b.hwnd == hwnd)
         .map(|(n, _)| *n)
         .unwrap_or(0);
-    let Some(cell) = hit_cell(block, x, y) else {
+    let Some(cell) = clamp_drop_cell(block, x, y) else {
         return;
     };
     let dir = match state().lock().unwrap().boxes.get(&block) {
         Some(b) => b.fence.path.clone(),
         None => return,
     };
+    let mut dropped_cells = Vec::new();
+    let mut dropped_positions: Vec<(String, (usize, usize))> = Vec::new();
     for src in paths {
+        let target_cell = if dropped_cells.is_empty() {
+            cell
+        } else {
+            let s = state().lock().unwrap();
+            let Some(b) = s.boxes.get(&block) else {
+                continue;
+            };
+            let mut occupied: HashSet<(usize, usize)> =
+                assigned_cells(&b.entries, &b.fence.item_positions, s.layout.columns(block))
+                    .into_iter()
+                    .collect();
+            occupied.extend(dropped_cells.iter().copied());
+            laideskla::layout::first_free_cell(&occupied, s.layout.columns(block))
+        };
         let r = if copy {
             file_ops::copy_into(&src, &dir)
         } else {
@@ -1406,6 +3351,9 @@ unsafe fn drop_callback(hwnd: HWND, paths: Vec<PathBuf>, copy: bool, x: i32, y: 
         };
         match r {
             Ok(result) => {
+                if result.source == result.destination {
+                    continue;
+                }
                 let Some(key) = result.destination.file_name() else {
                     continue;
                 };
@@ -1416,33 +3364,25 @@ unsafe fn drop_callback(hwnd: HWND, paths: Vec<PathBuf>, copy: bool, x: i32, y: 
                     // C# IconLayout.PlaceAt: occupant of the target
                     // cell moves to the first free cell instead of
                     // sharing the cell (duplicate saved positions).
-                    let mut cells =
-                        assigned_cells(&b.entries, &b.fence.item_positions, cols);
-                    let target = (cell.column, cell.row);
+                    let mut cells = assigned_cells(&b.entries, &b.fence.item_positions, cols);
                     let mut positions: BTreeMap<String, String> = b
                         .entries
                         .iter()
                         .zip(cells.iter())
-                        .map(|(entry, &(c, r))| {
-                            (entry.name.clone(), format!("{c},{r}"))
-                        })
+                        .map(|(entry, &(c, r))| (entry.name.clone(), format!("{c},{r}")))
                         .collect();
-                    if let Some(occupant) =
-                        cells.iter().position(|&c| c == target)
-                    {
+                    for (name, (column, row)) in &dropped_positions {
+                        positions.insert(name.clone(), format!("{column},{row}"));
+                    }
+                    let target = (target_cell.column, target_cell.row);
+                    if let Some(occupant) = cells.iter().position(|&c| c == target) {
                         if b.entries[occupant].name != key {
                             let mut occupied: HashSet<(usize, usize)> =
                                 cells.iter().copied().collect();
+                            occupied.extend(dropped_cells.iter().copied());
                             occupied.insert(target);
-                            let mut row = 0usize;
-                            let free = loop {
-                                match (0..cols)
-                                    .find(|&c| !occupied.contains(&(c, row)))
-                                {
-                                    Some(c) => break (c, row),
-                                    None => row += 1,
-                                }
-                            };
+                            let free = laideskla::layout::first_free_cell(&occupied, cols);
+                            let free = (free.column, free.row);
                             cells[occupant] = free;
                             positions.insert(
                                 b.entries[occupant].name.clone(),
@@ -1450,7 +3390,10 @@ unsafe fn drop_callback(hwnd: HWND, paths: Vec<PathBuf>, copy: bool, x: i32, y: 
                             );
                         }
                     }
-                    positions.insert(key, format!("{},{}", cell.column, cell.row));
+                    positions.insert(
+                        key.clone(),
+                        format!("{},{}", target_cell.column, target_cell.row),
+                    );
                     b.fence.item_positions = positions.clone();
                     (b.fence.sub, positions)
                 } else {
@@ -1458,6 +3401,8 @@ unsafe fn drop_callback(hwnd: HWND, paths: Vec<PathBuf>, copy: bool, x: i32, y: 
                 };
                 s.config.set_item_positions(block, sub, &pos);
                 let _ = s.config.save();
+                dropped_cells.push((target_cell.column, target_cell.row));
+                dropped_positions.push((key, (target_cell.column, target_cell.row)));
             }
             Err(e) => log_error(&format!("drop {}: {e}", src.display())),
         }
@@ -1480,7 +3425,7 @@ unsafe fn start_drag_if_needed(block: u8, hwnd: HWND, x: i32, y: i32) {
     if x >= 0 && y >= 0 && x < client.right && y < client.bottom {
         return;
     }
-    let path = {
+    let paths = {
         let mut s = state().lock().unwrap();
         let Some((drag_block, index)) = s.drag else {
             return;
@@ -1488,19 +3433,38 @@ unsafe fn start_drag_if_needed(block: u8, hwnd: HWND, x: i32, y: i32) {
         if drag_block != block {
             return;
         }
-        let Some(b) = s.boxes.get(&block) else {
-            return;
+        let columns = s.layout.columns(block);
+        let rows = s.layout.visible_rows(block, s.dpi);
+        let paths = {
+            let Some(b) = s.boxes.get(&block) else {
+                return;
+            };
+            if index >= b.entries.len() {
+                return;
+            }
+            let cells = assigned_cells(&b.entries, &b.fence.item_positions, columns);
+            let mut selected: Vec<usize> = b
+                .selection
+                .iter()
+                .copied()
+                .filter(|&i| cells.get(i).is_some_and(|(_, row)| *row < rows))
+                .collect();
+            if selected.is_empty() || !selected.contains(&index) {
+                selected.push(index);
+            }
+            selected.sort_unstable();
+            selected
+                .into_iter()
+                .filter_map(|i| b.entries.get(i))
+                .map(|entry| b.fence.path.join(&entry.name))
+                .collect::<Vec<_>>()
         };
-        let Some(entry) = b.entries.get(index) else {
-            return;
-        };
-        let path = b.fence.path.join(&entry.name);
         s.drag = None;
         s.drop_target = None;
-        path
+        paths
     };
     ReleaseCapture();
-    if let Err(e) = win32_shell::start_drag_files(hwnd, &[path]) {
+    if let Err(e) = win32_shell::start_drag_files(hwnd, &paths) {
         log_error(&e);
     }
 }
@@ -1512,31 +3476,105 @@ unsafe fn reorder_to_cell(block: u8, hwnd: HWND, index: usize, lp: LPARAM) {
     };
     let mut s = state().lock().unwrap();
     let cols = s.layout.columns(block);
+    let rows = s.layout.visible_rows(block, s.dpi);
     let Some(b) = s.boxes.get_mut(&block) else {
         return;
     };
     if index >= b.entries.len() {
         return;
     }
-    // C# IconLayout.MoveToCell: empty target cell is a valid drop (the
-    // old Rust code rejected target >= entries.len(), so dragging an
-    // icon to any empty cell silently did nothing); an occupied target
-    // swaps cells with the occupant. All other cells keep their saved
-    // sparse positions instead of being compacted to index order.
     let mut cells = assigned_cells(&b.entries, &b.fence.item_positions, cols);
-    let from = cells[index];
     let target = (cell.column, cell.row);
-    if from == target {
-        return;
-    }
-    if let Some(occupant) = cells
+    let mut moving: Vec<usize> = b
+        .selection
         .iter()
-        .position(|&c| c == target)
-        .filter(|&j| j != index)
-    {
-        cells[occupant] = from;
+        .copied()
+        .filter(|&i| i < b.entries.len() && cells[i].1 < rows)
+        .collect();
+    if !moving.contains(&index) || moving.is_empty() {
+        moving.clear();
+        moving.push(index);
     }
-    cells[index] = target;
+    if moving.len() == 1 {
+        let from = cells[index];
+        if from == target {
+            return;
+        }
+        if let Some(occupant) = cells
+            .iter()
+            .position(|&c| c == target)
+            .filter(|&j| j != index)
+        {
+            cells[occupant] = from;
+        }
+        cells[index] = target;
+    } else {
+        moving.sort_by_key(|&i| (cells[i].1, cells[i].0));
+        let moving_cells: Vec<(usize, usize)> = moving
+            .iter()
+            .map(|&moving_index| cells[moving_index])
+            .collect();
+        let Some(anchor_slot) = moving
+            .iter()
+            .position(|&moving_index| moving_index == index)
+        else {
+            return;
+        };
+        let Some((dx, dy)) = laideskla::layout::clamp_group_translation(
+            &moving_cells,
+            anchor_slot,
+            target,
+            cols,
+            rows,
+        ) else {
+            return;
+        };
+        let desired: Vec<(usize, (usize, usize))> = moving
+            .iter()
+            .map(|&i| {
+                (
+                    i,
+                    (
+                        (cells[i].0 as isize + dx) as usize,
+                        (cells[i].1 as isize + dy) as usize,
+                    ),
+                )
+            })
+            .collect();
+        let moving_set: HashSet<usize> = moving.iter().copied().collect();
+        let reserved: HashSet<(usize, usize)> = desired.iter().map(|(_, cell)| *cell).collect();
+        let mut occupied: HashSet<(usize, usize)> = cells
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &cell)| (!moving_set.contains(&i)).then_some(cell))
+            .collect();
+        let collisions: Vec<usize> = desired
+            .iter()
+            .filter_map(|(_, target)| {
+                cells
+                    .iter()
+                    .position(|&current| current == *target)
+                    .filter(|i| !moving_set.contains(i))
+            })
+            .collect();
+        for occupant in collisions {
+            occupied.remove(&cells[occupant]);
+            let mut row = 0usize;
+            let free = loop {
+                if let Some(column) = (0..cols).find(|&column| {
+                    !occupied.contains(&(column, row)) && !reserved.contains(&(column, row))
+                }) {
+                    break (column, row);
+                }
+                row += 1;
+            };
+            cells[occupant] = free;
+            occupied.insert(free);
+        }
+        for (i, target) in desired {
+            cells[i] = target;
+        }
+    }
     b.selected = Some(index);
     let positions: BTreeMap<String, String> = b
         .entries
@@ -1551,6 +3589,7 @@ unsafe fn reorder_to_cell(block: u8, hwnd: HWND, index: usize, lp: LPARAM) {
         log_error(&format!("config save: {e}"));
     }
     drop(s);
+    sync_box_tooltips(block);
     InvalidateRect(hwnd, null(), 0);
 }
 unsafe fn rename_selected(block: u8, hwnd: HWND) {
@@ -1572,50 +3611,6 @@ unsafe fn rename_selected(block: u8, hwnd: HWND) {
         <= 32
     {
         log_error("Shell rename verb unavailable; rename was not performed");
-    }
-}
-
-unsafe fn move_selection(block: u8, key: u16) {
-    let mut s = state().lock().unwrap();
-    let cols = s.layout.columns(block);
-    let rows = s.layout.visible_rows(block, s.dpi);
-    let Some(b) = s.boxes.get_mut(&block) else {
-        return;
-    };
-    let Some(i) = b.selected else { return };
-    if i >= b.entries.len() {
-        return;
-    }
-    let mut cells = assigned_cells(&b.entries, &b.fence.item_positions, cols);
-    let (col, row) = cells[i];
-    let target = if key == VK_LEFT {
-        col.checked_sub(1).map(|c| (c, row))
-    } else if key == VK_RIGHT {
-        (col + 1 < cols).then_some((col + 1, row))
-    } else if key == VK_UP {
-        row.checked_sub(1).map(|r| (col, r))
-    } else {
-        (row + 1 < rows).then_some((col, row + 1))
-    };
-    let Some(target) = target else { return };
-    if let Some(occupant) = cells.iter().position(|&c| c == target).filter(|&j| j != i) {
-        cells[occupant] = (col, row);
-    }
-    cells[i] = target;
-    let map: BTreeMap<String, String> = b
-        .entries
-        .iter()
-        .zip(cells.iter())
-        .map(|(entry, &(c, r))| (entry.name.clone(), format!("{c},{r}")))
-        .collect();
-    b.fence.item_positions = map.clone();
-    let sub = b.fence.sub;
-    let hwnd = b.hwnd;
-    s.config.set_item_positions(block, sub, &map);
-    let _ = s.config.save();
-    drop(s);
-    if !hwnd.is_null() {
-        InvalidateRect(hwnd, null(), 0);
     }
 }
 
@@ -1647,11 +3642,17 @@ unsafe fn paint_topbar(hwnd: HWND) {
     SetBkMode(dc, TRANSPARENT as i32);
     // green dot + Desktop (C# left cluster)
     {
-        let brush = CreateSolidBrush(0x00a3_d063);
-        let pen = CreatePen(0, 1, 0x00a3_d063);
+        let brush = CreateSolidBrush(BAR_ACCENT);
+        let pen = CreatePen(0, 1, BAR_ACCENT);
         let old_brush = SelectObject(dc, brush as _);
         let old_pen = SelectObject(dc, pen as _);
-        Ellipse(dc, scale(10, s.dpi), scale(9, s.dpi), scale(20, s.dpi), scale(19, s.dpi));
+        Ellipse(
+            dc,
+            scale(10, s.dpi),
+            scale(9, s.dpi),
+            scale(20, s.dpi),
+            scale(19, s.dpi),
+        );
         SelectObject(dc, old_brush);
         SelectObject(dc, old_pen);
         DeleteObject(brush);
@@ -1674,56 +3675,108 @@ unsafe fn paint_topbar(hwnd: HWND) {
     );
     for (idx, block) in [2u8, 3, 4].iter().enumerate() {
         let x = BAR_BTN_X + idx as i32 * BAR_BTN_STEP;
-        let label = s.boxes.get(block).map(|b| {
-            format!("{}{}", b.fence.title, if b.fence.locked { " 🔒" } else { "" })
-        }).unwrap_or_else(|| format!("分区{block}"));
-        draw_button(dc, scale(x, s.dpi), scale(3, s.dpi), scale(BAR_BTN_W, s.dpi),
-            scale(22, s.dpi), &label,
-            s.boxes.get(block).map(|b| !b.fence.hidden).unwrap_or(false), s.dpi);
+        let label = s
+            .boxes
+            .get(block)
+            .map(|b| {
+                format!(
+                    "{}{}",
+                    b.fence.title,
+                    if b.fence.locked { " 🔒" } else { "" }
+                )
+            })
+            .unwrap_or_else(|| format!("分区{block}"));
+        draw_button(
+            dc,
+            scale(x, s.dpi),
+            scale(3, s.dpi),
+            scale(BAR_BTN_W, s.dpi),
+            scale(22, s.dpi),
+            &label,
+            s.boxes.get(block).map(|b| !b.fence.hidden).unwrap_or(false),
+            s.dpi,
+        );
     }
-    draw_button(dc, scale(BAR_REVIEW_X, s.dpi), scale(3, s.dpi), scale(BAR_REVIEW_W, s.dpi),
-        scale(22, s.dpi), "快捷方式复查", false, s.dpi);
+    draw_button(
+        dc,
+        scale(BAR_REVIEW_X, s.dpi),
+        scale(3, s.dpi),
+        scale(BAR_REVIEW_W, s.dpi),
+        scale(22, s.dpi),
+        "快捷方式复查",
+        false,
+        s.dpi,
+    );
+    // Scheme A monitor line: right-aligned in the middle column, same 28 DIP row.
+    let monitor_items = s.config.monitor_items();
+    paint_monitor(
+        dc,
+        s.dpi,
+        s.screen_width,
+        s.bar_height,
+        s.config.show_monitor(),
+        &monitor_items,
+    );
     // right cluster: version, search (EDIT child), work, date/time
     // Version: 12 DIP muted, right-aligned 8 DIP before the search box
     // (C# Margin 0,0,8,0); real-font width ~32 DIP fits the 48 DIP slot.
-    text(
-        dc,
-        RECT {
-            left: scale(bar_search_x(s.screen_width, s.dpi) - 48, s.dpi),
-            top: 0,
-            right: scale(bar_search_x(s.screen_width, s.dpi) - 8, s.dpi),
-            bottom: s.bar_height,
-        },
-        VERSION_LABEL,
-        TEXT_MUTED,
-        s.dpi,
-        FONT_SMALL_DIP,
-        FONT_NORMAL,
-        DT_RIGHT,
-    );
+    if s.config.show_version() {
+        text(
+            dc,
+            RECT {
+                left: scale(bar_search_x(s.screen_width, s.dpi) - 48, s.dpi),
+                top: 0,
+                right: scale(bar_search_x(s.screen_width, s.dpi) - 8, s.dpi),
+                bottom: s.bar_height,
+            },
+            VERSION_LABEL,
+            TEXT_MUTED,
+            s.dpi,
+            FONT_SMALL_DIP,
+            FONT_NORMAL,
+            DT_RIGHT,
+        );
+    }
     let b5 = s.boxes.get(&5);
-    let label = b5.map(|b| format!("{}{}", b.fence.title,
-        if b.fence.locked { " 🔒" } else { "" })).unwrap_or_else(|| "工作分区".into());
-    draw_button(dc, scale(bar_work_x(s.screen_width, s.dpi), s.dpi), scale(3, s.dpi),
-        scale(BAR_WORK_W, s.dpi), scale(22, s.dpi), &label,
-        b5.map(|b| !b.fence.hidden).unwrap_or(false), s.dpi);
+    let label = b5
+        .map(|b| {
+            format!(
+                "{}{}",
+                b.fence.title,
+                if b.fence.locked { " 🔒" } else { "" }
+            )
+        })
+        .unwrap_or_else(|| "工作分区".into());
+    draw_button(
+        dc,
+        scale(bar_work_x(s.screen_width, s.dpi), s.dpi),
+        scale(3, s.dpi),
+        scale(BAR_WORK_W, s.dpi),
+        scale(22, s.dpi),
+        &label,
+        b5.map(|b| !b.fence.hidden).unwrap_or(false),
+        s.dpi,
+    );
     // Clock: 13 DIP, right-aligned to the 12 DIP right margin; real-font
     // width ~122 DIP fits the 138 DIP slot (bitmap font measured ~105).
-    text(
-        dc,
-        RECT {
-            left: scale(bar_clock_x(s.screen_width, s.dpi), s.dpi),
-            top: 0,
-            right: s.screen_width - scale(12, s.dpi),
-            bottom: s.bar_height,
-        },
-        &chrono_like_clock(),
-        TEXT_MAIN,
-        s.dpi,
-        FONT_BAR_DIP,
-        FONT_NORMAL,
-        DT_RIGHT,
-    );
+    let clock = chrono_like_clock(&s.config);
+    if !clock.is_empty() {
+        text(
+            dc,
+            RECT {
+                left: scale(bar_clock_x(s.screen_width, s.dpi), s.dpi),
+                top: 0,
+                right: s.screen_width - scale(12, s.dpi),
+                bottom: s.bar_height,
+            },
+            &clock,
+            TEXT_MAIN,
+            s.dpi,
+            FONT_BAR_DIP,
+            FONT_NORMAL,
+            DT_RIGHT,
+        );
+    }
     fill(
         dc,
         RECT {
@@ -1736,6 +3789,153 @@ unsafe fn paint_topbar(hwnd: HWND) {
     );
     EndPaint(hwnd, &p);
 }
+/// Draw the single monitor line centered in the middle column. Network arrows
+/// are larger and bold; all text widths are measured with their actual fonts.
+///
+/// Called while `paint_topbar` holds the state lock, so it takes no lock of its own.
+/// Widths are measured with the real GDI font, so the level of detail drops exactly
+/// where the space runs out instead of overlapping the review button or the version.
+unsafe fn paint_monitor(
+    dc: HDC,
+    dpi: u32,
+    screen_width: i32,
+    bar_height: i32,
+    enabled: bool,
+    items: &BTreeMap<String, bool>,
+) {
+    if !enabled {
+        return;
+    }
+    let Some(snapshot) = laideskla::monitor::latest() else {
+        return;
+    };
+    let left = scale(bar_monitor_left(screen_width, dpi), dpi);
+    let right = scale(bar_monitor_right(screen_width, dpi), dpi);
+    let available = right - left;
+    if available <= 0 {
+        return;
+    }
+    let mut parts = monitor_bar::parts_with_network_directions(
+        &snapshot,
+        items.get("network").copied().unwrap_or(true),
+        items.get("networkUpload").copied().unwrap_or(true),
+        items.get("networkDownload").copied().unwrap_or(true),
+    );
+    parts.retain_mut(|part| {
+        let metric = part.runs.first().map(|run| run.text.as_str()).unwrap_or("");
+        let key = if metric == "↑" || metric == "↓" {
+            "network"
+        } else if metric.starts_with("CPU") {
+            "cpu"
+        } else if metric.starts_with("MEM") {
+            "memory"
+        } else if metric.starts_with("GPU") || part.tier == monitor_bar::TIER_MEDIUM {
+            "gpu"
+        } else {
+            "disk"
+        };
+        if !items.get(key).copied().unwrap_or(true) {
+            return false;
+        }
+        if !items.get("temperature").copied().unwrap_or(true) {
+            if metric.starts_with("CPU温度") {
+                return false;
+            }
+            part.runs
+                .retain(|run| !run.text.trim().ends_with('C') && run.text != " --");
+        }
+        !part.runs.is_empty()
+    });
+    let measure = |text: &str| {
+        let (size, weight) = if matches!(text, "↑" | "↓") {
+            (FONT_MONITOR_ARROW_DIP, FONT_BOLD)
+        } else {
+            (FONT_MONITOR_DIP, FONT_NORMAL)
+        };
+        let previous = SelectObject(dc, ui_font(dpi, size, weight) as _);
+        let width = text_width(dc, text);
+        SelectObject(dc, previous);
+        width
+    };
+    let runs = monitor_bar::fit(&parts, available, &measure);
+    let widths: Vec<i32> = runs.iter().map(|run| measure(&run.text)).collect();
+    let total_width: i32 = widths.iter().sum();
+    let mut x = left + (available - total_width).max(0) / 2;
+    for (run, width) in runs.iter().zip(widths.iter()) {
+        let color = match run.tone {
+            monitor_bar::Tone::Muted => TEXT_MUTED,
+            monitor_bar::Tone::Value => TEXT_MAIN,
+            monitor_bar::Tone::Alert => BAR_ACCENT,
+        };
+        let (size, weight) = if matches!(run.text.as_str(), "↑" | "↓") {
+            (FONT_MONITOR_ARROW_DIP, FONT_BOLD)
+        } else {
+            (FONT_MONITOR_DIP, FONT_NORMAL)
+        };
+        text(
+            dc,
+            RECT {
+                left: x,
+                top: 0,
+                right: x + width,
+                bottom: bar_height,
+            },
+            &run.text,
+            color,
+            dpi,
+            size,
+            weight,
+            DT_LEFT,
+        );
+        x += width;
+    }
+}
+
+/// Start the background sampler when the config allows it and none is running.
+///
+/// The thread does all collection itself, so this only costs a `CreateThread`.
+unsafe fn start_monitor() {
+    let (enabled, interval, owner, running) = {
+        let s = state().lock().unwrap();
+        (
+            s.config.show_monitor(),
+            s.config.monitor_interval_ms(),
+            s.bar_hwnd,
+            s.monitor.is_some(),
+        )
+    };
+    if !enabled || running || owner.is_null() {
+        return;
+    }
+    let thread = laideskla::monitor::spawn(owner as usize, interval, log_error);
+    log_error(&format!(
+        "monitor: sampling every {} ms",
+        thread.interval_ms()
+    ));
+    state().lock().unwrap().monitor = Some(thread);
+}
+
+/// Switch the monitor line on or off and persist the choice. Stopping joins the thread
+/// outside the state lock so PDH/NVML are released before the window goes away.
+unsafe fn set_monitor_enabled(enabled: bool) {
+    let stopped = {
+        let mut s = state().lock().unwrap();
+        s.config.set_show_monitor(enabled);
+        if let Err(error) = s.config.save() {
+            log_error(&format!("config save after toggling monitor: {error}"));
+        }
+        s.monitor.take()
+    };
+    drop(stopped);
+    if enabled {
+        start_monitor();
+    }
+    let bar = state().lock().unwrap().bar_hwnd;
+    if !bar.is_null() {
+        InvalidateRect(bar, null(), 0);
+    }
+}
+
 fn request_icon_load(block: u8, key: String, path: PathBuf, dpi: u32) {
     std::thread::spawn(move || {
         // Serialize shell icon extraction (C# used a 4-wide gate):
@@ -1760,7 +3960,8 @@ fn request_icon_load(block: u8, key: String, path: PathBuf, dpi: u32) {
             );
             (result != 0 && !info.hIcon.is_null()).then_some(info.hIcon as usize)
         });
-        let (window, discard) = {
+        let mut discard = Vec::new();
+        let window = {
             let Some(state) = STATE.get() else {
                 if let Some(icon) = icon {
                     unsafe { DestroyIcon(icon as _) };
@@ -1770,24 +3971,22 @@ fn request_icon_load(block: u8, key: String, path: PathBuf, dpi: u32) {
             let mut state = state.lock().unwrap();
             state.icon_loading.remove(&key);
             if state.shutting_down {
-                (null_mut(), icon)
+                if let Some(icon) = icon {
+                    discard.push(Arc::new(CachedIcon(icon)));
+                }
+                null_mut()
             } else if let Some(icon) = icon {
-                state.icon_cache.insert(key, icon);
-                (
-                    state
-                        .boxes
-                        .get(&block)
-                        .map(|fence| fence.hwnd)
-                        .unwrap_or(null_mut()),
-                    None,
-                )
+                discard.extend(state.icon_cache.insert(key, Arc::new(CachedIcon(icon))));
+                state
+                    .boxes
+                    .get(&block)
+                    .map(|fence| fence.hwnd)
+                    .unwrap_or(null_mut())
             } else {
-                (null_mut(), None)
+                null_mut()
             }
         };
-        if let Some(icon) = discard {
-            unsafe { DestroyIcon(icon as _) };
-        }
+        drop(discard);
         if !window.is_null() {
             unsafe { InvalidateRect(window, null(), 0) };
         }
@@ -1797,7 +3996,7 @@ fn request_icon_load(block: u8, key: String, path: PathBuf, dpi: u32) {
 unsafe fn paint_box(hwnd: HWND, block: u8) {
     let mut p: PAINTSTRUCT = zeroed();
     let dc = BeginPaint(hwnd, &mut p);
-    let (entries, fence, layout, dpi, sel, drop_target, cache, show_dividers) = {
+    let (entries, fence, layout, dpi, selection, drop_target, show_dividers, show_overflow) = {
         let s = state().lock().unwrap();
         (
             s.boxes
@@ -1807,12 +4006,15 @@ unsafe fn paint_box(hwnd: HWND, block: u8) {
             s.boxes.get(&block).map(|b| b.fence.clone()),
             s.layout,
             s.dpi,
-            s.boxes.get(&block).and_then(|b| b.selected),
+            s.boxes
+                .get(&block)
+                .map(|b| b.selection.clone())
+                .unwrap_or_default(),
             s.drop_target
                 .filter(|(target_block, _, _)| *target_block == block)
                 .map(|(_, c, r)| (c, r)),
-            s.icon_cache.clone(),
             s.config.show_dividers(),
+            s.config.overflow_badge(),
         )
     };
     let mut cr: RECT = zeroed();
@@ -1825,19 +4027,39 @@ unsafe fn paint_box(hwnd: HWND, block: u8) {
     };
     let cols = layout.columns(block);
     let rows = layout.visible_rows(block, dpi);
+    let top_padding = layout.grid_top_padding_px(dpi);
     // Saved sparse cells (C# IconLayout.Assign), not compacted index
     // order: an icon saved at (5,3) must paint there, and empty cells
     // stay empty so they can be drop targets.
     let cells = assigned_cells(&entries, &fence.item_positions, cols);
+    if entries.is_empty() {
+        let message = wide("把文件拖到这里");
+        let mut placeholder = RECT {
+            left: scale(8, dpi),
+            top: scale(8, dpi),
+            right: (cr.right - scale(8, dpi)).max(scale(8, dpi)),
+            bottom: (cr.bottom - scale(8, dpi)).max(scale(8, dpi)),
+        };
+        SetTextColor(dc, TEXT_MUTED);
+        let old_font = SelectObject(dc, ui_font(dpi, FONT_SMALL_DIP, FONT_NORMAL) as _);
+        DrawTextW(
+            dc,
+            message.as_ptr(),
+            (message.len() - 1) as i32,
+            &mut placeholder,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        SelectObject(dc, old_font);
+    }
     if let Some((c, r)) = drop_target {
         if r < rows {
             fill(
                 dc,
                 RECT {
                     left: c as i32 * layout.cell_width_px,
-                    top: r as i32 * layout.cell_height_px,
+                    top: top_padding + r as i32 * layout.cell_height_px,
                     right: (c as i32 + 1) * layout.cell_width_px,
-                    bottom: (r as i32 + 1) * layout.cell_height_px,
+                    bottom: top_padding + (r as i32 + 1) * layout.cell_height_px,
                 },
                 0x003f_735f,
             );
@@ -1849,8 +4071,8 @@ unsafe fn paint_box(hwnd: HWND, block: u8) {
             continue;
         }
         let x = col as i32 * layout.cell_width_px;
-        let y = row as i32 * layout.cell_height_px;
-        if Some(i) == sel && Some((col, row)) != drop_target {
+        let y = top_padding + row as i32 * layout.cell_height_px;
+        if selection.contains(&i) && Some((col, row)) != drop_target {
             fill(
                 dc,
                 RECT {
@@ -1878,7 +4100,10 @@ unsafe fn paint_box(hwnd: HWND, block: u8) {
             }
             Err(_) => path.to_string_lossy().into_owned(),
         };
-        let icon = cache.get(&key).copied();
+        let icon = {
+            let s = state().lock().unwrap();
+            s.icon_cache.get(&key).cloned()
+        };
         if icon.is_none() {
             let should_load = {
                 let mut s = state().lock().unwrap();
@@ -1893,7 +4118,7 @@ unsafe fn paint_box(hwnd: HWND, block: u8) {
                 dc,
                 x + ((layout.cell_width_px - scale(48, dpi)) / 2),
                 y,
-                h as *mut c_void,
+                h.0 as *mut c_void,
                 scale(48, dpi),
                 scale(48, dpi),
                 0,
@@ -1907,14 +4132,32 @@ unsafe fn paint_box(hwnd: HWND, block: u8) {
         draw_icon_label(
             dc,
             RECT {
-                left: x + 2,
+                left: x + scale(8, dpi),
                 top: y + scale(53, dpi),
-                right: x + layout.cell_width_px - 2,
-                bottom: y + layout.cell_height_px - scale(2, dpi),
+                right: x + layout.cell_width_px - scale(8, dpi),
+                bottom: y + layout.cell_height_px - scale(8, dpi),
             },
             &display_entry_name(&e.name),
             dpi,
         );
+    }
+    let hidden = overflow_indices(&cells, cols, rows);
+    if show_overflow && !hidden.is_empty() {
+        let badge_text = format!("+{}", hidden.len());
+        let badge = overflow_badge_rect(cr, dpi, &badge_text);
+        fill(dc, badge, BAR_BG);
+        SetTextColor(dc, BAR_ACCENT);
+        let old_font = SelectObject(dc, ui_font(dpi, FONT_SMALL_DIP, FONT_SEMIBOLD) as _);
+        let text = wide(&badge_text);
+        let mut text_rect = badge;
+        DrawTextW(
+            dc,
+            text.as_ptr(),
+            (text.len() - 1) as i32,
+            &mut text_rect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        SelectObject(dc, old_font);
     }
     if show_dividers {
         // C# FolderBox border: 1 DIP, white at alpha 0x66 over the desktop
@@ -1923,29 +4166,383 @@ unsafe fn paint_box(hwnd: HWND, block: u8) {
         // adjacent visible boxes share an edge, giving the zone dividers.
         let bg = GetSysColor(COLOR_DESKTOP);
         let blend = |c: u32| (0x66 * 255 + 0x99 * c) / 255;
-        let color = blend(bg & 0xff)
-            | (blend((bg >> 8) & 0xff) << 8)
-            | (blend((bg >> 16) & 0xff) << 16);
+        let color =
+            blend(bg & 0xff) | (blend((bg >> 8) & 0xff) << 8) | (blend((bg >> 16) & 0xff) << 16);
         let t = scale(1, dpi).max(1);
-        fill(dc, RECT { left: cr.left, top: cr.top, right: cr.right, bottom: cr.top + t }, color);
-        fill(dc, RECT { left: cr.left, top: cr.bottom - t, right: cr.right, bottom: cr.bottom }, color);
-        fill(dc, RECT { left: cr.left, top: cr.top, right: cr.left + t, bottom: cr.bottom }, color);
-        fill(dc, RECT { left: cr.right - t, top: cr.top, right: cr.right, bottom: cr.bottom }, color);
+        fill(
+            dc,
+            RECT {
+                left: cr.left,
+                top: cr.top,
+                right: cr.right,
+                bottom: cr.top + t,
+            },
+            color,
+        );
+        fill(
+            dc,
+            RECT {
+                left: cr.left,
+                top: cr.bottom - t,
+                right: cr.right,
+                bottom: cr.bottom,
+            },
+            color,
+        );
+        fill(
+            dc,
+            RECT {
+                left: cr.left,
+                top: cr.top,
+                right: cr.left + t,
+                bottom: cr.bottom,
+            },
+            color,
+        );
+        fill(
+            dc,
+            RECT {
+                left: cr.right - t,
+                top: cr.top,
+                right: cr.right,
+                bottom: cr.bottom,
+            },
+            color,
+        );
     }
     EndPaint(hwnd, &p);
+}
+
+fn overflow_badge_rect(client: RECT, dpi: u32, label: &str) -> RECT {
+    let width_dip = ((label.chars().count() as i32) * 8 + 16).max(40);
+    let width = scale(width_dip, dpi).min(client.right.max(1));
+    let height = scale(20, dpi).min(client.bottom.max(1));
+    let right = (client.right - scale(4, dpi)).max(width);
+    let left = (right - width).max(0);
+    let top = scale(4, dpi).min(client.bottom.saturating_sub(height).max(0));
+    RECT {
+        left,
+        top,
+        right: right.min(client.right),
+        bottom: (top + height).min(client.bottom),
+    }
+}
+
+unsafe fn overflow_badge_hit(block: u8, hwnd: HWND, lp: LPARAM) -> bool {
+    let (enabled, entries, positions, columns, rows, dpi) = {
+        let s = state().lock().unwrap();
+        let Some(box_state) = s.boxes.get(&block) else {
+            return false;
+        };
+        (
+            s.config.overflow_badge(),
+            box_state.entries.clone(),
+            box_state.fence.item_positions.clone(),
+            s.layout.columns(block),
+            s.layout.visible_rows(block, s.dpi),
+            s.dpi,
+        )
+    };
+    if !enabled {
+        return false;
+    }
+    let cells = assigned_cells(&entries, &positions, columns);
+    let count = overflow_indices(&cells, columns, rows).len();
+    if count == 0 {
+        return false;
+    }
+    let label = format!("+{count}");
+    let mut client: RECT = zeroed();
+    GetClientRect(hwnd, &mut client);
+    let badge = overflow_badge_rect(client, dpi, &label);
+    let x = (lp as u32 & 0xffff) as i16 as i32;
+    let y = ((lp as u32 >> 16) & 0xffff) as i16 as i32;
+    x >= badge.left && x < badge.right && y >= badge.top && y < badge.bottom
+}
+
+fn overflow_paths(block: u8) -> Vec<PathBuf> {
+    let s = state().lock().unwrap();
+    let Some(box_state) = s.boxes.get(&block) else {
+        return Vec::new();
+    };
+    let columns = s.layout.columns(block);
+    let rows = s.layout.visible_rows(block, s.dpi);
+    let cells = assigned_cells(&box_state.entries, &box_state.fence.item_positions, columns);
+    overflow_indices(&cells, columns, rows)
+        .into_iter()
+        .filter_map(|index| box_state.entries.get(index))
+        .map(|entry| box_state.fence.path.join(&entry.name))
+        .collect()
+}
+
+unsafe fn show_overflow_popup(block: u8, owner: HWND) {
+    let paths = overflow_paths(block);
+    if paths.is_empty() {
+        return;
+    }
+    let (mut popup, dpi, instance) = {
+        let s = state().lock().unwrap();
+        (s.overflow_popup_hwnd, s.dpi, GetModuleHandleW(null()))
+    };
+    if popup.is_null() {
+        let mut owner_rect: RECT = zeroed();
+        GetWindowRect(owner, &mut owner_rect);
+        let screen_width = GetSystemMetrics(SM_CXSCREEN).max(800);
+        let screen_height =
+            GetSystemMetrics(windows_sys::Win32::UI::WindowsAndMessaging::SM_CYSCREEN).max(600);
+        let width = scale(360, dpi)
+            .min(screen_width - scale(24, dpi))
+            .max(scale(240, dpi));
+        let height = scale(440, dpi)
+            .min(screen_height - scale(80, dpi))
+            .max(scale(240, dpi));
+        let x = (owner_rect.right - width).clamp(scale(12, dpi), screen_width - width);
+        let y = (owner_rect.bottom - height).clamp(scale(12, dpi), screen_height - height);
+        popup = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            wide(CLASS_OVERFLOW).as_ptr(),
+            wide("溢出项目（临时查看，不改变布局）").as_ptr(),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+            x,
+            y,
+            width,
+            height,
+            owner,
+            null_mut(),
+            instance,
+            null(),
+        );
+        if popup.is_null() {
+            log_error("overflow popup: CreateWindowExW failed");
+            return;
+        }
+        let list = GetDlgItem(popup, OVERFLOW_LIST_ID as i32);
+        let mut s = state().lock().unwrap();
+        s.overflow_popup_hwnd = popup;
+        s.overflow_list_hwnd = list;
+    }
+    let list = GetDlgItem(popup, OVERFLOW_LIST_ID as i32);
+    {
+        let mut s = state().lock().unwrap();
+        s.overflow_items = paths.clone();
+        s.overflow_list_hwnd = list;
+    }
+    if !list.is_null() {
+        SendMessageW(list, LB_RESETCONTENT, 0, 0);
+        for path in &paths {
+            let label = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            let text = wide(&label);
+            SendMessageW(list, LB_ADDSTRING, 0, text.as_ptr() as LPARAM);
+        }
+        SendMessageW(list, LB_SETCURSEL, 0, 0);
+    }
+    ShowWindow(popup, SW_SHOWNORMAL);
+    SetForegroundWindow(popup);
+    if !list.is_null() {
+        SetFocus(list);
+    }
+}
+
+unsafe fn open_selected_overflow(popup: HWND) {
+    let list = GetDlgItem(popup, OVERFLOW_LIST_ID as i32);
+    if list.is_null() {
+        return;
+    }
+    let selected = SendMessageW(list, LB_GETCURSEL, 0, 0);
+    if selected < 0 {
+        return;
+    }
+    let target = state()
+        .lock()
+        .unwrap()
+        .overflow_items
+        .get(selected as usize)
+        .cloned();
+    let Some(target) = target else {
+        return;
+    };
+    let path = wide(&target.to_string_lossy());
+    if ShellExecuteW(
+        popup,
+        wide("open").as_ptr(),
+        path.as_ptr(),
+        null(),
+        null(),
+        SW_SHOWNORMAL,
+    ) as isize
+        <= 32
+    {
+        log_error(&format!("overflow open failed: {}", target.display()));
+    }
+    ShowWindow(popup, SW_HIDE);
+}
+
+unsafe extern "system" fn overflow_popup_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CREATE => {
+            let dpi = state().lock().unwrap().dpi;
+            let list = CreateWindowExW(
+                WS_EX_CLIENTEDGE,
+                wide("LISTBOX").as_ptr(),
+                wide("").as_ptr(),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_VSCROLL
+                    | LBS_NOTIFY as u32
+                    | LBS_HASSTRINGS as u32
+                    | LBS_NOINTEGRALHEIGHT as u32,
+                6,
+                6,
+                280,
+                360,
+                hwnd,
+                OVERFLOW_LIST_ID as *mut c_void,
+                GetModuleHandleW(null()),
+                null(),
+            );
+            if !list.is_null() {
+                SendMessageW(
+                    list,
+                    0x0030,
+                    ui_font(dpi, FONT_SMALL_DIP, FONT_NORMAL) as usize,
+                    1,
+                );
+                let old_proc = SetWindowLongPtrW(
+                    list,
+                    GWLP_WNDPROC,
+                    overflow_list_proc as *const () as usize as isize,
+                );
+                if old_proc != 0 {
+                    let _ = OVERFLOW_LIST_OLD_PROC.set(old_proc);
+                }
+            }
+            0
+        }
+        WM_SIZE => {
+            let list = GetDlgItem(hwnd, OVERFLOW_LIST_ID as i32);
+            let mut client: RECT = zeroed();
+            GetClientRect(hwnd, &mut client);
+            if !list.is_null() {
+                MoveWindow(
+                    list,
+                    6,
+                    6,
+                    (client.right - 12).max(1),
+                    (client.bottom - 12).max(1),
+                    1,
+                );
+            }
+            0
+        }
+        WM_COMMAND if (wp & 0xffff) == OVERFLOW_LIST_ID && ((wp >> 16) & 0xffff) == LBN_DBLCLK => {
+            open_selected_overflow(hwnd);
+            0
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            let mut s = state().lock().unwrap();
+            if s.overflow_popup_hwnd == hwnd {
+                s.overflow_popup_hwnd = null_mut();
+                s.overflow_list_hwnd = null_mut();
+                s.overflow_items.clear();
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe extern "system" fn overflow_list_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    if msg == WM_KEYDOWN {
+        let popup = state().lock().unwrap().overflow_popup_hwnd;
+        if wp as u16 == VK_ESCAPE {
+            if !popup.is_null() {
+                ShowWindow(popup, SW_HIDE);
+            }
+            return 0;
+        }
+        if wp as u16 == VK_RETURN {
+            if !popup.is_null() {
+                open_selected_overflow(popup);
+            }
+            return 0;
+        }
+    }
+    if let Some(old) = OVERFLOW_LIST_OLD_PROC.get().copied() {
+        let procedure: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+            std::mem::transmute(old);
+        CallWindowProcW(Some(procedure), hwnd, msg, wp, lp)
+    } else {
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+unsafe fn show_box_window(hwnd: HWND, visible: bool) {
+    if hwnd.is_null() {
+        return;
+    }
+    if !visible {
+        ShowWindow(hwnd, SW_HIDE);
+        return;
+    }
+    let fade = state().lock().unwrap().config.partition_fade_enabled();
+    if !fade {
+        ShowWindow(hwnd, SW_SHOWNA);
+        return;
+    }
+    fade_in_box(hwnd);
+}
+
+unsafe fn fade_in_box(hwnd: HWND) {
+    const STEPS: u8 = 6;
+    const STEP_DELAY: Duration = Duration::from_millis(15);
+    let old_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, old_style | WS_EX_LAYERED as isize);
+    if SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA) == 0 {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, old_style);
+        ShowWindow(hwnd, SW_SHOWNA);
+        return;
+    }
+    ShowWindow(hwnd, SW_SHOWNA);
+    InvalidateRect(hwnd, null(), 0);
+    UpdateWindow(hwnd);
+    for step in 1..=STEPS {
+        let alpha = (u16::from(step) * 255 / u16::from(STEPS)) as u8;
+        SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+        std::thread::sleep(STEP_DELAY);
+    }
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, old_style);
+    InvalidateRect(hwnd, null(), 0);
 }
 
 unsafe fn toggle_bar(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
-    let (registered, width, height, callback) = {
+    let (registered, width, height, callback, fullscreen_hidden) = {
         let s = state().lock().unwrap();
         (
             s.appbar_registered,
             s.screen_width,
             s.bar_height,
             s.appbar_callback,
+            s.fullscreen_hidden,
         )
     };
     // ShowWindow synchronously sends WM_SHOWWINDOW/WM_WINDOWPOSCHANGED
@@ -1974,13 +4571,32 @@ unsafe fn toggle_bar(hwnd: HWND) {
                 log_error(&format!("config save after showing top bar: {error}"));
             }
         }
-        ShowWindow(hwnd, SW_SHOW);
+        ShowWindow(
+            hwnd,
+            if fullscreen_hidden {
+                SW_HIDE
+            } else {
+                SW_SHOWNA
+            },
+        );
     }
     let _ = ensure_embedded(true);
+    {
+        let snapshot = current_geometry(hwnd);
+        let mut s = state().lock().unwrap();
+        if s.appbar_registered {
+            s.geometry.note_applied(snapshot, Instant::now());
+        } else {
+            s.geometry.note_layout(snapshot);
+        }
+    }
 }
 
 unsafe fn toggle_from_bar(hwnd: HWND, x: i32) {
-    let (dpi, width) = { let s = state().lock().unwrap(); (s.dpi, s.screen_width) };
+    let (dpi, width) = {
+        let s = state().lock().unwrap();
+        (s.dpi, s.screen_width)
+    };
     let block = bar_block_at(x, width, dpi);
     if !(2..=5).contains(&block) {
         return;
@@ -1999,9 +4615,7 @@ unsafe fn toggle_from_bar(hwnd: HWND, x: i32) {
         })
     };
     if let Some((h, visible)) = shown {
-        if !h.is_null() {
-            ShowWindow(h, if visible { SW_SHOWNA } else { SW_HIDE });
-        }
+        show_box_window(h, visible);
         if !hwnd.is_null() {
             InvalidateRect(hwnd, null(), 0);
         }
@@ -2013,7 +4627,9 @@ unsafe fn bar_menu(hwnd: HWND, x: i32, y: i32) {
         (s.dpi, s.screen_width, s.root.clone())
     };
     let block = bar_block_at(x, width, dpi);
-    if block == 0 { return; }
+    if block == 0 {
+        return;
+    }
     let parts = scan_block(&root, block).unwrap_or_default();
     let menu = CreatePopupMenu();
     if menu.is_null() {
@@ -2052,7 +4668,7 @@ unsafe fn bar_menu(hwnd: HWND, x: i32, y: i32) {
     };
     let selected_positions =
         selected_part.map(|part| config_positions_for_sub(&s.config, block, part.id.sub));
-    let (f, box_hwnd) = {
+    let (f, box_hwnd, switched) = {
         let Some(b) = s.boxes.get_mut(&block) else {
             return;
         };
@@ -2072,7 +4688,7 @@ unsafe fn bar_menu(hwnd: HWND, x: i32, y: i32) {
         } else {
             return;
         }
-        (b.fence.clone(), b.hwnd)
+        (b.fence.clone(), b.hwnd, chosen != 2000)
     };
     s.config
         .update_fence(block, f.sub, &f.title, &f.path, f.hidden, f.locked);
@@ -2080,88 +4696,134 @@ unsafe fn bar_menu(hwnd: HWND, x: i32, y: i32) {
         log_error(&format!("config save: {e}"));
     }
     drop(s);
-    if !box_hwnd.is_null() {
-        ShowWindow(box_hwnd, if !f.hidden { SW_SHOWNA } else { SW_HIDE });
+    if switched && !box_hwnd.is_null() {
+        show_box_window(box_hwnd, !f.hidden);
+        sync_box_tooltips(block);
         InvalidateRect(box_hwnd, null(), 0);
     }
     InvalidateRect(hwnd, null(), 0);
 }
 
-unsafe fn show_search_results(owner: HWND) {
-    let (query, root, desktop) = {
-        let s = state().lock().unwrap();
-        (
-            s.search.trim().to_lowercase(),
-            s.root.clone(),
-            desktop_fallback(),
+fn build_search_results(
+    root: &Path,
+    scope: &BTreeMap<String, bool>,
+    query: &str,
+    use_pinyin: bool,
+) -> Vec<SearchResult> {
+    if query.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut roots = Vec::<(PathBuf, String, bool)>::new();
+    if scope.get("desktop").copied().unwrap_or(true) {
+        roots.push((search_desktop_path(), "桌面".into(), false));
+        if let Some(public) = std::env::var_os("PUBLIC") {
+            roots.push((
+                PathBuf::from(public).join("Desktop"),
+                "公共桌面".into(),
+                false,
+            ));
+        }
+    }
+    if scope.get("partitions").copied().unwrap_or(true) {
+        for block in 2..=5 {
+            for part in scan_block(root, block).unwrap_or_default() {
+                roots.push((part.path, format!("分区 {}", part.title), false));
+            }
+        }
+    }
+    if scope.get("startMenu").copied().unwrap_or(false) {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            roots.push((
+                PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs"),
+                "用户开始菜单".into(),
+                true,
+            ));
+        }
+        if let Some(program_data) = std::env::var_os("PROGRAMDATA") {
+            roots.push((
+                PathBuf::from(program_data).join(r"Microsoft\Windows\Start Menu\Programs"),
+                "公共开始菜单".into(),
+                true,
+            ));
+        }
+    }
+    let mut results = Vec::new();
+    let mut seen = HashSet::new();
+    append_search_directory_matches(&roots, query, use_pinyin, &mut seen, &mut results);
+    results.sort_by(|left, right| {
+        left.rank
+            .cmp(&right.rank)
+            .then_with(|| {
+                left.display
+                    .to_lowercase()
+                    .cmp(&right.display.to_lowercase())
+            })
+            .then_with(|| {
+                left.path
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .cmp(&right.path.to_string_lossy().to_lowercase())
+            })
+    });
+    results.truncate(256);
+    results
+}
+
+fn search_path_tail(path: &Path) -> String {
+    let Some(parent) = path.parent() else {
+        return String::new();
+    };
+    let current = parent.file_name().unwrap_or_default().to_string_lossy();
+    let previous = parent
+        .parent()
+        .and_then(Path::file_name)
+        .unwrap_or_default()
+        .to_string_lossy();
+    if previous.is_empty() {
+        current.into_owned()
+    } else {
+        format!("{previous}\\{current}")
+    }
+}
+
+fn search_desktop_path() -> PathBuf {
+    let mut path = [0u16; 260];
+    let result = unsafe {
+        SHGetFolderPathW(
+            null_mut(),
+            CSIDL_DESKTOPDIRECTORY as i32,
+            null_mut(),
+            SHGFP_TYPE_CURRENT as u32,
+            path.as_mut_ptr(),
         )
     };
-    if query.is_empty() {
-        return;
-    }
-    let mut records = Vec::<(PathBuf, String)>::new();
-    let mut dirs = vec![desktop];
-    if let Some(public) = std::env::var_os("PUBLIC") {
-        dirs.push(PathBuf::from(public).join("Desktop"));
-    }
-    for block in 2..=5 {
-        for part in scan_block(&root, block).unwrap_or_default() {
-            dirs.push(part.path);
+    if result >= 0 {
+        let length = path
+            .iter()
+            .position(|character| *character == 0)
+            .unwrap_or(path.len());
+        if length > 0 {
+            return PathBuf::from(String::from_utf16_lossy(&path[..length]));
         }
     }
-    for dir in dirs {
-        for entry in list_workspace_entries(&dir) {
-            let path = dir.join(&entry.name);
-            let hay = format!(
-                "{} {}",
-                display_entry_name(&entry.name),
-                path.to_string_lossy()
-            )
-            .to_lowercase();
-            if hay.contains(&query) {
-                records.push((path, display_entry_name(&entry.name)));
-            }
-        }
-    }
-    if records.is_empty() {
-        return;
-    }
-    let menu = CreatePopupMenu();
-    if menu.is_null() {
-        return;
-    }
-    for (i, (_, name)) in records.iter().take(64).enumerate() {
-        AppendMenuW(menu, MF_STRING, 3000 + i, wide(name).as_ptr());
-    }
-    let mut pt = windows_sys::Win32::Foundation::POINT {
-        x: 0,
-        y: scale(30, state().lock().unwrap().dpi),
-    };
-    ClientToScreen(owner, &mut pt);
-    let picked = TrackPopupMenu(menu, 0x0100 | 0x0002, pt.x, pt.y, 0, owner, null());
-    DestroyMenu(menu);
-    if picked >= 3000 {
-        if let Some((path, _)) = records.get((picked - 3000) as usize) {
-            let w = wide(&path.to_string_lossy());
-            if ShellExecuteW(
-                owner,
-                wide("open").as_ptr(),
-                w.as_ptr(),
-                null(),
-                null(),
-                SW_SHOWNORMAL,
-            ) as isize
-                <= 32
-            {
-                log_error(&format!("search open failed: {}", path.display()));
-            }
-        }
-    }
+    desktop_fallback()
 }
 
 fn hit_cell(block: u8, x: i32, y: i32) -> Option<laideskla::layout::GridCell> {
     let s = state().lock().unwrap();
     s.layout.hit_test(block, x, y, s.dpi)
+}
+fn clamp_drop_cell(block: u8, x: i32, y: i32) -> Option<laideskla::layout::GridCell> {
+    let s = state().lock().unwrap();
+    let columns = s.layout.columns(block);
+    let rows = s.layout.visible_rows(block, s.dpi);
+    if columns == 0 || rows == 0 {
+        return None;
+    }
+    let column = (x.max(0) / s.layout.cell_width_px).min(columns as i32 - 1) as usize;
+    let content_y = (y - s.layout.grid_top_padding_px(s.dpi)).max(0);
+    let row = (content_y / s.layout.cell_height_px).min(rows as i32 - 1) as usize;
+    Some(laideskla::layout::GridCell { column, row })
 }
 unsafe fn hit_index(block: u8, _hwnd: HWND, x: i32, y: i32) -> Option<usize> {
     let s = state().lock().unwrap();
@@ -2211,13 +4873,17 @@ fn assigned_cells(
     }
     cells.into_iter().map(|c| c.unwrap()).collect()
 }
-unsafe fn selected_path(block: u8) -> (PathBuf, usize) {
-    selected_path_opt(block).unwrap_or((PathBuf::new(), 0))
-}
 unsafe fn selected_path_opt(block: u8) -> Option<(PathBuf, usize)> {
     let s = state().lock().unwrap();
     let b = s.boxes.get(&block)?;
     let i = b.selected?;
+    if i >= b.entries.len()
+        || !assigned_cells(&b.entries, &b.fence.item_positions, s.layout.columns(block))
+            .get(i)
+            .is_some_and(|(_, row)| *row < s.layout.visible_rows(block, s.dpi))
+    {
+        return None;
+    }
     Some((b.fence.path.join(&b.entries[i].name), i))
 }
 fn entry_signature(v: &[WorkspaceEntry]) -> u64 {
@@ -2315,25 +4981,59 @@ fn work_area_bottom(_width: i32) -> i32 {
         }
     }
 }
-fn chrono_like_clock() -> String {
+fn chrono_like_clock(config: &ConfigDocument) -> String {
+    if !config.clock_visible() {
+        return String::new();
+    }
     let mut local: WinSystemTime = unsafe { zeroed() };
     unsafe { GetLocalTime(&mut local) };
-    let week = ["周日","周一","周二","周三","周四","周五","周六"][(local.day_of_week % 7) as usize];
-    format!("{}月{}日 {} {:02}:{:02}", local.month, local.day, week, local.hour, local.minute)
+    let mut parts = Vec::new();
+    if config.show_date() {
+        parts.push(format!("{}月{}日", local.month, local.day));
+    }
+    if config.show_weekday() {
+        parts.push(
+            ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+                [(local.day_of_week % 7) as usize]
+                .to_owned(),
+        );
+    }
+    let hour = if config.clock_format() == "12h" {
+        match local.hour % 12 {
+            0 => 12,
+            value => value,
+        }
+    } else {
+        local.hour
+    };
+    let suffix = if config.clock_format() == "12h" {
+        if local.hour < 12 {
+            " AM"
+        } else {
+            " PM"
+        }
+    } else {
+        ""
+    };
+    parts.push(format!("{hour:02}:{:02}{suffix}", local.minute));
+    parts.join(" ")
+}
+fn log_timestamp() -> String {
+    let mut local: WinSystemTime = unsafe { zeroed() };
+    unsafe { GetLocalTime(&mut local) };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+        local.year,
+        local.month,
+        local.day,
+        local.hour,
+        local.minute,
+        local.second,
+        local.milliseconds
+    )
 }
 fn log_error(s: &str) {
-    let p = std::env::var_os("TEMP")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("LaiDeskLa-rust-ui.log");
-    let _ = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(p)
-        .and_then(|mut f| {
-            use std::io::Write;
-            writeln!(f, "{s}")
-        });
+    let _ = laideskla::logging::append_timestamped(&ui_log_path(), &log_timestamp(), s);
 }
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_button(
@@ -2347,7 +5047,16 @@ unsafe fn draw_button(
     dpi: u32,
 ) {
     if active {
-        fill(dc, RECT { left: x, top: y, right: x + w, bottom: y + h }, BUTTON_ACTIVE);
+        fill(
+            dc,
+            RECT {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            },
+            BUTTON_ACTIVE,
+        );
     }
     // C# BarButton: Padding 9,3, FontSize 13, SemiBold while visible.
     let weight = if active { FONT_SEMIBOLD } else { FONT_NORMAL };
@@ -2436,23 +5145,37 @@ unsafe fn text_face(
     align: u32,
     symbol: bool,
 ) {
+    // DrawTextW dereferences the string pointer even when the character count
+    // is 0, and an empty Rust Vec's `as_ptr()` is a dangling non-null pointer.
+    // That crashed inside USER32.dll (0xc000041d) when an owner-drawn combo
+    // box without a selection asked for its empty label to be drawn. There is
+    // nothing to paint for an empty string; the caller already filled the
+    // background.
+    if s.is_empty() {
+        return;
+    }
     SetTextColor(dc, c);
     let old_font = SelectObject(dc, ui_font_face(dpi, size_dip, weight, symbol) as _);
-    let w: Vec<u16> = s.encode_utf16().collect();
+    // Null-terminated buffer: some USER32 paths still look at the terminator.
+    let w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
     DrawTextW(
         dc,
         w.as_ptr(),
-        w.len() as i32,
+        (w.len() - 1) as i32,
         &mut rect,
         DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | align,
     );
     SelectObject(dc, old_font);
 }
+
 /// Width of `s` in the UI font; caller must have selected the font.
 unsafe fn text_width(dc: HDC, s: &str) -> i32 {
-    let w: Vec<u16> = s.encode_utf16().collect();
+    if s.is_empty() {
+        return 0;
+    }
+    let w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
     let mut extent: SIZE = zeroed();
-    GetTextExtentPoint32W(dc, w.as_ptr(), w.len() as i32, &mut extent);
+    GetTextExtentPoint32W(dc, w.as_ptr(), (w.len() - 1) as i32, &mut extent);
     extent.cx
 }
 /// Icon label under a fence-box icon: 12 DIP white, centered, wrapped
@@ -2527,7 +5250,9 @@ unsafe fn draw_icon_label(dc: HDC, rect: RECT, name: &str, dpi: u32) {
         }
         lines.push(format!("{second}…"));
     }
-    let line_height = scale(17, dpi);
+    // Keep wrapped icon labels compact like Explorer; 17 DIP left an obvious
+    // blank band between the two 12-DIP text lines.
+    let line_height = scale(14, dpi);
     for (i, line) in lines.iter().enumerate() {
         let mut line_rect = RECT {
             left: rect.left,
@@ -2535,11 +5260,14 @@ unsafe fn draw_icon_label(dc: HDC, rect: RECT, name: &str, dpi: u32) {
             right: rect.right,
             bottom: rect.top + (i as i32 + 1) * line_height,
         };
-        let w: Vec<u16> = line.encode_utf16().collect();
+        if line.is_empty() {
+            continue;
+        }
+        let w: Vec<u16> = line.encode_utf16().chain(Some(0)).collect();
         DrawTextW(
             dc,
             w.as_ptr(),
-            w.len() as i32,
+            (w.len() - 1) as i32,
             &mut line_rect,
             DT_SINGLELINE | DT_CENTER | DT_NOPREFIX,
         );
@@ -2550,9 +5278,2629 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 fn scale(v: i32, dpi: u32) -> i32 {
-    ((v as i64 * dpi as i64 + 48) / 96) as i32
+    laideskla::settings_layout::scale_dip(v, dpi)
 }
 unsafe fn null_mut_hwnd() -> HWND {
     null_mut::<c_void>() as HWND
 }
 use windows_sys::Win32::Foundation::POINT;
+
+const SETTINGS_NAV_BASE: usize = 1000;
+const SETTINGS_PAGE_BASE: usize = 2000;
+const SETTINGS_PAGE_GENERAL: usize = 0;
+const SETTINGS_PAGE_PARTITIONS: usize = 1;
+const SETTINGS_PAGE_TOPBAR: usize = 2;
+const SETTINGS_PAGE_SEARCH: usize = 3;
+const SETTINGS_PAGE_BACKUP: usize = 4;
+const SETTINGS_PAGE_ABOUT: usize = 5;
+const SETTINGS_CONTROL_LIMIT: usize = 2200;
+const BS_OWNERDRAW_STYLE: u32 = 0x000b;
+const CBS_DROPDOWNLIST_STYLE: u32 = 0x0003;
+const CB_ADDSTRING: u32 = 0x0143;
+const CB_GETCURSEL: u32 = 0x0147;
+const CB_GETITEMDATA: u32 = 0x0150;
+const CB_SETITEMDATA: u32 = 0x0151;
+const CB_SETCURSEL: u32 = 0x014e;
+const MB_DEFBUTTON2: u32 = 0x0100;
+const IDYES: i32 = 6;
+const BN_CLICKED: usize = 0;
+const CBN_SELCHANGE: usize = 1;
+const EN_KILLFOCUS: usize = 0x0200;
+const ODS_SELECTED: u32 = 0x0001;
+const ODS_COMBOBOXEDIT: u32 = 0x1000;
+const ODT_BUTTON: u32 = 4;
+const ODT_COMBOBOX: u32 = 3;
+const CB_GETLBTEXT: u32 = 0x0148;
+const CB_SETITEMHEIGHT: u32 = 0x0153;
+const CBS_OWNERDRAWFIXED_STYLE: u32 = 0x0010;
+const CBS_HASSTRINGS_STYLE: u32 = 0x0200;
+// Settings palette: same design language as the status bar and divider
+// (#1e2421 base, #2b332f cards/inputs, #63d0a3 accent), with a slightly
+// darker field background so inputs read as fields rather than labels.
+const SETTINGS_FIELD_BG: u32 = 0x0023_2a26;
+const SETTINGS_FIELD_BORDER: u32 = 0x0039_423c;
+const SETTINGS_NAV_BG: u32 = 0x0027_2f2a;
+const SETTINGS_SECTION: u32 = BAR_ACCENT;
+const SETTINGS_TITLE_DIP: i32 = 20;
+const SETTINGS_SUBTITLE_DIP: i32 = 12;
+const SETTINGS_SECTION_DIP: i32 = 12;
+const SETTINGS_BODY_DIP: i32 = 13;
+const SETTINGS_HINT_DIP: i32 = 12;
+
+#[link(name = "uxtheme")]
+unsafe extern "system" {
+    fn SetWindowTheme(hwnd: HWND, sub_app_name: *const u16, sub_id_list: *const u16) -> i32;
+}
+
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmSetWindowAttribute(hwnd: HWND, attribute: u32, value: *const c_void, size: u32) -> i32;
+}
+
+/// Dark title bar and caption for the settings window. Both attributes are
+/// best-effort: older Windows versions simply ignore them.
+unsafe fn apply_settings_dark_frame(hwnd: HWND) {
+    let enabled: i32 = 1;
+    for attribute in [20u32, 19u32] {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            attribute,
+            &enabled as *const i32 as *const c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+    let caption: u32 = BAR_BG;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        35, // DWMWA_CAPTION_COLOR (Windows 11)
+        &caption as *const u32 as *const c_void,
+        std::mem::size_of::<u32>() as u32,
+    );
+}
+
+/// Diagnostics prefix for every settings-window log line, so the UI log can
+/// be filtered for the settings open / rebuild / draw path.
+fn settings_log(message: &str) {
+    log_error(&format!("settings: {message}"));
+    // Test builds also write straight to the inherited stderr so a crash in a
+    // window callback still leaves the last handled message in CI output.
+    #[cfg(test)]
+    {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "[settings-log] {message}");
+    }
+}
+
+/// Locks a UI-helper mutex without panicking on poisoning: these mutexes only
+/// guard a brush cache and checkbox bits, and a window procedure must never
+/// abort the process because a cached map was poisoned.
+fn settings_lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Locks `state()` from the settings window procedure path without panicking.
+fn settings_state() -> std::sync::MutexGuard<'static, AppState> {
+    state()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn panic_payload_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&'static str>() {
+        (*text).to_owned()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+static SETTINGS_BRUSHES: OnceLock<Mutex<HashMap<u32, usize>>> = OnceLock::new();
+// Owner-drawn buttons have no check state of their own (BS_OWNERDRAW cannot be
+// combined with BS_AUTOCHECKBOX), so the setting's checkbox state lives here,
+// keyed by control id, and is reseeded whenever a page is rebuilt.
+static SETTINGS_CHECKS: OnceLock<Mutex<HashMap<usize, bool>>> = OnceLock::new();
+
+fn settings_check_state(id: usize) -> bool {
+    settings_lock(SETTINGS_CHECKS.get_or_init(|| Mutex::new(HashMap::new())))
+        .get(&id)
+        .copied()
+        .unwrap_or(false)
+}
+
+fn settings_set_check_state(id: usize, checked: bool) {
+    settings_lock(SETTINGS_CHECKS.get_or_init(|| Mutex::new(HashMap::new()))).insert(id, checked);
+}
+
+unsafe fn settings_brush(color: u32) -> HBRUSH {
+    let brushes = SETTINGS_BRUSHES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut brushes = settings_lock(brushes);
+    let brush = brushes
+        .entry(color)
+        .or_insert_with(|| CreateSolidBrush(color) as usize);
+    *brush as HBRUSH
+}
+
+unsafe fn clear_child_controls(hwnd: HWND, first: usize, limit: usize) {
+    for id in first..limit {
+        let control = GetDlgItem(hwnd, id as i32);
+        if !control.is_null() {
+            DestroyWindow(control);
+        }
+    }
+}
+
+fn dip_rect(x: i32, y: i32, w: i32, h: i32, dpi: u32) -> RECT {
+    RECT {
+        left: scale(x, dpi),
+        top: scale(y, dpi),
+        right: scale(x + w, dpi),
+        bottom: scale(y + h, dpi),
+    }
+}
+
+/// Layout rectangle for one control. A missing slot is logged and skipped
+/// instead of panicking: a panic inside a window callback aborts the whole
+/// process (STATUS_FATAL_USER_CALLBACK_EXCEPTION / 0xc000041d).
+fn setting_slot_rect(page: usize, id: usize) -> Option<(i32, i32, i32, i32)> {
+    let slot = laideskla::settings_layout::slot(page, id);
+    if slot.is_none() {
+        log_error(&format!(
+            "settings: layout slot {id} missing on page {page}; control skipped"
+        ));
+    }
+    slot.map(|slot| slot.rect())
+}
+
+/// Checkbox ids on any page; with owner-drawn checkboxes the button no longer
+/// flips its own state, so `WM_COMMAND` toggles it before the handler reads it.
+fn settings_is_check(id: usize) -> bool {
+    (0..laideskla::settings_layout::PAGE_COUNT).any(|page| {
+        laideskla::settings_layout::slot(page, id)
+            .is_some_and(|slot| slot.kind == laideskla::settings_layout::SlotKind::Check)
+    })
+}
+
+/// Text role by control id: title, subtitle, section, hint or body.
+fn settings_text_style(id: usize) -> (u32, i32, i32) {
+    match id {
+        2000 => (TEXT_MAIN, SETTINGS_TITLE_DIP, FONT_SEMIBOLD),
+        2001 => (TEXT_MUTED, SETTINGS_SUBTITLE_DIP, FONT_NORMAL),
+        laideskla::settings_layout::SECTION_BASE..=2099 => {
+            (SETTINGS_SECTION, SETTINGS_SECTION_DIP, FONT_SEMIBOLD)
+        }
+        2017 | 2021 | 2042 | 2055 | 2060 | 2062 | 2065 | 2068 | 2078 => {
+            (TEXT_MUTED, SETTINGS_HINT_DIP, FONT_NORMAL)
+        }
+        _ => (TEXT_MAIN, SETTINGS_BODY_DIP, FONT_NORMAL),
+    }
+}
+
+unsafe fn settings_dpi(hwnd: HWND) -> u32 {
+    let dpi = if hwnd.is_null() {
+        settings_state().dpi
+    } else {
+        GetDpiForWindow(hwnd)
+    };
+    dpi.max(96)
+}
+
+unsafe fn show_settings(_owner: HWND) {
+    let existing = settings_state().settings_hwnd;
+    if !existing.is_null() {
+        settings_log(&format!(
+            "show_settings reuse hwnd=0x{:x}",
+            existing as usize
+        ));
+        ShowWindow(existing, SW_SHOWNORMAL);
+        SetForegroundWindow(existing);
+        return;
+    }
+    let instance = GetModuleHandleW(null());
+    let dpi = settings_state().dpi;
+    let width = scale(laideskla::settings_layout::WINDOW_WIDTH, dpi);
+    let height = scale(laideskla::settings_layout::WINDOW_HEIGHT, dpi);
+    settings_log(&format!(
+        "show_settings create dpi={dpi} size={width}x{height}"
+    ));
+    let hwnd = CreateWindowExW(
+        WS_EX_TOOLWINDOW,
+        wide(CLASS_SETTINGS).as_ptr(),
+        wide("LaiDeskLa 设置").as_ptr(),
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+        100,
+        100,
+        width,
+        height,
+        null_mut_hwnd(),
+        null_mut(),
+        instance,
+        null(),
+    );
+    if hwnd.is_null() {
+        log_error(&format!(
+            "settings: CreateWindowExW failed: {}",
+            std::io::Error::last_os_error()
+        ));
+        return;
+    }
+    settings_log(&format!("show_settings created hwnd=0x{:x}", hwnd as usize));
+    settings_state().settings_hwnd = hwnd;
+    ShowWindow(hwnd, SW_SHOWNORMAL);
+    settings_log("show_settings ShowWindow returned");
+    SetForegroundWindow(hwnd);
+    settings_log("show_settings done");
+}
+
+/// Runs one settings message, logging the message that was being handled when
+/// anything goes wrong. Called through `settings_proc`'s `catch_unwind` guard.
+unsafe fn settings_proc_dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_CREATE => {
+            settings_log(&format!("WM_CREATE enter hwnd=0x{:x}", hwnd as usize));
+            apply_settings_dark_frame(hwnd);
+            settings_log("WM_CREATE dark frame applied");
+            build_settings_nav(hwnd);
+            settings_log("WM_CREATE nav built");
+            rebuild_settings_page(hwnd, SETTINGS_PAGE_GENERAL);
+            settings_log("WM_CREATE general page built");
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            settings_log("WM_PAINT begin");
+            paint_settings_window(hwnd);
+            settings_log("WM_PAINT end");
+            0
+        }
+        WM_CTLCOLORSTATIC => {
+            let dc = wp as HDC;
+            let id = GetDlgCtrlID(lp as HWND) as usize;
+            settings_log(&format!("WM_CTLCOLORSTATIC ctl id={id}"));
+            let (color, _, _) = settings_text_style(id);
+            SetTextColor(dc, color);
+            SetBkColor(dc, BAR_BG);
+            settings_brush(BAR_BG) as LRESULT
+        }
+        WM_CTLCOLORBTN => {
+            let dc = wp as HDC;
+            settings_log(&format!(
+                "WM_CTLCOLORBTN ctl id={}",
+                GetDlgCtrlID(lp as HWND)
+            ));
+            SetTextColor(dc, TEXT_MAIN);
+            SetBkColor(dc, BAR_BG);
+            settings_brush(BAR_BG) as LRESULT
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            let dc = wp as HDC;
+            settings_log(&format!(
+                "WM_CTLCOLOREDIT/LISTBOX msg=0x{msg:04x} id={}",
+                GetDlgCtrlID(lp as HWND)
+            ));
+            SetTextColor(dc, TEXT_MAIN);
+            SetBkColor(dc, SETTINGS_FIELD_BG);
+            settings_brush(SETTINGS_FIELD_BG) as LRESULT
+        }
+        WM_DRAWITEM => {
+            if lp == 0 {
+                log_error("settings: WM_DRAWITEM with null DRAWITEMSTRUCT pointer");
+                return 0;
+            }
+            let item = &*(lp as *const windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT);
+            settings_log(&format!(
+                "WM_DRAWITEM ctltype={} ctlid={} itemid={} state=0x{:x} hwndItem=0x{:x}",
+                item.CtlType, item.CtlID, item.itemID, item.itemState, item.hwndItem as usize
+            ));
+            // Only our owner-drawn buttons/checks; leave anything else
+            // (a themed combo's items, for example) to the default handling.
+            if item.CtlType == ODT_BUTTON {
+                draw_settings_item(hwnd, item);
+                1
+            } else if item.CtlType == ODT_COMBOBOX {
+                draw_settings_combo_item(hwnd, item);
+                1
+            } else {
+                0
+            }
+        }
+        WM_COMMAND => {
+            let id = wp & 0xffff;
+            let notify = (wp >> 16) & 0xffff;
+            settings_log(&format!("WM_COMMAND id={id} notify=0x{notify:04x}"));
+            if (SETTINGS_NAV_BASE..SETTINGS_NAV_BASE + 6).contains(&id) {
+                let page = id - SETTINGS_NAV_BASE;
+                rebuild_settings_page(hwnd, page);
+                return 0;
+            }
+            if notify == BN_CLICKED && settings_is_check(id) {
+                // BS_OWNERDRAW cannot be combined with BS_AUTOCHECKBOX, so
+                // the click toggles the visual state here and the page
+                // handler below reads the new value.
+                settings_toggle_check(hwnd, id);
+            }
+            settings_command(hwnd, id, notify, lp);
+            0
+        }
+        WM_DPICHANGED_MESSAGE => {
+            settings_log(&format!("WM_DPICHANGED new-dpi={}", wp & 0xffff));
+            let suggested = lp as *const RECT;
+            if !suggested.is_null() {
+                let rect = *suggested;
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    0x0004 | 0x0010, // SWP_NOZORDER | SWP_NOACTIVATE
+                );
+            }
+            // Rebuild at the new DPI so the 150 % layout is recomputed rather
+            // than stretched.
+            clear_child_controls(hwnd, SETTINGS_NAV_BASE, SETTINGS_NAV_BASE + 6);
+            build_settings_nav(hwnd);
+            rebuild_settings_page(hwnd, SETTINGS_PAGE.load(Ordering::Relaxed));
+            InvalidateRect(hwnd, null(), 1);
+            0
+        }
+        WM_CLOSE => {
+            settings_log("WM_CLOSE");
+            ShowWindow(hwnd, SW_HIDE);
+            0
+        }
+        WM_DESTROY => {
+            settings_log("WM_DESTROY");
+            let mut s = settings_state();
+            if s.settings_hwnd == hwnd {
+                s.settings_hwnd = null_mut();
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // A panic must never unwind through the USER32 window-procedure callback:
+    // Windows turns that into STATUS_FATAL_USER_CALLBACK_EXCEPTION
+    // (0xc000041d) and kills the process. Catch it, log the message/control it
+    // happened in, and let the window live on.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        settings_proc_dispatch(hwnd, msg, wp, lp)
+    })) {
+        Ok(result) => result,
+        Err(payload) => {
+            log_error(&format!(
+                "settings: panic while handling message 0x{msg:04x} wp=0x{wp:x} lp=0x{lp:x}: {}",
+                panic_payload_text(payload.as_ref())
+            ));
+            0
+        }
+    }
+}
+
+unsafe fn paint_settings_window(hwnd: HWND) {
+    let mut paint: PAINTSTRUCT = zeroed();
+    let dc = BeginPaint(hwnd, &mut paint);
+    let mut client: RECT = zeroed();
+    GetClientRect(hwnd, &mut client);
+    let dpi = settings_dpi(hwnd);
+    fill(dc, client, BAR_BG);
+    let nav_right = scale(laideskla::settings_layout::NAV_WIDTH, dpi);
+    fill(
+        dc,
+        RECT {
+            left: 0,
+            top: 0,
+            right: nav_right,
+            bottom: client.bottom,
+        },
+        SETTINGS_NAV_BG,
+    );
+    fill(
+        dc,
+        RECT {
+            left: nav_right,
+            top: 0,
+            right: nav_right + scale(1, dpi).max(1),
+            bottom: client.bottom,
+        },
+        BAR_BORDER,
+    );
+    // Nav title and the version footer.
+    let title_rect = dip_rect(24, 22, 150, 34, dpi);
+    text(
+        dc,
+        title_rect,
+        "设置",
+        TEXT_MAIN,
+        dpi,
+        17,
+        FONT_SEMIBOLD,
+        DT_LEFT,
+    );
+    let version_rect = dip_rect(
+        24,
+        laideskla::settings_layout::CONTENT_BOTTOM_LIMIT - 30,
+        150,
+        22,
+        dpi,
+    );
+    text(
+        dc,
+        version_rect,
+        VERSION_LABEL,
+        TEXT_MUTED,
+        dpi,
+        11,
+        FONT_NORMAL,
+        DT_LEFT,
+    );
+    // Header rule under the page title/subtitle.
+    let rule_y = scale(laideskla::settings_layout::HEADER_RULE_Y, dpi);
+    fill(
+        dc,
+        RECT {
+            left: scale(laideskla::settings_layout::CONTENT_LEFT, dpi),
+            top: rule_y,
+            right: client.right - scale(20, dpi),
+            bottom: rule_y + scale(1, dpi).max(1),
+        },
+        BAR_BORDER,
+    );
+    EndPaint(hwnd, &paint);
+}
+
+unsafe fn build_settings_nav(hwnd: HWND) {
+    settings_log("build_settings_nav begin");
+    for (index, label) in ["通用", "分区", "状态栏", "搜索", "备份", "关于"]
+        .iter()
+        .enumerate()
+    {
+        let (x, y, w, h) = laideskla::settings_layout::nav_button_rect(index);
+        create_setting_control(
+            hwnd,
+            "BUTTON",
+            label,
+            SETTINGS_NAV_BASE + index,
+            (x, y, w, h),
+            BS_OWNERDRAW_STYLE,
+            SETTINGS_BODY_DIP,
+            FONT_NORMAL,
+        );
+    }
+    settings_log("build_settings_nav end");
+}
+
+unsafe fn rebuild_settings_page(hwnd: HWND, page: usize) {
+    let page = page.min(SETTINGS_PAGE_ABOUT);
+    settings_log(&format!("rebuild_settings_page page={page} begin"));
+    clear_child_controls(hwnd, SETTINGS_PAGE_BASE, SETTINGS_CONTROL_LIMIT);
+    SETTINGS_PAGE.store(page, Ordering::Relaxed);
+    match page {
+        SETTINGS_PAGE_GENERAL => build_general_page(hwnd),
+        SETTINGS_PAGE_PARTITIONS => build_partitions_page(hwnd),
+        SETTINGS_PAGE_TOPBAR => build_topbar_page(hwnd),
+        SETTINGS_PAGE_SEARCH => build_search_page(hwnd),
+        SETTINGS_PAGE_BACKUP => build_backup_page(hwnd),
+        _ => build_about_page(hwnd),
+    }
+    // The navigation highlights the current page.
+    for index in 0..6 {
+        let button = GetDlgItem(hwnd, (SETTINGS_NAV_BASE + index) as i32);
+        if !button.is_null() {
+            InvalidateRect(button, null(), 1);
+        }
+    }
+    InvalidateRect(hwnd, null(), 1);
+    settings_log(&format!("rebuild_settings_page page={page} end"));
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn create_setting_control(
+    parent: HWND,
+    class: &str,
+    label: &str,
+    id: usize,
+    rect: (i32, i32, i32, i32),
+    style: u32,
+    size_dip: i32,
+    weight: i32,
+) -> HWND {
+    let (x, y, width, height) = rect;
+    let dpi = settings_dpi(parent);
+    let instance = GetModuleHandleW(null());
+    let control = CreateWindowExW(
+        0,
+        wide(class).as_ptr(),
+        wide(label).as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | style,
+        scale(x, dpi),
+        scale(y, dpi),
+        scale(width, dpi),
+        scale(height, dpi),
+        parent,
+        id as *mut c_void,
+        instance,
+        null(),
+    );
+    if control.is_null() {
+        log_error(&format!(
+            "settings: create control class={class} id={id} rect=({x},{y},{width},{height}) FAILED: {}",
+            std::io::Error::last_os_error()
+        ));
+    } else {
+        settings_log(&format!(
+            "create control class={class} id={id} hwnd=0x{:x} dpi={dpi} rect=({},{},{},{})",
+            control as usize,
+            scale(x, dpi),
+            scale(y, dpi),
+            scale(width, dpi),
+            scale(height, dpi)
+        ));
+        SendMessageW(control, 0x0030, ui_font(dpi, size_dip, weight) as usize, 1);
+    }
+    control
+}
+
+unsafe fn setting_label(hwnd: HWND, page: usize, id: usize, label: &str) {
+    let Some(rect) = setting_slot_rect(page, id) else {
+        return;
+    };
+    let (_, size, weight) = settings_text_style(id);
+    create_setting_control(hwnd, "STATIC", label, id, rect, 0, size, weight);
+}
+
+unsafe fn setting_section(hwnd: HWND, page: usize, id: usize, label: &str) {
+    setting_label(hwnd, page, id, label);
+}
+
+unsafe fn setting_button(hwnd: HWND, page: usize, id: usize, label: &str) {
+    let Some(rect) = setting_slot_rect(page, id) else {
+        return;
+    };
+    create_setting_control(
+        hwnd,
+        "BUTTON",
+        label,
+        id,
+        rect,
+        BS_OWNERDRAW_STYLE,
+        SETTINGS_BODY_DIP,
+        FONT_NORMAL,
+    );
+}
+
+unsafe fn setting_check(hwnd: HWND, page: usize, id: usize, label: &str, checked: bool) {
+    let Some(rect) = setting_slot_rect(page, id) else {
+        return;
+    };
+    settings_set_check_state(id, checked);
+    create_setting_control(
+        hwnd,
+        "BUTTON",
+        label,
+        id,
+        rect,
+        BS_OWNERDRAW_STYLE,
+        SETTINGS_BODY_DIP,
+        FONT_NORMAL,
+    );
+}
+
+unsafe fn setting_edit(hwnd: HWND, page: usize, id: usize, value: &str) {
+    let Some(rect) = setting_slot_rect(page, id) else {
+        return;
+    };
+    let control = create_setting_control(
+        hwnd,
+        "EDIT",
+        value,
+        id,
+        rect,
+        ES_AUTOHSCROLL as u32 | 0x0080_0000, // WS_BORDER
+        SETTINGS_BODY_DIP,
+        FONT_NORMAL,
+    );
+    if !control.is_null() {
+        SetWindowTheme(control, wide("DarkMode_Explorer").as_ptr(), null());
+    }
+}
+
+unsafe fn setting_combo(hwnd: HWND, page: usize, id: usize) -> Option<HWND> {
+    let slot = laideskla::settings_layout::slot(page, id);
+    if slot.is_none() {
+        log_error(&format!(
+            "settings: layout slot {id} missing on page {page}; combo skipped"
+        ));
+    }
+    let slot = slot?;
+    let control = create_setting_control(
+        hwnd,
+        "COMBOBOX",
+        "",
+        id,
+        (slot.x, slot.y, slot.w, slot.list_h),
+        CBS_DROPDOWNLIST_STYLE | CBS_OWNERDRAWFIXED_STYLE | CBS_HASSTRINGS_STYLE | 0x0020_0000, // WS_VSCROLL
+        SETTINGS_BODY_DIP,
+        FONT_NORMAL,
+    );
+    if !control.is_null() {
+        // Owner-drawn items keep the closed box and the list dark even
+        // without a visual-styles manifest; the item heights are set here so
+        // the closed box matches the 30 DIP field row at every DPI.
+        let dpi = settings_dpi(hwnd);
+        let item_height = scale(26, dpi) as isize;
+        SendMessageW(control, CB_SETITEMHEIGHT, 0, item_height);
+        SendMessageW(control, CB_SETITEMHEIGHT, usize::MAX, item_height);
+        SetWindowTheme(control, wide("DarkMode_CFD").as_ptr(), null());
+    }
+    Some(control)
+}
+
+unsafe fn settings_toggle_check(hwnd: HWND, id: usize) {
+    let control = GetDlgItem(hwnd, id as i32);
+    if control.is_null() {
+        return;
+    }
+    settings_set_check_state(id, !settings_check_state(id));
+    InvalidateRect(control, null(), 1);
+}
+
+/// Owner-drawn combo: the closed selection area and every list row are painted
+/// with the settings palette. The system still draws the drop-down arrow.
+unsafe fn draw_settings_combo_item(
+    hwnd: HWND,
+    item: &windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT,
+) {
+    let dpi = settings_dpi(hwnd);
+    let dc = item.hDC;
+    let rect = item.rcItem;
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return;
+    }
+    let control = item.hwndItem;
+    if control.is_null() {
+        return;
+    }
+    // For a CBS_DROPDOWNLIST owner-drawn combo the system sends itemID = -1
+    // (u32::MAX) while drawing the closed selection field. CB_GETLBTEXT only
+    // takes a real zero-based index, so map -1 to the current selection; an
+    // empty or missing selection simply draws no label.
+    let mut index = item.itemID;
+    if index == u32::MAX {
+        let current = SendMessageW(control, CB_GETCURSEL, 0, 0);
+        index = if current < 0 {
+            u32::MAX
+        } else {
+            current as u32
+        };
+    }
+    let mut buffer = vec![0u16; 512];
+    let length = if index == u32::MAX {
+        0isize
+    } else {
+        SendMessageW(
+            control,
+            CB_GETLBTEXT,
+            index as usize,
+            buffer.as_mut_ptr() as LPARAM,
+        )
+    };
+    // CB_GETLBTEXT returns the number of characters copied (no terminator) or
+    // CB_ERR (-1); clamp defensively so no return value can index past the
+    // buffer.
+    let max_chars = buffer.len().saturating_sub(1);
+    let length = length.clamp(0, max_chars as isize) as usize;
+    let label = String::from_utf16_lossy(&buffer[..length]);
+    let selected = item.itemState & ODS_SELECTED != 0;
+    let editing = item.itemState & ODS_COMBOBOXEDIT != 0;
+    fill(
+        dc,
+        rect,
+        if selected && !editing {
+            BUTTON_ACTIVE
+        } else {
+            SETTINGS_FIELD_BG
+        },
+    );
+    let mut text_rect = rect;
+    text_rect.left += scale(6, dpi);
+    text_rect.right -= scale(4, dpi);
+    SetBkMode(dc, TRANSPARENT as i32);
+    // `text` returns early for an empty label: DrawTextW must not see the
+    // dangling pointer of an empty buffer (that crashed in USER32.dll).
+    text(
+        dc,
+        text_rect,
+        &label,
+        if selected && !editing {
+            BAR_ACCENT
+        } else {
+            TEXT_MAIN
+        },
+        dpi,
+        SETTINGS_BODY_DIP,
+        FONT_NORMAL,
+        DT_LEFT,
+    );
+}
+
+unsafe fn settings_control_text(control: HWND) -> String {
+    let length = GetWindowTextLengthW(control).max(0) as usize;
+    if length == 0 {
+        return String::new();
+    }
+    let mut buffer = vec![0u16; length + 1];
+    let copied = GetWindowTextW(control, buffer.as_mut_ptr(), buffer.len() as i32).max(0) as usize;
+    String::from_utf16_lossy(&buffer[..copied])
+}
+
+unsafe fn draw_settings_item(hwnd: HWND, item: &windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT) {
+    let dpi = settings_dpi(hwnd);
+    let dc = item.hDC;
+    let control = item.hwndItem;
+    let id = GetDlgCtrlID(control) as usize;
+    let rect = item.rcItem;
+    let pressed = item.itemState & ODS_SELECTED != 0;
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return;
+    }
+    SetBkMode(dc, TRANSPARENT as i32);
+    let label = settings_control_text(control);
+    if (SETTINGS_NAV_BASE..SETTINGS_NAV_BASE + 6).contains(&id) {
+        let page = SETTINGS_PAGE.load(Ordering::Relaxed);
+        let selected = page == id - SETTINGS_NAV_BASE;
+        let background = if selected {
+            BUTTON_ACTIVE
+        } else if pressed {
+            SETTINGS_FIELD_BG
+        } else {
+            SETTINGS_NAV_BG
+        };
+        fill(dc, rect, background);
+        if selected {
+            fill(
+                dc,
+                RECT {
+                    left: rect.left,
+                    top: rect.top,
+                    right: rect.left + scale(3, dpi).max(2),
+                    bottom: rect.bottom,
+                },
+                BAR_ACCENT,
+            );
+        }
+        let mut text_rect = rect;
+        text_rect.left += scale(18, dpi);
+        text(
+            dc,
+            text_rect,
+            &label,
+            if selected { BAR_ACCENT } else { TEXT_MUTED },
+            dpi,
+            SETTINGS_BODY_DIP,
+            if selected { FONT_SEMIBOLD } else { FONT_NORMAL },
+            DT_LEFT,
+        );
+        return;
+    }
+    if settings_is_check(id) {
+        let checked = settings_check_state(id);
+        let box_size = scale(17, dpi);
+        let box_top = rect.top + (rect.bottom - rect.top - box_size) / 2;
+        let box_rect = RECT {
+            left: rect.left + scale(2, dpi),
+            top: box_top,
+            right: rect.left + scale(2, dpi) + box_size,
+            bottom: box_top + box_size,
+        };
+        if checked {
+            fill(dc, box_rect, BAR_ACCENT);
+            let glyph = RECT {
+                left: box_rect.left,
+                top: box_rect.top - scale(1, dpi),
+                right: box_rect.right,
+                bottom: box_rect.bottom,
+            };
+            text(dc, glyph, "✓", BAR_BG, dpi, 11, FONT_BOLD, DT_CENTER);
+        } else {
+            fill(dc, box_rect, SETTINGS_FIELD_BG);
+            draw_settings_outline(dc, box_rect, SETTINGS_FIELD_BORDER, scale(1, dpi).max(1));
+        }
+        let mut label_rect = rect;
+        label_rect.left = box_rect.right + scale(10, dpi);
+        text(
+            dc,
+            label_rect,
+            &label,
+            if pressed { BAR_ACCENT } else { TEXT_MAIN },
+            dpi,
+            SETTINGS_BODY_DIP,
+            FONT_NORMAL,
+            DT_LEFT,
+        );
+        return;
+    }
+    // Regular push button.
+    fill(
+        dc,
+        rect,
+        if pressed {
+            BUTTON_ACTIVE
+        } else {
+            SETTINGS_FIELD_BG
+        },
+    );
+    draw_settings_outline(dc, rect, SETTINGS_FIELD_BORDER, scale(1, dpi).max(1));
+    let mut text_rect = rect;
+    text_rect.left += scale(6, dpi);
+    text_rect.right -= scale(6, dpi);
+    text(
+        dc,
+        text_rect,
+        &label,
+        TEXT_MAIN,
+        dpi,
+        SETTINGS_BODY_DIP,
+        FONT_NORMAL,
+        DT_CENTER,
+    );
+}
+
+unsafe fn draw_settings_outline(dc: HDC, rect: RECT, color: u32, thickness: i32) {
+    fill(
+        dc,
+        RECT {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.top + thickness,
+        },
+        color,
+    );
+    fill(
+        dc,
+        RECT {
+            left: rect.left,
+            top: rect.bottom - thickness,
+            right: rect.right,
+            bottom: rect.bottom,
+        },
+        color,
+    );
+    fill(
+        dc,
+        RECT {
+            left: rect.left,
+            top: rect.top,
+            right: rect.left + thickness,
+            bottom: rect.bottom,
+        },
+        color,
+    );
+    fill(
+        dc,
+        RECT {
+            left: rect.right - thickness,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        },
+        color,
+    );
+}
+
+unsafe fn build_page_header(hwnd: HWND, page: usize, title: &str, subtitle: &str) {
+    setting_label(hwnd, page, 2000, title);
+    setting_label(hwnd, page, 2001, subtitle);
+}
+
+unsafe fn build_general_page(hwnd: HWND) {
+    let page = SETTINGS_PAGE_GENERAL;
+    build_page_header(
+        hwnd,
+        page,
+        "通用",
+        "常用行为会立即应用并写入配置，无需额外保存。",
+    );
+    let (topbar, dividers, monitor, interval, overflow, fade, auto_start) = {
+        let s = settings_state();
+        (
+            s.config.show_topbar(),
+            s.config.show_dividers(),
+            s.config.show_monitor(),
+            s.config.monitor_interval_ms(),
+            s.config.overflow_badge(),
+            s.config.partition_fade_enabled(),
+            win32_system::auto_start_enabled(),
+        )
+    };
+    setting_section(hwnd, page, 2080, "启动");
+    setting_check(hwnd, page, 2002, "开机时启动 LaiDeskLa", auto_start);
+    setting_check(hwnd, page, 2003, "显示状态栏", topbar);
+    setting_check(hwnd, page, 2004, "显示分区分割线", dividers);
+    setting_section(hwnd, page, 2081, "分区桌面");
+    setting_check(
+        hwnd,
+        page,
+        2005,
+        "显示溢出徽章（+N，可临时查看隐藏项目）",
+        overflow,
+    );
+    setting_check(hwnd, page, 2009, "子分区切换淡入（≤120 毫秒）", fade);
+    setting_section(hwnd, page, 2082, "系统监控");
+    setting_check(hwnd, page, 2006, "启用系统监控", monitor);
+    setting_label(hwnd, page, 2007, "监控采样间隔（250–10000 毫秒）");
+    setting_edit(hwnd, page, 2008, &interval.to_string());
+}
+
+unsafe fn build_partitions_page(hwnd: HWND) {
+    let page = SETTINGS_PAGE_PARTITIONS;
+    build_page_header(
+        hwnd,
+        page,
+        "分区",
+        "只管理区块 2–5 的编号子分区目录；文件夹冲突时拒绝覆盖。",
+    );
+    let block = SETTINGS_BLOCK.load(Ordering::Relaxed).clamp(2, 5) as u8;
+    let root = settings_state().root.clone();
+    setting_section(hwnd, page, 2080, "当前分区");
+    setting_label(hwnd, page, 2010, "区块");
+    if let Some(blocks) = setting_combo(hwnd, page, 2011) {
+        for value in ["2", "3", "4", "5"] {
+            SendMessageW(blocks, CB_ADDSTRING, 0, wide(value).as_ptr() as LPARAM);
+        }
+        SendMessageW(blocks, CB_SETCURSEL, (block - 2) as usize, 0);
+    }
+    setting_label(hwnd, page, 2012, "当前子分区");
+    let subs = setting_combo(hwnd, page, 2013);
+    let (parts, current_sub, locked, hidden) = {
+        let s = settings_state();
+        let parts = scan_block(&s.root, block).unwrap_or_default();
+        let current = s.boxes.get(&block);
+        (
+            parts,
+            current.map(|b| b.fence.sub).unwrap_or(1),
+            current.map(|b| b.fence.locked).unwrap_or(false),
+            current.map(|b| b.fence.hidden).unwrap_or(block != 5),
+        )
+    };
+    if let Some(subs) = subs {
+        for (index, part) in parts.iter().enumerate() {
+            let label = format!("{}.{}  {}", part.id.block, part.id.sub, part.title);
+            SendMessageW(subs, CB_ADDSTRING, 0, wide(&label).as_ptr() as LPARAM);
+            SendMessageW(subs, CB_SETITEMDATA, index, part.id.sub as LPARAM);
+            if part.id.sub == current_sub {
+                SendMessageW(subs, CB_SETCURSEL, index, 0);
+            }
+        }
+    }
+    setting_check(hwnd, page, 2014, "锁定当前子分区", locked);
+    setting_check(hwnd, page, 2015, "当前分区隐藏", hidden);
+    let default_hidden = settings_state().config.fence_default_hidden(block);
+    setting_check(hwnd, page, 2016, "新建分区默认隐藏", default_hidden);
+    setting_section(hwnd, page, 2081, "分区根目录");
+    setting_label(hwnd, page, 2017, "分区根目录路径");
+    setting_edit(hwnd, page, 2018, &root.to_string_lossy());
+    setting_button(hwnd, page, 2019, "打开根目录");
+    setting_button(hwnd, page, 2020, "切换根目录");
+    setting_section(hwnd, page, 2082, "子分区");
+    setting_label(hwnd, page, 2021, "子分区名称（新建或重命名当前）");
+    setting_edit(hwnd, page, 2022, "");
+    setting_button(hwnd, page, 2023, "新建子分区");
+    setting_button(hwnd, page, 2024, "重命名当前");
+}
+
+unsafe fn build_topbar_page(hwnd: HWND) {
+    let page = SETTINGS_PAGE_TOPBAR;
+    build_page_header(
+        hwnd,
+        page,
+        "状态栏",
+        "时钟和指标只影响状态栏显示；采样周期会安全重启监控线程。",
+    );
+    let value = settings_state().config.clone();
+    setting_section(hwnd, page, 2080, "时钟");
+    setting_check(hwnd, page, 2030, "显示时钟", value.clock_visible());
+    setting_check(
+        hwnd,
+        page,
+        2031,
+        "使用 12 小时制",
+        value.clock_format() == "12h",
+    );
+    setting_check(hwnd, page, 2032, "显示日期", value.show_date());
+    setting_check(hwnd, page, 2033, "显示星期", value.show_weekday());
+    setting_check(hwnd, page, 2034, "显示版本号", value.show_version());
+    setting_section(hwnd, page, 2081, "监控项目");
+    let items = value.monitor_items();
+    for (id, key, label) in [
+        (2036, "network", "网速总开关"),
+        (2037, "cpu", "CPU"),
+        (2044, "networkUpload", "上行"),
+        (2038, "memory", "内存"),
+        (2045, "networkDownload", "下行"),
+        (2039, "disk", "硬盘"),
+        (2040, "gpu", "GPU"),
+        (2041, "temperature", "温度"),
+    ] {
+        let enabled = items.get(key).copied().unwrap_or(true);
+        setting_check(hwnd, page, id, label, enabled);
+    }
+    setting_label(hwnd, page, 2042, "刷新间隔（毫秒）");
+    setting_edit(hwnd, page, 2043, &value.monitor_interval_ms().to_string());
+}
+
+unsafe fn build_search_page(hwnd: HWND) {
+    let page = SETTINGS_PAGE_SEARCH;
+    build_page_header(
+        hwnd,
+        page,
+        "搜索",
+        "搜索范围仅限所选分区、桌面和开始菜单快捷方式。",
+    );
+    let config = settings_state().config.clone();
+    let scope = config.search_scope();
+    let has_scope = |name: &str| scope.get(name).copied().unwrap_or(true);
+    setting_section(hwnd, page, 2080, "搜索范围");
+    setting_check(hwnd, page, 2050, "分区文件夹", has_scope("partitions"));
+    setting_check(
+        hwnd,
+        page,
+        2051,
+        "真桌面（含公共桌面）",
+        has_scope("desktop"),
+    );
+    setting_check(hwnd, page, 2052, "开始菜单快捷方式", has_scope("startMenu"));
+    setting_section(hwnd, page, 2081, "匹配与热键");
+    setting_check(hwnd, page, 2053, "拼音首字母匹配", config.pinyin_initials());
+    setting_check(
+        hwnd,
+        page,
+        2054,
+        "启用全局搜索热键",
+        config.global_hotkey_enabled(),
+    );
+    setting_label(hwnd, page, 2055, "热键（默认 Ctrl+Alt+Space）");
+    setting_edit(hwnd, page, 2056, &config.global_hotkey());
+    setting_button(hwnd, page, 2057, "检测冲突");
+}
+
+unsafe fn build_backup_page(hwnd: HWND) {
+    let page = SETTINGS_PAGE_BACKUP;
+    build_page_header(
+        hwnd,
+        page,
+        "备份",
+        "导入前先完整校验；恢复、导入和重置都会先轮转备份当前配置。",
+    );
+    let config = settings_state().config.clone();
+    setting_section(hwnd, page, 2080, "自动备份");
+    setting_label(hwnd, page, 2060, "自动备份份数（1–20）");
+    setting_edit(hwnd, page, 2061, &config.backup_count().to_string());
+    setting_section(hwnd, page, 2081, "导入与导出");
+    setting_label(hwnd, page, 2062, "导出到文件路径");
+    setting_edit(hwnd, page, 2063, "");
+    setting_button(hwnd, page, 2064, "导出配置");
+    setting_label(hwnd, page, 2065, "导入配置文件路径");
+    setting_edit(hwnd, page, 2066, "");
+    setting_button(hwnd, page, 2067, "校验并导入");
+    setting_section(hwnd, page, 2082, "恢复与重置");
+    setting_label(hwnd, page, 2068, "恢复备份版本");
+    if let Some(backups) = setting_combo(hwnd, page, 2069) {
+        let mut available = 0usize;
+        for index in 1..=config.backup_count() {
+            if !config
+                .config_backup_path(index)
+                .is_some_and(|path| path.is_file())
+            {
+                continue;
+            }
+            let label = format!("config.json.bak{index}");
+            SendMessageW(backups, CB_ADDSTRING, 0, wide(&label).as_ptr() as LPARAM);
+            SendMessageW(backups, CB_SETITEMDATA, available, index as LPARAM);
+            available += 1;
+        }
+        if available == 0 {
+            SendMessageW(
+                backups,
+                CB_ADDSTRING,
+                0,
+                wide("（暂无备份）").as_ptr() as LPARAM,
+            );
+            SendMessageW(backups, CB_SETITEMDATA, 0, 0);
+        }
+        SendMessageW(backups, CB_SETCURSEL, 0, 0);
+    }
+    setting_button(hwnd, page, 2070, "恢复所选备份");
+    setting_button(hwnd, page, 2071, "打开配置目录");
+    setting_button(hwnd, page, 2072, "打开日志目录");
+    setting_button(hwnd, page, 2073, "重置布局…");
+}
+
+unsafe fn build_about_page(hwnd: HWND) {
+    let page = SETTINGS_PAGE_ABOUT;
+    build_page_header(
+        hwnd,
+        page,
+        "关于",
+        "LaiDeskLa 来桌面啦 — 原生 Win32 桌面分区工具。",
+    );
+    setting_section(hwnd, page, 2080, "版本");
+    setting_label(hwnd, page, 2075, &format!("当前版本：{VERSION_LABEL}"));
+    setting_section(hwnd, page, 2081, "诊断");
+    setting_button(hwnd, page, 2076, "运行自检（--selftest）");
+    setting_button(hwnd, page, 2077, "复制诊断信息");
+    setting_label(
+        hwnd,
+        page,
+        2078,
+        "诊断信息包含版本、DPI、屏幕尺寸和脱敏后的日志尾部；设置改动会立即写入配置。",
+    );
+}
+fn update_config<F>(update: F) -> Result<(), String>
+where
+    F: FnOnce(&mut ConfigDocument),
+{
+    let mut document = settings_state().config.clone();
+    update(&mut document);
+    document.save().map_err(|error| error.to_string())?;
+    settings_state().config = document;
+    Ok(())
+}
+
+unsafe fn setting_is_checked(hwnd: HWND, id: usize) -> bool {
+    if GetDlgItem(hwnd, id as i32).is_null() {
+        return false;
+    }
+    settings_check_state(id)
+}
+
+unsafe fn setting_text(hwnd: HWND, id: usize) -> String {
+    let control = GetDlgItem(hwnd, id as i32);
+    if control.is_null() {
+        return String::new();
+    }
+    let length = GetWindowTextLengthW(control).max(0) as usize;
+    let mut buffer = vec![0u16; length + 1];
+    let copied = GetWindowTextW(control, buffer.as_mut_ptr(), buffer.len() as i32).max(0) as usize;
+    String::from_utf16_lossy(&buffer[..copied])
+        .trim()
+        .to_owned()
+}
+
+unsafe fn settings_message(hwnd: HWND, title: &str, message: &str, flags: u32) -> i32 {
+    MessageBoxW(hwnd, wide(message).as_ptr(), wide(title).as_ptr(), flags)
+}
+
+unsafe fn settings_error(hwnd: HWND, operation: &str, error: &str) {
+    log_error(&format!("settings {operation}: {error}"));
+    settings_message(
+        hwnd,
+        "设置未应用",
+        &format!("{operation}失败：\n{error}"),
+        MB_OK | MB_ICONERROR,
+    );
+    rebuild_settings_page(hwnd, SETTINGS_PAGE.load(Ordering::Relaxed));
+}
+
+unsafe fn settings_notice(hwnd: HWND, title: &str, message: &str) {
+    settings_message(hwnd, title, message, MB_OK);
+}
+
+unsafe fn settings_open_path(hwnd: HWND, path: &std::path::Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("路径不存在：{}", path.display()));
+    }
+    let wide_path = wide(&path.to_string_lossy());
+    if ShellExecuteW(
+        hwnd,
+        wide("open").as_ptr(),
+        wide_path.as_ptr(),
+        null(),
+        null(),
+        SW_SHOWNORMAL,
+    ) as isize
+        <= 32
+    {
+        return Err(format!("无法打开路径：{}", path.display()));
+    }
+    Ok(())
+}
+
+unsafe fn settings_command(hwnd: HWND, id: usize, notify: usize, _lp: LPARAM) {
+    if id == 2011 && notify == CBN_SELCHANGE {
+        let selected = SendMessageW(GetDlgItem(hwnd, 2011), CB_GETCURSEL, 0, 0);
+        if selected >= 0 {
+            SETTINGS_BLOCK.store((selected as usize + 2).min(5), Ordering::Relaxed);
+            rebuild_settings_page(hwnd, SETTINGS_PAGE_PARTITIONS);
+        }
+        return;
+    }
+    if id == 2013 && notify == CBN_SELCHANGE {
+        let combo = GetDlgItem(hwnd, 2013);
+        let selected = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+        if selected >= 0 {
+            let sub = SendMessageW(combo, CB_GETITEMDATA, selected as usize, 0) as u32;
+            let block = SETTINGS_BLOCK.load(Ordering::Relaxed) as u8;
+            if let Err(error) = select_partition(block, sub) {
+                settings_error(hwnd, "切换子分区", &error);
+            } else {
+                rebuild_settings_page(hwnd, SETTINGS_PAGE_PARTITIONS);
+            }
+        }
+        return;
+    }
+    if notify == EN_KILLFOCUS && matches!(id, 2008 | 2043) {
+        let raw = setting_text(hwnd, id);
+        let interval = match raw.parse::<u64>() {
+            Ok(value) => value.clamp(250, 10_000),
+            Err(_) => {
+                settings_error(hwnd, "设置监控间隔", "请输入 250–10000 范围内的整数毫秒数");
+                return;
+            }
+        };
+        if let Err(error) = set_monitor_interval(interval) {
+            settings_error(hwnd, "设置监控间隔", &error);
+        } else {
+            rebuild_settings_page(hwnd, SETTINGS_PAGE.load(Ordering::Relaxed));
+        }
+        return;
+    }
+    if notify == EN_KILLFOCUS && id == 2061 {
+        let count = match setting_text(hwnd, id).parse::<usize>() {
+            Ok(value) => value.clamp(1, 20),
+            Err(_) => {
+                settings_error(hwnd, "设置自动备份份数", "请输入 1–20 的整数");
+                return;
+            }
+        };
+        if let Err(error) = update_config(|document| document.set_backup_count(count)) {
+            settings_error(hwnd, "设置自动备份份数", &error);
+        } else {
+            rebuild_settings_page(hwnd, SETTINGS_PAGE_BACKUP);
+        }
+        return;
+    }
+
+    match id {
+        2002 => {
+            let enabled = setting_is_checked(hwnd, id);
+            let old = win32_system::auto_start_enabled();
+            if let Err(error) = win32_system::set_auto_start(enabled) {
+                settings_error(hwnd, "设置开机自启", &error);
+                return;
+            }
+            if let Err(error) =
+                update_config(|document| document.set_option_bool("autoStart", enabled))
+            {
+                let _ = win32_system::set_auto_start(old);
+                settings_error(hwnd, "保存开机自启设置", &error);
+            }
+        }
+        2003 => {
+            let enabled = setting_is_checked(hwnd, id);
+            let current = settings_state().config.show_topbar();
+            if enabled != current {
+                let bar = settings_state().bar_hwnd;
+                toggle_bar(bar);
+                rebuild_settings_page(hwnd, SETTINGS_PAGE_GENERAL);
+            }
+        }
+        2004 => set_dividers_from_settings(hwnd, setting_is_checked(hwnd, id)),
+        2005 => {
+            if let Err(error) = update_config(|document| {
+                document.set_option_bool("overflowBadge", setting_is_checked(hwnd, 2005))
+            }) {
+                settings_error(hwnd, "设置溢出徽章", &error);
+            } else {
+                invalidate_boxes();
+            }
+        }
+        2006 => set_monitor_enabled_from_settings(hwnd, setting_is_checked(hwnd, id)),
+        2009 => {
+            if let Err(error) = update_config(|document| {
+                document.set_partition_fade_enabled(setting_is_checked(hwnd, 2009))
+            }) {
+                settings_error(hwnd, "设置分区切换淡入", &error);
+            }
+        }
+        2014 => set_partition_locked(hwnd, setting_is_checked(hwnd, id)),
+        2015 => set_partition_hidden(hwnd, setting_is_checked(hwnd, id)),
+        2016 => {
+            let block = SETTINGS_BLOCK.load(Ordering::Relaxed) as u8;
+            if let Err(error) = update_config(|document| {
+                document.set_fence_default_hidden(block, setting_is_checked(hwnd, 2016))
+            }) {
+                settings_error(hwnd, "设置默认显隐", &error);
+            }
+        }
+        2019 => {
+            let root = settings_state().root.clone();
+            if let Err(error) = settings_open_path(hwnd, &root) {
+                settings_error(hwnd, "打开分区根目录", &error);
+            }
+        }
+        2020 => {
+            let root = PathBuf::from(setting_text(hwnd, 2018));
+            if let Err(error) = change_partition_root(&root) {
+                settings_error(hwnd, "切换分区根目录", &error);
+            } else {
+                rebuild_settings_page(hwnd, SETTINGS_PAGE_PARTITIONS);
+            }
+        }
+        2023 => {
+            let title = setting_text(hwnd, 2022);
+            if let Err(error) = create_partition(hwnd, title.trim()) {
+                settings_error(hwnd, "新建子分区", &error);
+            } else {
+                settings_notice(
+                    hwnd,
+                    "新建完成",
+                    "已创建子分区目录。\n分区文件夹内文件未改动。",
+                );
+                rebuild_settings_page(hwnd, SETTINGS_PAGE_PARTITIONS);
+            }
+        }
+        2024 => {
+            let title = setting_text(hwnd, 2022);
+            if let Err(error) = rename_current_partition(title.trim()) {
+                settings_error(hwnd, "重命名子分区", &error);
+            } else {
+                rebuild_settings_page(hwnd, SETTINGS_PAGE_PARTITIONS);
+            }
+        }
+        2030 => set_topbar_option(hwnd, "clockVisible", setting_is_checked(hwnd, id)),
+        2031 => {
+            let format = if setting_is_checked(hwnd, id) {
+                "12h"
+            } else {
+                "24h"
+            };
+            if let Err(error) =
+                update_config(|document| document.set_option_string("clockFormat", format))
+            {
+                settings_error(hwnd, "设置时钟格式", &error);
+            } else {
+                invalidate_topbar();
+            }
+        }
+        2032 => set_topbar_option(hwnd, "showDate", setting_is_checked(hwnd, id)),
+        2033 => set_topbar_option(hwnd, "showWeekday", setting_is_checked(hwnd, id)),
+        2034 => set_topbar_option(hwnd, "showVersion", setting_is_checked(hwnd, id)),
+        2036..=2041 => {
+            const ITEMS: [&str; 6] = ["network", "cpu", "memory", "disk", "gpu", "temperature"];
+            let key = ITEMS[id - 2036];
+            if let Err(error) = update_config(|document| {
+                document.set_monitor_item(key, setting_is_checked(hwnd, id))
+            }) {
+                settings_error(hwnd, "设置监控项目", &error);
+            } else {
+                invalidate_topbar();
+            }
+        }
+        2044..=2045 => {
+            const ITEMS: [&str; 2] = ["networkUpload", "networkDownload"];
+            let key = ITEMS[id - 2044];
+            if let Err(error) = update_config(|document| {
+                document.set_monitor_item(key, setting_is_checked(hwnd, id))
+            }) {
+                settings_error(hwnd, "设置网速方向", &error);
+            } else {
+                invalidate_topbar();
+            }
+        }
+        2050..=2052 => {
+            let names = ["partitions", "desktop", "startMenu"];
+            let values = (0..3)
+                .map(|index| setting_is_checked(hwnd, 2050 + index))
+                .collect::<Vec<_>>();
+            if values.iter().all(|enabled| !enabled) {
+                settings_error(hwnd, "设置搜索范围", "至少选择一个搜索范围");
+                return;
+            }
+            if let Err(error) = update_config(|document| {
+                for (index, name) in names.iter().enumerate() {
+                    document.set_search_scope(name, values[index]);
+                }
+            }) {
+                settings_error(hwnd, "设置搜索范围", &error);
+            }
+        }
+        2053 => set_topbar_option(hwnd, "pinyinInitials", setting_is_checked(hwnd, id)),
+        2054 => set_global_hotkey_enabled_from_settings(hwnd, setting_is_checked(hwnd, id)),
+        2057 => check_hotkey_conflict(hwnd),
+        2064 => {
+            let path = PathBuf::from(setting_text(hwnd, 2063));
+            let result = settings_state().config.clone().export_to(&path);
+            match result {
+                Ok(()) => settings_notice(hwnd, "配置已导出", &path.display().to_string()),
+                Err(error) => settings_error(hwnd, "导出配置", &error.to_string()),
+            }
+        }
+        2067 => {
+            let path = PathBuf::from(setting_text(hwnd, 2066));
+            if let Err(error) = import_settings_config(&path) {
+                settings_error(hwnd, "导入配置", &error);
+            } else {
+                settings_notice(
+                    hwnd,
+                    "配置已导入",
+                    "配置已校验并保存；当前窗口和桌面框已重新载入。",
+                );
+                rebuild_settings_page(hwnd, SETTINGS_PAGE_BACKUP);
+            }
+        }
+        2070 => {
+            let combo = GetDlgItem(hwnd, 2069);
+            let index = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+            let backup = if index < 0 {
+                0
+            } else {
+                SendMessageW(combo, CB_GETITEMDATA, index as usize, 0) as usize
+            };
+            if backup == 0 {
+                settings_notice(
+                    hwnd,
+                    "暂无可恢复备份",
+                    "当前没有可用的 config.json 备份版本。",
+                );
+                return;
+            }
+            if let Err(error) = restore_settings_backup(backup) {
+                settings_error(hwnd, "恢复配置备份", &error);
+            } else {
+                settings_notice(hwnd, "恢复完成", "备份已恢复并保存，当前设置已重新载入。");
+                rebuild_settings_page(hwnd, SETTINGS_PAGE_BACKUP);
+            }
+        }
+        2071 => {
+            let path = laideskla::config::config_path();
+            let directory = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+            if let Err(error) = settings_open_path(hwnd, directory) {
+                settings_error(hwnd, "打开配置目录", &error);
+            }
+        }
+        2072 => {
+            let path = ui_log_path();
+            if let Some(directory) = path.parent() {
+                if let Err(error) = settings_open_path(hwnd, directory) {
+                    settings_error(hwnd, "打开日志目录", &error);
+                }
+            }
+        }
+        2073 => reset_settings_layout(hwnd),
+        2076 => run_settings_selftest(hwnd),
+        2077 => copy_settings_diagnostics(hwnd),
+        2056 if notify == EN_KILLFOCUS => {
+            let value = setting_text(hwnd, 2056);
+            let enabled = settings_state().config.global_hotkey_enabled();
+            if let Err(error) = hotkey_parts(&value) {
+                settings_error(hwnd, "设置全局热键", &error);
+            } else if enabled {
+                if let Err(error) = test_hotkey_available(hwnd, &value) {
+                    settings_error(hwnd, "设置全局热键", &error);
+                    return;
+                }
+                if let Err(error) = update_config(|document| document.set_global_hotkey(&value)) {
+                    settings_error(hwnd, "设置全局热键", &error);
+                } else if let Err(error) = reconfigure_search_hotkey() {
+                    settings_notice(hwnd, "全局搜索热键未注册", &error);
+                }
+            } else if let Err(error) = update_config(|document| document.set_global_hotkey(&value))
+            {
+                settings_error(hwnd, "设置全局热键", &error);
+            }
+        }
+        _ => {}
+    }
+}
+
+unsafe fn set_topbar_option(hwnd: HWND, key: &str, enabled: bool) {
+    if let Err(error) = update_config(|document| document.set_option_bool(key, enabled)) {
+        settings_error(hwnd, "保存状态栏选项", &error);
+    } else {
+        invalidate_topbar();
+    }
+}
+
+unsafe fn invalidate_topbar() {
+    let bar = settings_state().bar_hwnd;
+    if !bar.is_null() {
+        InvalidateRect(bar, null(), 0);
+    }
+}
+
+unsafe fn invalidate_boxes() {
+    let boxes = state()
+        .lock()
+        .unwrap()
+        .boxes
+        .values()
+        .map(|item| item.hwnd)
+        .collect::<Vec<_>>();
+    for box_hwnd in boxes.into_iter().filter(|handle| !handle.is_null()) {
+        InvalidateRect(box_hwnd, null(), 0);
+    }
+}
+
+unsafe fn set_dividers_from_settings(hwnd: HWND, enabled: bool) {
+    if let Err(error) = update_config(|document| document.set_show_dividers(enabled)) {
+        settings_error(hwnd, "设置分割线", &error);
+        return;
+    }
+    invalidate_boxes();
+}
+
+unsafe fn set_monitor_enabled_from_settings(hwnd: HWND, enabled: bool) {
+    let current = settings_state().config.show_monitor();
+    if enabled == current {
+        return;
+    }
+    if let Err(error) = update_config(|document| document.set_show_monitor(enabled)) {
+        settings_error(hwnd, "设置系统监控", &error);
+        return;
+    }
+    let stopped = settings_state().monitor.take();
+    drop(stopped);
+    if enabled {
+        start_monitor();
+    }
+    invalidate_topbar();
+}
+
+unsafe fn set_monitor_interval(interval: u64) -> Result<(), String> {
+    update_config(|document| document.set_monitor_interval_ms(interval))?;
+    let stopped = settings_state().monitor.take();
+    drop(stopped);
+    start_monitor();
+    invalidate_topbar();
+    Ok(())
+}
+
+fn ui_log_path() -> PathBuf {
+    std::env::var_os("TEMP")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("LaiDeskLa-rust-ui.log")
+}
+
+fn hotkey_parts(value: &str) -> Result<(u32, u32), String> {
+    laideskla::search::parse_hotkey(value)
+}
+
+unsafe fn test_hotkey_available(hwnd: HWND, value: &str) -> Result<(), String> {
+    let candidate = hotkey_parts(value)?;
+    let (enabled, current, registered) = {
+        let s = settings_state();
+        (
+            s.config.global_hotkey_enabled(),
+            s.config.global_hotkey(),
+            s.search_hotkey_registered,
+        )
+    };
+    if enabled && registered && hotkey_parts(&current).ok() == Some(candidate) {
+        return Ok(());
+    }
+    let test_id = 0x7f25;
+    if RegisterHotKey(hwnd, test_id, candidate.0 | 0x4000, candidate.1) == 0 {
+        return Err(format!(
+            "{value} 当前不可用：{}。请换一个组合后重新检测。",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let _ = UnregisterHotKey(hwnd, test_id);
+    Ok(())
+}
+
+unsafe fn reconfigure_search_hotkey() -> Result<(), String> {
+    let (bar, enabled, value) = {
+        let s = settings_state();
+        (
+            s.bar_hwnd,
+            s.config.global_hotkey_enabled(),
+            s.config.global_hotkey(),
+        )
+    };
+    if bar.is_null() {
+        return Err("顶栏窗口尚未就绪，无法注册全局搜索热键。".into());
+    }
+    let _ = UnregisterHotKey(bar, GLOBAL_SEARCH_HOTKEY_ID);
+    settings_state().search_hotkey_registered = false;
+    if !enabled {
+        return Ok(());
+    }
+    let (modifiers, key) = hotkey_parts(&value)?;
+    if RegisterHotKey(bar, GLOBAL_SEARCH_HOTKEY_ID, modifiers | 0x4000, key) == 0 {
+        return Err(format!(
+            "{value} 当前被其他程序占用或不可注册：{}。请在设置中更换热键。",
+            std::io::Error::last_os_error()
+        ));
+    }
+    settings_state().search_hotkey_registered = true;
+    Ok(())
+}
+
+unsafe fn set_global_hotkey_enabled_from_settings(hwnd: HWND, enabled: bool) {
+    let value = settings_state().config.global_hotkey();
+    if enabled {
+        if let Err(error) = test_hotkey_available(hwnd, &value) {
+            settings_error(hwnd, "启用全局搜索热键", &error);
+            return;
+        }
+    }
+    if let Err(error) = update_config(|document| document.set_global_hotkey_enabled(enabled)) {
+        settings_error(hwnd, "保存全局搜索热键设置", &error);
+        return;
+    }
+    if let Err(error) = reconfigure_search_hotkey() {
+        settings_notice(hwnd, "全局搜索热键未注册", &error);
+    }
+}
+
+unsafe fn check_hotkey_conflict(hwnd: HWND) {
+    let value = setting_text(hwnd, 2056);
+    match test_hotkey_available(hwnd, &value) {
+        Ok(()) => settings_notice(
+            hwnd,
+            "热键可用",
+            &format!("{value} 当前可注册，没有检测到冲突。"),
+        ),
+        Err(error) => settings_notice(hwnd, "热键冲突", &error),
+    }
+}
+
+fn validate_config_paths(value: &serde_json::Value, root: &std::path::Path) -> Result<(), String> {
+    let root = root.canonicalize().map_err(|error| error.to_string())?;
+    let Some(fences) = value.get("fences") else {
+        return Ok(());
+    };
+    let fences = fences
+        .as_array()
+        .ok_or_else(|| "配置中的 fences 必须是数组".to_owned())?;
+    for fence in fences {
+        let Some(block) = fence.get("block").and_then(serde_json::Value::as_u64) else {
+            continue;
+        };
+        if !(2..=5).contains(&(block as u8)) {
+            continue;
+        }
+        let sub = fence
+            .get("sub")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(1) as u32;
+        let raw = fence
+            .get("folderPath")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("区块 {block} 子分区 {sub} 缺少 folderPath"))?;
+        let path = PathBuf::from(raw)
+            .canonicalize()
+            .map_err(|error| format!("分区路径无效：{raw}（{error}）"))?;
+        if path.parent() != Some(root.as_path()) || !path.is_dir() {
+            return Err(format!(
+                "拒绝导入越界或不存在的分区路径：{}（允许根目录：{}）",
+                path.display(),
+                root.display()
+            ));
+        }
+        let parts = scan_block(&root, block as u8).map_err(|error| error.to_string())?;
+        if !parts.iter().any(|part| {
+            part.id.sub == sub && part.path.canonicalize().ok().as_deref() == Some(path.as_path())
+        }) {
+            return Err(format!(
+                "配置中的分区路径与区块/编号不匹配：{}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn apply_loaded_document(document: ConfigDocument) -> Result<(), String> {
+    let (root, current, old_topbar, old_monitor, dpi, width, height) = {
+        let s = settings_state();
+        (
+            s.root.clone(),
+            s.boxes
+                .iter()
+                .map(|(block, box_state)| (*block, box_state.fence.clone()))
+                .collect::<Vec<_>>(),
+            s.config.show_topbar(),
+            s.config.show_monitor(),
+            s.dpi,
+            s.screen_width,
+            s.bar_height,
+        )
+    };
+    validate_config_paths(document.as_value(), &root)?;
+    let fences = document.fences();
+    let mut replacements = Vec::new();
+    for (block, old) in current {
+        let selected = fences
+            .iter()
+            .find(|fence| fence.block == block && fence.sub == old.sub)
+            .or_else(|| fences.iter().find(|fence| fence.block == block));
+        let Some(fence) = selected else {
+            replacements.push((block, old.clone(), old));
+            continue;
+        };
+        replacements.push((block, old, fence.clone()));
+    }
+    let (bar, registered) = {
+        let mut s = settings_state();
+        s.config = document;
+        for (block, _old, fence) in &replacements {
+            let positions = config_positions_for_sub(&s.config, *block, fence.sub);
+            let entries = list_workspace_entries(&fence.path);
+            let columns = s.layout.columns(*block);
+            if let Some(box_state) = s.boxes.get_mut(block) {
+                box_state.fence.sub = fence.sub;
+                box_state.fence.title = fence.title.clone();
+                box_state.fence.path = fence.path.clone();
+                box_state.fence.hidden = fence.hidden;
+                box_state.fence.locked = fence.locked;
+                box_state.fence.item_positions = positions.clone();
+                box_state.entries = entries;
+                sort_entries_by_positions(&mut box_state.entries, &positions, columns);
+                box_state.selected = None;
+                box_state.selection.clear();
+                box_state.selection_anchor = None;
+            }
+        }
+        (s.bar_hwnd, s.appbar_registered)
+    };
+    let show_topbar = settings_state().config.show_topbar();
+    unsafe {
+        if show_topbar != registered {
+            toggle_bar(bar);
+        } else if old_topbar != show_topbar && !bar.is_null() {
+            let fullscreen_hidden = settings_state().fullscreen_hidden;
+            ShowWindow(
+                bar,
+                if show_topbar && !fullscreen_hidden {
+                    SW_SHOWNA
+                } else {
+                    SW_HIDE
+                },
+            );
+        }
+    }
+    let monitor_enabled = settings_state().config.show_monitor();
+    if monitor_enabled != old_monitor {
+        let stopped = settings_state().monitor.take();
+        drop(stopped);
+        if monitor_enabled {
+            unsafe { start_monitor() };
+        }
+    }
+    let box_windows = state()
+        .lock()
+        .unwrap()
+        .boxes
+        .iter()
+        .map(|(block, box_state)| (*block, box_state.hwnd, box_state.fence.hidden))
+        .collect::<Vec<_>>();
+    unsafe {
+        for (block, window, hidden) in box_windows {
+            if !window.is_null() {
+                ShowWindow(window, if hidden { SW_HIDE } else { SW_SHOWNA });
+                sync_box_tooltips(block);
+                InvalidateRect(window, null(), 0);
+            }
+        }
+        if !bar.is_null() {
+            let mut s = settings_state();
+            s.layout = DesktopLayout::primary(
+                width,
+                if show_topbar { height } else { 0 },
+                s.work_bottom,
+                dpi,
+            );
+            drop(s);
+            InvalidateRect(bar, null(), 0);
+        }
+    }
+    if let Err(error) = unsafe { reconfigure_search_hotkey() } {
+        log_error(&format!(
+            "global search hotkey after config reload: {error}"
+        ));
+        if !bar.is_null() {
+            let _ = win32_system::show_tray_error(bar, "全局搜索热键未注册", &error);
+        }
+    }
+    Ok(())
+}
+
+fn import_settings_config(path: &std::path::Path) -> Result<(), String> {
+    let bytes = fs::read(path).map_err(|error| error.to_string())?;
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+    if !value.is_object() {
+        return Err("配置 JSON 根节点必须是对象；当前配置未改动".into());
+    }
+    let root = settings_state().root.clone();
+    validate_config_paths(&value, &root)?;
+    let mut document = settings_state().config.clone();
+    document
+        .import_from(path)
+        .map_err(|error| error.to_string())?;
+    apply_loaded_document(document)
+}
+
+fn restore_settings_backup(index: usize) -> Result<(), String> {
+    let mut document = settings_state().config.clone();
+    let backup = document
+        .config_backup_path(index)
+        .ok_or_else(|| "当前配置来源不可用".to_owned())?;
+    let bytes = fs::read(&backup).map_err(|error| error.to_string())?;
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+    if !value.is_object() {
+        return Err("备份 JSON 根节点不是对象；当前配置未改动".into());
+    }
+    let root = settings_state().root.clone();
+    validate_config_paths(&value, &root)?;
+    document
+        .restore_backup(index)
+        .map_err(|error| error.to_string())?;
+    apply_loaded_document(document)
+}
+
+unsafe fn reset_settings_layout(hwnd: HWND) {
+    if settings_message(
+        hwnd,
+        "重置布局",
+        "将清除所有分区图标位置，并恢复默认显隐和锁定状态。当前配置会先自动备份。\n\n是否继续？",
+        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+    ) != IDYES
+    {
+        return;
+    }
+    if settings_message(
+        hwnd,
+        "再次确认",
+        "这是第二次确认。布局位置将被清除，但分区文件夹和其中的文件不会删除。继续重置？",
+        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+    ) != IDYES
+    {
+        return;
+    }
+    let mut document = settings_state().config.clone();
+    document.reset_layout();
+    if let Err(error) = document.save() {
+        settings_error(hwnd, "重置布局", &error.to_string());
+        return;
+    }
+    if let Err(error) = apply_loaded_document(document) {
+        settings_error(hwnd, "应用重置布局", &error);
+        return;
+    }
+    settings_notice(
+        hwnd,
+        "布局已重置",
+        "默认显隐与解锁状态已应用；分区文件未改动。\n当前配置已自动备份。",
+    );
+    rebuild_settings_page(hwnd, SETTINGS_PAGE_BACKUP);
+}
+
+unsafe fn run_settings_selftest(hwnd: HWND) {
+    let result = std::env::current_exe()
+        .map_err(|error| error.to_string())
+        .and_then(|executable| {
+            std::process::Command::new(executable)
+                .arg("--selftest")
+                .output()
+                .map_err(|error| error.to_string())
+        });
+    match result {
+        Ok(output) => {
+            let mut text = format!("退出码：{}\n", output.status);
+            text.push_str(&String::from_utf8_lossy(&output.stdout));
+            if !output.stderr.is_empty() {
+                text.push_str("\n标准错误：\n");
+                text.push_str(&String::from_utf8_lossy(&output.stderr));
+            }
+            if text.len() > 7000 {
+                let mut start = text.len() - 7000;
+                while !text.is_char_boundary(start) {
+                    start += 1;
+                }
+                text = text[start..].to_owned();
+            }
+            settings_message(
+                hwnd,
+                "LaiDeskLa 自检",
+                &text,
+                MB_OK
+                    | if output.status.success() {
+                        0
+                    } else {
+                        MB_ICONERROR
+                    },
+            );
+        }
+        Err(error) => settings_error(hwnd, "运行自检", &error),
+    }
+}
+
+fn diagnostic_report() -> String {
+    let (dpi, version) = {
+        let s = settings_state();
+        (s.dpi, VERSION_LABEL)
+    };
+    let (width, height) = unsafe {
+        (
+            GetSystemMetrics(SM_CXSCREEN),
+            GetSystemMetrics(windows_sys::Win32::UI::WindowsAndMessaging::SM_CYSCREEN),
+        )
+    };
+    let mut report =
+        format!("LaiDeskLa {version}\nDPI: {dpi}\n屏幕分辨率: {width}x{height}\n日志尾部:\n");
+    if let Ok(log) = fs::read_to_string(ui_log_path()) {
+        let home = std::env::var("USERPROFILE").unwrap_or_default();
+        let appdata = std::env::var("APPDATA").unwrap_or_default();
+        let lines = log
+            .lines()
+            .rev()
+            .take(60)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev();
+        for line in lines {
+            let lower = line.to_ascii_lowercase();
+            if [
+                "password",
+                "token=",
+                "secret",
+                "authorization",
+                "api_key",
+                "api key",
+                "credential",
+                "cvc",
+            ]
+            .iter()
+            .any(|needle| lower.contains(needle))
+            {
+                report.push_str("[已省略敏感日志行]\n");
+                continue;
+            }
+            let mut safe = line.to_owned();
+            if !home.is_empty() {
+                safe = safe.replace(&home, "%USERPROFILE%");
+            }
+            if !appdata.is_empty() {
+                safe = safe.replace(&appdata, "%APPDATA%");
+            }
+            report.push_str(&safe);
+            report.push('\n');
+        }
+    } else {
+        report.push_str("（尚无 UI 日志）\n");
+    }
+    report
+}
+
+unsafe fn copy_settings_diagnostics(hwnd: HWND) {
+    let text = diagnostic_report();
+    let wide_text = wide(&text);
+    let bytes = wide_text.len() * std::mem::size_of::<u16>();
+    if OpenClipboard(hwnd) == 0 {
+        settings_error(
+            hwnd,
+            "复制诊断信息",
+            &std::io::Error::last_os_error().to_string(),
+        );
+        return;
+    }
+    EmptyClipboard();
+    let memory = GlobalAlloc(0x0002, bytes);
+    if memory.is_null() {
+        CloseClipboard();
+        settings_error(hwnd, "复制诊断信息", "无法分配剪贴板内存");
+        return;
+    }
+    let destination = GlobalLock(memory) as *mut u16;
+    if destination.is_null() {
+        CloseClipboard();
+        GlobalFree(memory);
+        settings_error(hwnd, "复制诊断信息", "无法锁定剪贴板内存");
+        return;
+    }
+    std::ptr::copy_nonoverlapping(wide_text.as_ptr(), destination, wide_text.len());
+    GlobalUnlock(memory);
+    if SetClipboardData(13, memory).is_null() {
+        CloseClipboard();
+        GlobalFree(memory);
+        settings_error(
+            hwnd,
+            "复制诊断信息",
+            &std::io::Error::last_os_error().to_string(),
+        );
+        return;
+    }
+    CloseClipboard();
+    settings_notice(
+        hwnd,
+        "诊断信息已复制",
+        "已复制版本、DPI、屏幕工作区和脱敏后的日志尾部。\n粘贴前可自行检查内容。",
+    );
+}
+
+fn select_partition(block: u8, sub: u32) -> Result<(), String> {
+    let (root, columns) = {
+        let s = state().lock().unwrap();
+        let box_state = s
+            .boxes
+            .get(&block)
+            .ok_or_else(|| format!("区块 {block} 当前没有可用分区窗口"))?;
+        if box_state.fence.locked && box_state.fence.sub != sub {
+            return Err("当前子分区已锁定，请先取消锁定".into());
+        }
+        (s.root.clone(), s.layout.columns(block))
+    };
+    let part = scan_block(&root, block)
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|part| part.id.sub == sub)
+        .ok_or_else(|| format!("区块 {block} 中不存在子分区 {sub}"))?;
+    let mut document = state().lock().unwrap().config.clone();
+    let previous = document
+        .fences()
+        .into_iter()
+        .find(|fence| fence.block == block && fence.sub == sub);
+    let hidden = previous
+        .as_ref()
+        .map(|fence| fence.hidden)
+        .unwrap_or(block != 5);
+    let locked = previous.as_ref().map(|fence| fence.locked).unwrap_or(false);
+    document.update_fence(block, sub, &part.title, &part.path, hidden, locked);
+    document.save().map_err(|error| error.to_string())?;
+    let positions = config_positions_for_sub(&document, block, sub);
+    let entries = list_workspace_entries(&part.path);
+    let (box_hwnd, bar) = {
+        let mut s = state().lock().unwrap();
+        s.config = document;
+        let box_state = s.boxes.get_mut(&block).expect("box checked above");
+        box_state.fence.sub = sub;
+        box_state.fence.path = part.path;
+        box_state.fence.title = part.title;
+        box_state.fence.hidden = hidden;
+        box_state.fence.locked = locked;
+        box_state.fence.item_positions = positions.clone();
+        box_state.entries = entries;
+        sort_entries_by_positions(&mut box_state.entries, &positions, columns);
+        box_state.selected = None;
+        box_state.selection.clear();
+        box_state.selection_anchor = None;
+        (box_state.hwnd, s.bar_hwnd)
+    };
+    unsafe {
+        if !box_hwnd.is_null() {
+            show_box_window(box_hwnd, !hidden);
+            sync_box_tooltips(block);
+            InvalidateRect(box_hwnd, null(), 0);
+        }
+        if !bar.is_null() {
+            InvalidateRect(bar, null(), 0);
+        }
+    }
+    Ok(())
+}
+
+unsafe fn set_partition_locked(hwnd: HWND, locked: bool) {
+    let block = SETTINGS_BLOCK.load(Ordering::Relaxed) as u8;
+    let Some(mut fence) = state()
+        .lock()
+        .unwrap()
+        .boxes
+        .get(&block)
+        .map(|box_state| box_state.fence.clone())
+    else {
+        return;
+    };
+    fence.locked = locked;
+    if let Err(error) = update_config(|document| {
+        document.update_fence(
+            block,
+            fence.sub,
+            &fence.title,
+            &fence.path,
+            fence.hidden,
+            fence.locked,
+        );
+    }) {
+        settings_error(hwnd, "设置分区锁定", &error);
+        return;
+    }
+    if let Some(box_state) = state().lock().unwrap().boxes.get_mut(&block) {
+        box_state.fence.locked = locked;
+    }
+    invalidate_topbar();
+}
+
+unsafe fn set_partition_hidden(hwnd: HWND, hidden: bool) {
+    let block = SETTINGS_BLOCK.load(Ordering::Relaxed) as u8;
+    let Some(mut fence) = state()
+        .lock()
+        .unwrap()
+        .boxes
+        .get(&block)
+        .map(|box_state| box_state.fence.clone())
+    else {
+        return;
+    };
+    fence.hidden = hidden;
+    if let Err(error) = update_config(|document| {
+        document.update_fence(
+            block,
+            fence.sub,
+            &fence.title,
+            &fence.path,
+            fence.hidden,
+            fence.locked,
+        );
+    }) {
+        settings_error(hwnd, "设置分区显隐", &error);
+        return;
+    }
+    let (box_hwnd, bar) = {
+        let mut s = state().lock().unwrap();
+        let box_state = s.boxes.get_mut(&block).expect("box checked above");
+        box_state.fence.hidden = hidden;
+        (box_state.hwnd, s.bar_hwnd)
+    };
+    if !box_hwnd.is_null() {
+        show_box_window(box_hwnd, !hidden);
+    }
+    if !bar.is_null() {
+        InvalidateRect(bar, null(), 0);
+    }
+}
+
+fn valid_partition_title(title: &str) -> Result<(), String> {
+    let title = title.trim();
+    if title.is_empty() || title == "." || title == ".." {
+        return Err("名称不能为空，也不能是 . 或 ..".into());
+    }
+    if title.ends_with([' ', '.'])
+        || title
+            .chars()
+            .any(|character| character < ' ' || "<>:\"/\\|?*".contains(character))
+    {
+        return Err("名称包含 Windows 不允许的字符或尾随空格/句点".into());
+    }
+    let stem = title
+        .split('.')
+        .next()
+        .unwrap_or(title)
+        .to_ascii_uppercase();
+    let reserved = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    if reserved.contains(&stem.as_str()) {
+        return Err("名称不能使用 Windows 保留设备名".into());
+    }
+    Ok(())
+}
+
+fn create_partition(_hwnd: HWND, title: &str) -> Result<(), String> {
+    valid_partition_title(title)?;
+    let block = SETTINGS_BLOCK.load(Ordering::Relaxed) as u8;
+    let (root, hidden) = {
+        let s = state().lock().unwrap();
+        (s.root.clone(), s.config.fence_default_hidden(block))
+    };
+    let parts = scan_block(&root, block).map_err(|error| error.to_string())?;
+    let used = parts.iter().map(|part| part.id.sub).collect::<HashSet<_>>();
+    let sub = (1..=u32::MAX)
+        .find(|candidate| !used.contains(candidate))
+        .ok_or_else(|| "没有可用的子分区编号".to_owned())?;
+    let path = root.join(format!("{block}.{sub}.{}", title.trim()));
+    if path.exists() {
+        return Err(format!("目标目录已存在，不会覆盖：{}", path.display()));
+    }
+    fs::create_dir(&path).map_err(|error| error.to_string())?;
+    let mut document = state().lock().unwrap().config.clone();
+    document.add_fence(FenceDraft {
+        block,
+        sub,
+        title: title.trim(),
+        path: &path,
+        hidden,
+        locked: false,
+        default_hidden: hidden,
+    });
+    if let Err(error) = document.save() {
+        let _ = fs::remove_dir(&path);
+        return Err(error.to_string());
+    }
+    state().lock().unwrap().config = document;
+    Ok(())
+}
+
+fn rename_current_partition(title: &str) -> Result<(), String> {
+    valid_partition_title(title)?;
+    let block = SETTINGS_BLOCK.load(Ordering::Relaxed) as u8;
+    let (root, old) = {
+        let s = state().lock().unwrap();
+        let fence = s
+            .boxes
+            .get(&block)
+            .ok_or_else(|| format!("区块 {block} 当前没有可用分区窗口"))?
+            .fence
+            .clone();
+        (s.root.clone(), fence)
+    };
+    let target = old
+        .path
+        .parent()
+        .ok_or_else(|| "当前分区目录没有父目录".to_owned())?
+        .join(format!("{block}.{}.{}", old.sub, title.trim()));
+    if target == old.path {
+        return Ok(());
+    }
+    if scan_block(&root, block)
+        .map_err(|error| error.to_string())?
+        .iter()
+        .any(|part| part.path != old.path && part.path.file_name() == target.file_name())
+        || target.exists()
+    {
+        return Err(format!("目标名称已存在，不会覆盖：{}", target.display()));
+    }
+    fs::rename(&old.path, &target).map_err(|error| error.to_string())?;
+    let mut document = state().lock().unwrap().config.clone();
+    document.update_fence(
+        block,
+        old.sub,
+        title.trim(),
+        &target,
+        old.hidden,
+        old.locked,
+    );
+    if let Err(error) = document.save() {
+        let rollback = fs::rename(&target, &old.path);
+        return Err(match rollback {
+            Ok(()) => format!("配置保存失败，目录已恢复原名：{error}"),
+            Err(rollback) => format!(
+                "配置保存失败：{error}；目录回滚也失败：{rollback}，新目录为 {}",
+                target.display()
+            ),
+        });
+    }
+    let entries = list_workspace_entries(&target);
+    let (box_hwnd, bar) = {
+        let mut s = state().lock().unwrap();
+        s.config = document;
+        let box_state = s.boxes.get_mut(&block).expect("box checked above");
+        box_state.fence.title = title.trim().to_owned();
+        box_state.fence.path = target;
+        box_state.entries = entries;
+        (box_state.hwnd, s.bar_hwnd)
+    };
+    unsafe {
+        if !box_hwnd.is_null() {
+            sync_box_tooltips(block);
+            InvalidateRect(box_hwnd, null(), 0);
+        }
+        if !bar.is_null() {
+            InvalidateRect(bar, null(), 0);
+        }
+    }
+    Ok(())
+}
+
+fn change_partition_root(new_root: &std::path::Path) -> Result<(), String> {
+    if !new_root.is_dir() {
+        return Err("新根目录必须是已存在的文件夹；本操作不会创建或移动目录".into());
+    }
+    let new_root = new_root.canonicalize().map_err(|error| error.to_string())?;
+    let current = {
+        let s = state().lock().unwrap();
+        s.boxes
+            .iter()
+            .map(|(block, box_state)| (*block, box_state.fence.clone()))
+            .collect::<Vec<_>>()
+    };
+    let mut replacements = Vec::new();
+    for (block, old) in current {
+        let parts = scan_block(&new_root, block).map_err(|error| error.to_string())?;
+        let part = parts
+            .iter()
+            .find(|part| part.id.sub == old.sub)
+            .or_else(|| (!old.locked).then(|| parts.first()).flatten())
+            .ok_or_else(|| format!("新根目录缺少区块 {block} 的子分区 {}", old.sub))?;
+        replacements.push((block, old, part.clone()));
+    }
+    if replacements.is_empty() {
+        return Err("当前没有可切换的分区窗口".into());
+    }
+    let bar = state().lock().unwrap().bar_hwnd;
+    let watcher = if bar.is_null() {
+        None
+    } else {
+        Some(
+            unsafe { start_directory_watcher(&new_root, bar) }
+                .map_err(|error| error.to_string())?,
+        )
+    };
+    let mut document = state().lock().unwrap().config.clone();
+    for (block, old, part) in &replacements {
+        document.update_fence(
+            *block,
+            part.id.sub,
+            &part.title,
+            &part.path,
+            old.hidden,
+            old.locked,
+        );
+    }
+    document.set_option_string("partitionRoot", &new_root.to_string_lossy());
+    if let Err(error) = document.save() {
+        drop(watcher);
+        return Err(error.to_string());
+    }
+    let old_watcher;
+    let mut windows = Vec::new();
+    {
+        let mut s = state().lock().unwrap();
+        old_watcher = s.watcher.take();
+        s.watcher = watcher;
+        s.root = new_root;
+        s.config = document;
+        for (block, old, part) in replacements {
+            let positions = config_positions_for_sub(&s.config, block, part.id.sub);
+            let columns = s.layout.columns(block);
+            if let Some(box_state) = s.boxes.get_mut(&block) {
+                box_state.fence.sub = part.id.sub;
+                box_state.fence.title = part.title;
+                box_state.fence.path = part.path.clone();
+                box_state.fence.item_positions = positions.clone();
+                box_state.entries = list_workspace_entries(&part.path);
+                sort_entries_by_positions(&mut box_state.entries, &positions, columns);
+                box_state.fence.hidden = old.hidden;
+                box_state.fence.locked = old.locked;
+                windows.push((block, box_state.hwnd, old.hidden));
+            }
+        }
+    }
+    unsafe {
+        drop(old_watcher);
+        for (block, window, hidden) in windows {
+            if !window.is_null() {
+                ShowWindow(window, if hidden { SW_HIDE } else { SW_SHOWNA });
+                sync_box_tooltips(block);
+                InvalidateRect(window, null(), 0);
+            }
+        }
+        invalidate_topbar();
+    }
+    Ok(())
+}
+fn append_search_directory_matches(
+    roots: &[(PathBuf, String, bool)],
+    query: &str,
+    use_pinyin: bool,
+    seen: &mut HashSet<String>,
+    records: &mut Vec<SearchResult>,
+) {
+    const MAX_SEARCH_DIRECTORIES: usize = 512;
+    const MAX_SEARCH_ENTRIES: usize = 15_000;
+    const MAX_DIRECTORY_DEPTH: usize = 16;
+    const MAX_SHORTCUT_DEPTH: usize = 5;
+
+    let mut pending = roots
+        .iter()
+        .cloned()
+        .map(|(path, source, shortcuts_only)| (path, 0usize, source, shortcuts_only))
+        .collect::<VecDeque<_>>();
+    let mut visited = HashSet::new();
+    let mut scanned_entries = 0usize;
+    let mut scanned_directories = 0usize;
+    while let Some((directory, depth, source, shortcuts_only)) = pending.pop_front() {
+        if scanned_entries >= MAX_SEARCH_ENTRIES {
+            break;
+        }
+        let directory_key = directory.to_string_lossy().to_lowercase();
+        if !visited.insert(directory_key) {
+            continue;
+        }
+        scanned_directories += 1;
+        if scanned_directories > MAX_SEARCH_DIRECTORIES {
+            break;
+        }
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => {
+                let mut entries = entries
+                    .flatten()
+                    .take(MAX_SEARCH_ENTRIES - scanned_entries)
+                    .collect::<Vec<_>>();
+                entries.sort_by_key(|entry| entry.file_name().to_string_lossy().to_lowercase());
+                entries
+            }
+            Err(_) => continue,
+        };
+        for entry in entries {
+            scanned_entries += 1;
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            let is_directory = file_type.is_dir();
+            if is_directory {
+                let depth_limit = if shortcuts_only {
+                    MAX_SHORTCUT_DEPTH
+                } else {
+                    MAX_DIRECTORY_DEPTH
+                };
+                if depth < depth_limit
+                    && scanned_directories + pending.len() < MAX_SEARCH_DIRECTORIES
+                {
+                    pending.push_back((path.clone(), depth + 1, source.clone(), shortcuts_only));
+                }
+                if shortcuts_only {
+                    continue;
+                }
+            } else if shortcuts_only
+                && !matches!(
+                    path.extension()
+                        .and_then(std::ffi::OsStr::to_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "lnk" | "url" | "appref-ms"
+                )
+            {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let display = display_entry_name(&name);
+            let path_text = path.to_string_lossy().into_owned();
+            let Some(rank) = laideskla::search::match_rank(&display, &path_text, query, use_pinyin)
+            else {
+                continue;
+            };
+            if !seen.insert(path_text.to_lowercase()) {
+                continue;
+            }
+            let tail = search_path_tail(&path);
+            let label = format!("{display}    [{source}]    {tail}");
+            records.push(SearchResult {
+                path,
+                display,
+                rank,
+                label,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod settings_window_tests {
+    use super::*;
+
+    fn install_settings_test_state(dpi: u32) {
+        let width = 1920;
+        let height = 1080;
+        let root = std::env::temp_dir().join("laideskla-settings-window-test");
+        let _ = fs::create_dir_all(&root);
+        let _ = fs::create_dir_all(root.join("2.1.测试"));
+        let config = ConfigDocument::from_value(serde_json::json!({
+            "fences": [{
+                "id": "zone-2",
+                "title": "测试",
+                "folderPath": root.join("2.1.测试").to_string_lossy(),
+                "block": 2,
+                "sub": 1,
+                "locked": false,
+                "hidden": false
+            }]
+        }));
+        STATE
+            .set(Mutex::new(AppState {
+                config,
+                root,
+                boxes: HashMap::new(),
+                bar_hwnd: null_mut(),
+                defview_hwnd: null_mut(),
+                appbar_registered: false,
+                appbar_callback: 0,
+                screen_width: width,
+                work_bottom: height,
+                bar_height: scale(28, dpi),
+                dpi,
+                layout: DesktopLayout::primary(width, scale(28, dpi), height, dpi),
+                icon_cache: BoundedCache::new(),
+                icon_loading: HashSet::new(),
+                missing_since: HashMap::new(),
+                watcher: None,
+                shutting_down: false,
+                drag: None,
+                drop_target: None,
+                search: String::new(),
+                search_hwnd: null_mut(),
+                search_popup_hwnd: null_mut(),
+                search_popup_edit: null_mut(),
+                search_popup_list: null_mut(),
+                search_results: Vec::new(),
+                search_previous_foreground: null_mut(),
+                search_hotkey_registered: false,
+                overflow_popup_hwnd: null_mut(),
+                overflow_list_hwnd: null_mut(),
+                overflow_items: Vec::new(),
+                settings_hwnd: null_mut(),
+                monitor: None,
+                tray_registered: false,
+                shell_recovery_pending: false,
+                shell_recovery_attempts: 0,
+                shell_recovery_old_defview: null_mut(),
+                geometry: GeometryGate::new(),
+                session_notifications: false,
+                fullscreen_hidden: false,
+                foreground_hwnd: null_mut(),
+            }))
+            .ok()
+            .expect("window state must initialize once for the settings test");
+    }
+
+    unsafe fn pump_messages(ms: u64) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PeekMessageW, PM_REMOVE};
+        let mut msg: MSG = zeroed();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(ms) {
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Opens the real settings window on Windows, forces WM_PAINT / WM_DRAWITEM
+    /// for the first page and walks all six pages, checking that every layout
+    /// slot produced its control. Regression guard for the v2.9.1
+    /// "settings page crashes on open" (0xc000041d in USER32.dll).
+    #[test]
+    fn settings_window_opens_paints_and_builds_every_page_control() {
+        unsafe {
+            let instance = GetModuleHandleW(null());
+            let _ = register_class(instance, CLASS_SETTINGS, Some(settings_proc));
+            install_settings_test_state(96);
+            show_settings(null_mut_hwnd());
+            let hwnd = settings_state().settings_hwnd;
+            assert!(!hwnd.is_null(), "settings window handle was not stored");
+            UpdateWindow(hwnd);
+            pump_messages(200);
+            for page in 0..laideskla::settings_layout::PAGE_COUNT {
+                rebuild_settings_page(hwnd, page);
+                UpdateWindow(hwnd);
+                pump_messages(80);
+                for slot in laideskla::settings_layout::page_slots(page) {
+                    let control = GetDlgItem(hwnd, slot.id as i32);
+                    assert!(
+                        !control.is_null(),
+                        "page {page} slot {} missing after rebuild",
+                        slot.id
+                    );
+                }
+            }
+            for index in 0..6 {
+                let nav = GetDlgItem(hwnd, (SETTINGS_NAV_BASE + index) as i32);
+                assert!(!nav.is_null(), "nav button {index} missing");
+            }
+            DestroyWindow(hwnd);
+            pump_messages(100);
+            assert!(settings_state().settings_hwnd.is_null());
+        }
+    }
+}

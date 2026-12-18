@@ -4,6 +4,7 @@ use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Keeps the complete JSON tree instead of deserializing only fields known to this
 /// prototype. Unknown legacy/future fields remain intact when the app saves state.
@@ -11,6 +12,11 @@ use std::path::{Path, PathBuf};
 pub struct ConfigDocument {
     value: Value,
     source: Option<PathBuf>,
+    load_path: Option<PathBuf>,
+    load_issue: Option<String>,
+    /// Set when a corrupted config file was renamed aside and the document was
+    /// rebuilt from defaults; holds the backup file that kept the old bytes.
+    corrupt_backup: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,39 +43,338 @@ pub struct WorkspaceEntry {
     pub is_dir: bool,
 }
 
+pub struct FenceDraft<'a> {
+    pub block: u8,
+    pub sub: u32,
+    pub title: &'a str,
+    pub path: &'a Path,
+    pub hidden: bool,
+    pub locked: bool,
+    pub default_hidden: bool,
+}
+
+const DEFAULT_BACKUP_COUNT: usize = 5;
+
+fn backup_path_for(path: &Path, index: usize) -> PathBuf {
+    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!("{file_name}.bak{index}"))
+}
+
+/// `config.json` → `config.json.corrupt-20261218-112000` (same directory, so
+/// the bytes never leave the config folder and the user can inspect them).
+fn corrupt_backup_path(path: &Path) -> PathBuf {
+    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+    let stamp = local_timestamp();
+    let mut candidate = path.with_file_name(format!("{file_name}.corrupt-{stamp}"));
+    let mut index = 2;
+    while candidate.exists() {
+        candidate = path.with_file_name(format!("{file_name}.corrupt-{stamp}-{index}"));
+        index += 1;
+    }
+    candidate
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct WinLocalTime {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetLocalTime(time: *mut WinLocalTime);
+}
+
+/// Local wall-clock stamp for the corrupt backup name. Windows uses the local
+/// time the user sees; other hosts (unit tests) fall back to UTC.
+fn local_timestamp() -> String {
+    #[cfg(windows)]
+    {
+        let mut now = WinLocalTime {
+            year: 0,
+            month: 0,
+            day_of_week: 0,
+            day: 0,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            milliseconds: 0,
+        };
+        unsafe { GetLocalTime(&mut now) };
+        if now.year > 0 {
+            return format!(
+                "{:04}{:02}{:02}-{:02}{:02}{:02}",
+                now.year, now.month, now.day, now.hour, now.minute, now.second
+            );
+        }
+    }
+    timestamp_from_system_time(SystemTime::now())
+}
+
+fn timestamp_from_system_time(now: SystemTime) -> String {
+    let seconds = now
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0) as i64;
+    let days = seconds.div_euclid(86_400);
+    let time_of_day = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}{month:02}{day:02}-{:02}{:02}{:02}",
+        time_of_day / 3600,
+        (time_of_day % 3600) / 60,
+        time_of_day % 60
+    )
+}
+
+/// Days since 1970-01-01 → proleptic Gregorian (year, month, day).
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let days = days_since_epoch + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    (year + i64::from(month <= 2), month as u32, day as u32)
+}
+
+fn clamp_backup_count(value: u64) -> usize {
+    value.clamp(1, 20) as usize
+}
+
+fn configured_backup_count(value: &Value) -> usize {
+    value
+        .get("backupCount")
+        .and_then(Value::as_u64)
+        .map(clamp_backup_count)
+        .unwrap_or(DEFAULT_BACKUP_COUNT)
+}
+
+fn rotate_config_backups(path: &Path, count: usize) -> io::Result<()> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    for index in (1..count).rev() {
+        let previous = backup_path_for(path, index);
+        if previous.is_file() {
+            fs::copy(&previous, backup_path_for(path, index + 1))?;
+        }
+    }
+    fs::copy(path, backup_path_for(path, 1))?;
+    for index in (count + 1)..=21 {
+        let _ = fs::remove_file(backup_path_for(path, index));
+    }
+    Ok(())
+}
+
+fn atomic_write(path: &Path, value: &Value, replace: bool) -> io::Result<()> {
+    if !replace && path.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "destination already exists",
+        ));
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temp = parent.join(format!(".{name}.tmp-{nonce}"));
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+    }
+    let result = if replace {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+            };
+            let from: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
+            let to: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let ok = unsafe {
+                MoveFileExW(
+                    from.as_ptr(),
+                    to.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if ok == 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            fs::rename(&temp, path)
+        }
+    } else {
+        // The existence check is deliberately before writing; callers use export only
+        // for a new path and therefore never overwrite an existing file or directory.
+        fs::rename(&temp, path)
+    };
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
 impl ConfigDocument {
     pub fn from_value(value: Value) -> Self {
         Self {
             value,
             source: None,
+            load_path: None,
+            load_issue: None,
+            corrupt_backup: None,
         }
     }
 
     pub fn load_default() -> Self {
-        let path = migrated_config_path();
+        Self::load_from_path(migrated_config_path())
+    }
+
+    fn load_from_path(path: PathBuf) -> Self {
         match fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-                Ok(value) if value.is_object() => Self {
-                    value,
-                    source: Some(path),
-                },
-                // Do not replace a malformed/non-object user's file on the next action.
-                _ => Self::empty(None),
-            },
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Self::empty(Some(path)),
-            Err(_) => Self::empty(None),
+            Ok(bytes) => {
+                let json_bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+                match serde_json::from_slice::<Value>(json_bytes) {
+                    Ok(value) if value.is_object() => Self {
+                        value,
+                        source: Some(path.clone()),
+                        load_path: Some(path),
+                        load_issue: None,
+                        corrupt_backup: None,
+                    },
+                    Ok(_) => Self::recover_corrupt(&path, "JSON root is not an object"),
+                    Err(error) => Self::recover_corrupt(&path, &format!("invalid JSON ({error})")),
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Self::empty(Some(path.clone()), Some(path), None)
+            }
+            Err(error) => Self::empty(
+                None,
+                Some(path.clone()),
+                Some(format!(
+                    "{}: cannot read config ({error}); refusing to overwrite",
+                    path.display()
+                )),
+            ),
         }
     }
 
-    fn empty(source: Option<PathBuf>) -> Self {
+    fn empty(
+        source: Option<PathBuf>,
+        load_path: Option<PathBuf>,
+        load_issue: Option<String>,
+    ) -> Self {
         Self {
             value: Value::Object(Map::new()),
             source,
+            load_path,
+            load_issue,
+            corrupt_backup: None,
+        }
+    }
+
+    /// Handles a config file that was read but is not usable JSON.
+    ///
+    /// v2.9.0 (and earlier) refused to save anything once parsing failed, so a
+    /// legacy `config.json` with a corrupted entry left the settings page
+    /// unusable (`configuration source is unavailable; refusing to overwrite
+    /// it`). The file's bytes are valuable, so they are renamed aside to
+    /// `config.json.corrupt-<timestamp>` in the same directory; only then is a
+    /// default document attached to the real path, which allows saving again.
+    /// If the rename itself fails (permissions, read-only media), nothing is
+    /// overwritten and saving stays refused.
+    fn recover_corrupt(path: &Path, reason: &str) -> Self {
+        let backup = corrupt_backup_path(path);
+        match fs::rename(path, &backup) {
+            Ok(()) => {
+                let value = Value::Object(Map::new());
+                if let Err(error) = atomic_write(path, &value, true) {
+                    // The backup already holds the old bytes; a failed rebuild
+                    // still leaves a usable document bound to the real path,
+                    // and the next save retries the write.
+                    return Self {
+                        value,
+                        source: Some(path.to_path_buf()),
+                        load_path: Some(path.to_path_buf()),
+                        load_issue: Some(format!(
+                            "{}: {reason}; corrupted file backed up to {} but the rebuilt default could not be written ({error})",
+                            path.display(),
+                            backup.display()
+                        )),
+                        corrupt_backup: Some(backup),
+                    };
+                }
+                Self {
+                    value,
+                    source: Some(path.to_path_buf()),
+                    load_path: Some(path.to_path_buf()),
+                    load_issue: Some(format!(
+                        "{}: {reason}; corrupted file backed up to {} and rebuilt from defaults",
+                        path.display(),
+                        backup.display()
+                    )),
+                    corrupt_backup: Some(backup),
+                }
+            }
+            Err(error) => Self::empty(
+                None,
+                Some(path.to_path_buf()),
+                Some(format!(
+                    "{}: {reason}; could not back up the corrupted file ({error}); refusing to overwrite",
+                    path.display()
+                )),
+            ),
         }
     }
 
     pub fn source(&self) -> Option<&Path> {
         self.source.as_deref()
+    }
+
+    pub fn load_path(&self) -> Option<&Path> {
+        self.load_path.as_deref()
+    }
+
+    pub fn load_issue(&self) -> Option<&str> {
+        self.load_issue.as_deref()
+    }
+
+    /// Backup file that preserved a corrupted config, when this document was
+    /// rebuilt from defaults during load.
+    pub fn corrupt_backup(&self) -> Option<&Path> {
+        self.corrupt_backup.as_deref()
     }
 
     pub fn as_value(&self) -> &Value {
@@ -104,6 +409,271 @@ impl ConfigDocument {
         if let Some(object) = self.value.as_object_mut() {
             object.insert("showDividers".into(), json!(visible));
         }
+    }
+
+    /// Whether the top bar draws the system monitor line. Default on; an old
+    /// `config.json` without the key keeps working unchanged.
+    ///
+    /// The config is a free-form JSON tree (unknown fields are preserved), so this is
+    /// read/written like `showTopBar`/`showDividers` rather than through a serde struct.
+    /// Both spellings are accepted on read; `showMonitor` is written.
+    pub fn show_monitor(&self) -> bool {
+        self.value
+            .get("showMonitor")
+            .or_else(|| self.value.get("show_monitor"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    }
+
+    pub fn set_show_monitor(&mut self, visible: bool) {
+        if let Some(object) = self.value.as_object_mut() {
+            object.insert("showMonitor".into(), json!(visible));
+        }
+    }
+
+    /// Optional external crash recovery. Disabled by default so a deliberate
+    /// exit or an unstable build is never relaunched without user opt-in.
+    pub fn watchdog_enabled(&self) -> bool {
+        self.value
+            .get("watchdogEnabled")
+            .or_else(|| self.value.get("watchdog_enabled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    pub fn set_watchdog_enabled(&mut self, enabled: bool) {
+        if let Some(object) = self.value.as_object_mut() {
+            object.insert("watchdogEnabled".into(), json!(enabled));
+        }
+    }
+
+    fn bool_setting(&self, key: &str, default: bool) -> bool {
+        self.value
+            .get(key)
+            .and_then(Value::as_bool)
+            .unwrap_or(default)
+    }
+    fn set_bool_setting(&mut self, key: &str, value: bool) {
+        if let Some(object) = self.value.as_object_mut() {
+            object.insert(key.into(), json!(value));
+        }
+    }
+    fn set_string_setting(&mut self, key: &str, value: &str) {
+        if let Some(object) = self.value.as_object_mut() {
+            object.insert(key.into(), json!(value));
+        }
+    }
+    fn set_u64_setting(&mut self, key: &str, value: u64) {
+        if let Some(object) = self.value.as_object_mut() {
+            object.insert(key.into(), json!(value));
+        }
+    }
+    pub fn set_option_bool(&mut self, key: &str, value: bool) {
+        self.set_bool_setting(key, value);
+    }
+    pub fn set_option_string(&mut self, key: &str, value: &str) {
+        self.set_string_setting(key, value);
+    }
+    pub fn auto_start(&self) -> bool {
+        self.bool_setting("autoStart", false)
+    }
+    pub fn set_auto_start(&mut self, value: bool) {
+        self.set_bool_setting("autoStart", value);
+    }
+    pub fn overflow_badge(&self) -> bool {
+        self.bool_setting("overflowBadge", true)
+    }
+    pub fn set_overflow_badge(&mut self, value: bool) {
+        self.set_bool_setting("overflowBadge", value);
+    }
+    pub fn partition_fade_enabled(&self) -> bool {
+        self.bool_setting("partitionFadeEnabled", true)
+    }
+    pub fn set_partition_fade_enabled(&mut self, value: bool) {
+        self.set_bool_setting("partitionFadeEnabled", value);
+    }
+    pub fn clock_visible(&self) -> bool {
+        self.bool_setting("clockVisible", true)
+    }
+    pub fn set_clock_visible(&mut self, value: bool) {
+        self.set_bool_setting("clockVisible", value);
+    }
+    pub fn clock_format(&self) -> String {
+        if self.value.get("clockFormat").and_then(Value::as_str) == Some("12h") {
+            "12h"
+        } else {
+            "24h"
+        }
+        .into()
+    }
+    pub fn set_clock_format(&mut self, value: &str) {
+        self.set_string_setting("clockFormat", if value == "12h" { "12h" } else { "24h" });
+    }
+    pub fn show_date(&self) -> bool {
+        self.bool_setting("showDate", true)
+    }
+    pub fn set_show_date(&mut self, value: bool) {
+        self.set_bool_setting("showDate", value);
+    }
+    pub fn show_weekday(&self) -> bool {
+        self.bool_setting("showWeekday", true)
+    }
+    pub fn set_show_weekday(&mut self, value: bool) {
+        self.set_bool_setting("showWeekday", value);
+    }
+    pub fn show_version(&self) -> bool {
+        self.bool_setting("showVersion", true)
+    }
+    pub fn set_show_version(&mut self, value: bool) {
+        self.set_bool_setting("showVersion", value);
+    }
+    pub fn set_monitor_interval_ms(&mut self, value: u64) {
+        self.set_u64_setting("monitorIntervalMs", value.clamp(250, 10_000));
+    }
+    pub fn backup_count(&self) -> usize {
+        configured_backup_count(&self.value)
+    }
+    pub fn set_backup_count(&mut self, value: usize) {
+        self.set_u64_setting("backupCount", value.clamp(1, 20) as u64);
+    }
+    pub fn pinyin_initials(&self) -> bool {
+        self.bool_setting("pinyinInitials", true)
+    }
+    pub fn set_pinyin_initials(&mut self, value: bool) {
+        self.set_bool_setting("pinyinInitials", value);
+    }
+    pub fn global_hotkey_enabled(&self) -> bool {
+        self.bool_setting("globalHotkeyEnabled", true)
+    }
+    pub fn set_global_hotkey_enabled(&mut self, value: bool) {
+        self.set_bool_setting("globalHotkeyEnabled", value);
+    }
+    pub fn global_hotkey(&self) -> String {
+        self.value
+            .get("globalHotkey")
+            .and_then(Value::as_str)
+            .unwrap_or("Ctrl+Alt+Space")
+            .into()
+    }
+    pub fn set_global_hotkey(&mut self, value: &str) {
+        self.set_string_setting("globalHotkey", value);
+    }
+    fn bool_map(&self, key: &str, names: &[&str], default: bool) -> BTreeMap<String, bool> {
+        names
+            .iter()
+            .map(|name| {
+                (
+                    (*name).into(),
+                    self.value
+                        .get(key)
+                        .and_then(|v| v.get(*name))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(default),
+                )
+            })
+            .collect()
+    }
+    fn set_nested_bool(&mut self, key: &str, name: &str, value: bool) {
+        if let Some(object) = self.value.as_object_mut() {
+            let child = object.entry(key).or_insert_with(|| json!({}));
+            if let Some(map) = child.as_object_mut() {
+                map.insert(name.into(), json!(value));
+            }
+        }
+    }
+    pub fn monitor_items(&self) -> BTreeMap<String, bool> {
+        let mut items = self.bool_map(
+            "monitorItems",
+            &["network", "cpu", "memory", "disk", "gpu", "temperature"],
+            true,
+        );
+        let legacy_network = items.get("network").copied().unwrap_or(true);
+        for name in ["networkUpload", "networkDownload"] {
+            let enabled = self
+                .value
+                .get("monitorItems")
+                .and_then(|value| value.get(name))
+                .and_then(Value::as_bool)
+                .unwrap_or(legacy_network);
+            items.insert(name.to_owned(), enabled);
+        }
+        items
+    }
+    pub fn set_monitor_item(&mut self, name: &str, value: bool) {
+        self.set_nested_bool("monitorItems", name, value);
+    }
+    pub fn search_scope(&self) -> BTreeMap<String, bool> {
+        self.bool_map("searchScope", &["partitions", "desktop", "startMenu"], true)
+    }
+    pub fn set_search_scope(&mut self, name: &str, value: bool) {
+        self.set_nested_bool("searchScope", name, value);
+    }
+    pub fn fence_default_hidden(&self, block: u8) -> bool {
+        self.value
+            .get("defaultHiddenByBlock")
+            .and_then(|settings| settings.get(block.to_string()))
+            .and_then(Value::as_bool)
+            .or_else(|| {
+                self.value
+                    .get("fences")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .find(|fence| fence.get("block").and_then(Value::as_u64) == Some(block as u64))
+                    .and_then(|fence| fence.get("defaultHidden"))
+                    .and_then(Value::as_bool)
+            })
+            .unwrap_or(block != 5)
+    }
+    pub fn set_fence_default_hidden(&mut self, block: u8, value: bool) {
+        if let Some(object) = self.value.as_object_mut() {
+            let settings = object
+                .entry("defaultHiddenByBlock")
+                .or_insert_with(|| json!({}));
+            if let Some(settings) = settings.as_object_mut() {
+                settings.insert(block.to_string(), json!(value));
+            }
+        }
+        if let Some(fences) = self.value.get_mut("fences").and_then(Value::as_array_mut) {
+            for fence in fences
+                .iter_mut()
+                .filter(|fence| fence.get("block").and_then(Value::as_u64) == Some(block as u64))
+            {
+                if let Some(object) = fence.as_object_mut() {
+                    object.insert("defaultHidden".into(), json!(value));
+                }
+            }
+        }
+    }
+
+    pub fn set_fence_default_hidden_for_sub(&mut self, block: u8, sub: u32, value: bool) {
+        let fence = self
+            .value
+            .get_mut("fences")
+            .and_then(Value::as_array_mut)
+            .and_then(|items| {
+                items.iter_mut().find(|fence| {
+                    fence.get("block").and_then(Value::as_u64) == Some(block as u64)
+                        && fence.get("sub").and_then(Value::as_u64) == Some(sub as u64)
+                })
+            });
+        if let Some(object) = fence.and_then(Value::as_object_mut) {
+            object.insert("defaultHidden".into(), json!(value));
+        } else {
+            self.set_fence_default_hidden(block, value);
+        }
+    }
+
+    /// Sampling interval for the monitor thread in milliseconds (default 1000).
+    /// Clamped to 250–10000 ms so a bad value cannot spin the machine or freeze the
+    /// line. `monitorIntervalMs` is written; `monitor_interval_ms` is accepted too.
+    pub fn monitor_interval_ms(&self) -> u64 {
+        self.value
+            .get("monitorIntervalMs")
+            .or_else(|| self.value.get("monitor_interval_ms"))
+            .and_then(Value::as_u64)
+            .unwrap_or(1000)
+            .clamp(250, 10_000)
     }
 
     /// Return blocks 2–5 in the same camelCase schema as the C# v1.4.3 config.
@@ -220,6 +790,52 @@ impl ConfigDocument {
         object.insert("locked".into(), json!(locked));
     }
 
+    pub fn add_fence(&mut self, draft: FenceDraft<'_>) {
+        let FenceDraft {
+            block,
+            sub,
+            title,
+            path,
+            hidden,
+            locked,
+            default_hidden,
+        } = draft;
+        if !(2..=5).contains(&block)
+            || self
+                .value
+                .get("fences")
+                .and_then(Value::as_array)
+                .is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item.get("block").and_then(Value::as_u64) == Some(block as u64)
+                            && item.get("sub").and_then(Value::as_u64) == Some(sub as u64)
+                    })
+                })
+        {
+            return;
+        }
+        let array = self
+            .value
+            .as_object_mut()
+            .expect("config root remains object")
+            .entry("fences")
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .expect("fences must be an array");
+        array.push(json!({
+            "id": format!("rust-block-{block}-{sub}"),
+            "block": block,
+            "sub": sub,
+            "title": title,
+            "folderPath": path.to_string_lossy(),
+            "hidden": hidden,
+            "locked": locked,
+            "defaultHidden": default_hidden,
+            "itemPositions": {},
+            "subPositions": {}
+        }));
+    }
+
     pub fn set_item_positions(
         &mut self,
         block: u8,
@@ -272,41 +888,95 @@ impl ConfigDocument {
                 "configuration source is unavailable; refusing to overwrite it",
             )
         })?;
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
-        let mut temp = path.clone();
-        let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-        temp.set_file_name(format!("{file_name}.tmp"));
-        let bytes = serde_json::to_vec_pretty(&self.value)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        {
-            use std::io::Write;
-            let mut file = fs::File::create(&temp)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
+        rotate_config_backups(path, configured_backup_count(&self.value))?;
+        atomic_write(path, &self.value, true)
+    }
+
+    pub fn config_backup_path(&self, index: usize) -> Option<PathBuf> {
+        self.source
+            .as_deref()
+            .map(|path| backup_path_for(path, index))
+    }
+
+    fn parse_object(path: &Path) -> io::Result<Value> {
+        let bytes = fs::read(path)?;
+        let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+        let value: Value = serde_json::from_slice(bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if !value.is_object() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "JSON root must be an object",
+            ));
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::ffi::OsStrExt;
-            use windows_sys::Win32::Storage::FileSystem::{
-                MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-            };
-            let from: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
-            let to: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-            let ok = unsafe {
-                MoveFileExW(
-                    from.as_ptr(),
-                    to.as_ptr(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                )
-            };
-            if ok == 0 {
-                return Err(io::Error::last_os_error());
+        Ok(value)
+    }
+
+    pub fn export_to(&self, dest: &Path) -> io::Result<()> {
+        if dest.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "export destination exists",
+            ));
+        }
+        atomic_write(dest, &self.value, false)
+    }
+
+    pub fn import_from(&mut self, src: &Path) -> io::Result<()> {
+        let imported = Self::parse_object(src)?;
+        let path = self.source.clone().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "configuration source is unavailable",
+            )
+        })?;
+        rotate_config_backups(&path, configured_backup_count(&self.value))?;
+        atomic_write(&path, &imported, true)?;
+        self.value = imported;
+        Ok(())
+    }
+
+    pub fn restore_backup(&mut self, index: usize) -> io::Result<()> {
+        if !(1..=self.backup_count()).contains(&index) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "backup index out of range",
+            ));
+        }
+        let path = self.source.clone().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "configuration source is unavailable",
+            )
+        })?;
+        let restored = Self::parse_object(&backup_path_for(&path, index))?;
+        rotate_config_backups(&path, self.backup_count())?;
+        atomic_write(&path, &restored, true)?;
+        self.value = restored;
+        Ok(())
+    }
+
+    pub fn reset_layout(&mut self) {
+        if let Some(array) = self.value.get_mut("fences").and_then(Value::as_array_mut) {
+            for fence in array {
+                let block = fence.get("block").and_then(Value::as_u64).unwrap_or(0);
+                if let Some(object) = fence.as_object_mut() {
+                    object.remove("itemPositions");
+                    object.remove("subPositions");
+                    object.remove("defaultHidden");
+                    object.insert("hidden".into(), json!(block != 5));
+                    object.insert("locked".into(), json!(false));
+                }
             }
         }
-        #[cfg(not(windows))]
-        fs::rename(&temp, path)?;
-        Ok(())
+        for key in [
+            "layout",
+            "windowPositions",
+            "itemPositions",
+            "defaultHiddenByBlock",
+        ] {
+            self.value.as_object_mut().map(|object| object.remove(key));
+        }
     }
 
     /// Locate the current block-5 folder from the v1.4.3 `fences` collection.
@@ -345,7 +1015,9 @@ pub fn config_path() -> PathBuf {
         return PathBuf::from(override_dir).join("config.json");
     }
     if let Some(app_data) = env::var_os("APPDATA").filter(|value| !value.is_empty()) {
-        return PathBuf::from(app_data).join("LaiDeskLa").join("config.json");
+        return PathBuf::from(app_data)
+            .join("LaiDeskLa")
+            .join("config.json");
     }
     if let Some(home) = env::var_os("HOME").filter(|value| !value.is_empty()) {
         return PathBuf::from(home)
@@ -354,6 +1026,10 @@ pub fn config_path() -> PathBuf {
             .join("config.json");
     }
     PathBuf::from("config.json")
+}
+
+pub fn config_backup_path(index: usize) -> PathBuf {
+    backup_path_for(&config_path(), index)
 }
 
 /// Pre-rename config locations, siblings of the LaiDeskLa one:
@@ -388,7 +1064,7 @@ fn migrated_config_path() -> PathBuf {
     {
         let copied = current
             .parent()
-            .map(|parent| fs::create_dir_all(parent))
+            .map(fs::create_dir_all)
             .transpose()
             .and_then(|_| fs::copy(&legacy, &current));
         if copied.is_err() {
@@ -566,9 +1242,200 @@ fn string_positions(map: &Map<String, Value>) -> BTreeMap<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::ConfigDocument;
+    use super::{ConfigDocument, FenceDraft};
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    fn temporary_config_dir(label: &str) -> std::path::PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("laideskla-config-{label}-{nonce}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn loads_utf8_bom_config_and_preserves_unknown_fields() {
+        let dir = temporary_config_dir("bom-load");
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            b"\xEF\xBB\xBF{\"showTopBar\":false,\"future\":{\"keep\":true}}",
+        )
+        .unwrap();
+
+        let document = ConfigDocument::load_from_path(path.clone());
+        assert_eq!(document.source(), Some(path.as_path()));
+        assert!(!document.show_topbar());
+        assert_eq!(document.as_value()["future"]["keep"], json!(true));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_writes_without_bom_and_reloads_persisted_changes() {
+        let dir = temporary_config_dir("bom-save");
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            b"\xEF\xBB\xBF{\"showTopBar\":true,\"showMonitor\":true,\"future\":\"keep\"}",
+        )
+        .unwrap();
+
+        let mut document = ConfigDocument::load_from_path(path.clone());
+        assert!(document.show_topbar());
+        document.set_show_topbar(false);
+        document.set_show_monitor(false);
+        document.save().unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
+        let reloaded = ConfigDocument::load_from_path(path);
+        assert!(!reloaded.show_topbar());
+        assert!(!reloaded.show_monitor());
+        assert_eq!(reloaded.as_value()["future"], json!("keep"));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saves_preserve_unknown_legacy_fields_after_reload() {
+        let dir = temporary_config_dir("legacy-roundtrip");
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            br#"{"showTopBar":true,"layoutVersion":3,"legacyUi":{"mode":"compact"},"fences":[{"block":5,"sub":1,"folderPath":"C:/5.1.Work","title":"Work","hidden":false,"locked":false,"itemPositions":{"a.lnk":"1,1"},"legacyFenceField":{"keep":true}}]}"#,
+        )
+        .unwrap();
+
+        let mut document = ConfigDocument::load_from_path(path.clone());
+        document.set_show_monitor(false);
+        document.save().unwrap();
+        let reloaded = ConfigDocument::load_from_path(path);
+
+        assert_eq!(reloaded.as_value()["layoutVersion"], json!(3));
+        assert_eq!(reloaded.as_value()["legacyUi"]["mode"], json!("compact"));
+        assert_eq!(
+            reloaded.as_value()["fences"][0]["legacyFenceField"]["keep"],
+            json!(true)
+        );
+        assert_eq!(
+            reloaded.as_value()["fences"][0]["itemPositions"]["a.lnk"],
+            json!("1,1")
+        );
+        assert!(!reloaded.show_monitor());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn malformed_config_is_backed_up_and_rebuilt_then_saves() {
+        let dir = temporary_config_dir("malformed-recover");
+        let path = dir.join("config.json");
+        // A real-world legacy file: BOM plus a corrupted entry that is not
+        // valid JSON (v2.9.0 log: expected `:` at line 223).
+        let original = b"\xEF\xBB\xBF{\"showTopBar\":true,\n\"fences\":[{\"block\":2,\n\"\xE6\x96\x87\xE4\xBB\xB6\xEF\xBF\xBD?: \"1,0\"}]}";
+        std::fs::write(&path, original).unwrap();
+
+        let mut document = ConfigDocument::load_from_path(path.clone());
+        // The document is usable and bound to the real path again.
+        assert_eq!(document.source(), Some(path.as_path()));
+        assert!(document
+            .load_issue()
+            .unwrap()
+            .contains("rebuilt from defaults"));
+        let backup = document.corrupt_backup().unwrap().to_path_buf();
+        let name = backup.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("config.json.corrupt-"), "{name}");
+        assert_eq!(backup.parent(), path.parent());
+        // The old bytes are preserved byte-for-byte.
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+        // The real file now holds a fresh default document.
+        let rebuilt: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(rebuilt.is_object());
+
+        // Saving works again and reloads with the change.
+        document.set_show_topbar(false);
+        document.set_show_monitor(false);
+        document.save().unwrap();
+        let reloaded = ConfigDocument::load_from_path(path.clone());
+        assert!(!reloaded.show_topbar());
+        assert!(!reloaded.show_monitor());
+        assert!(reloaded.load_issue().is_none());
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn non_object_config_is_backed_up_too() {
+        let dir = temporary_config_dir("non-object");
+        let path = dir.join("config.json");
+        std::fs::write(&path, b"[1, 2, 3]").unwrap();
+        let document = ConfigDocument::load_from_path(path.clone());
+        assert_eq!(document.source(), Some(path.as_path()));
+        assert!(document
+            .load_issue()
+            .unwrap()
+            .contains("JSON root is not an object"));
+        let backup = document.corrupt_backup().unwrap();
+        assert_eq!(std::fs::read(backup).unwrap(), b"[1, 2, 3]");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn repeated_corruption_keeps_every_backup_file() {
+        let dir = temporary_config_dir("repeat-corrupt");
+        let path = dir.join("config.json");
+        std::fs::write(&path, b"{broken").unwrap();
+        let first = ConfigDocument::load_from_path(path.clone());
+        let first_backup = first.corrupt_backup().unwrap().to_path_buf();
+        // Overwrite the rebuilt config with garbage again.
+        std::fs::write(&path, b"{also broken").unwrap();
+        let second = ConfigDocument::load_from_path(path.clone());
+        let second_backup = second.corrupt_backup().unwrap().to_path_buf();
+        assert_ne!(first_backup, second_backup);
+        assert!(first_backup.is_file() && second_backup.is_file());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_backup_timestamp_roundtrips_a_known_date() {
+        // 2026-12-18 11:20:00 UTC → the local stamp format used in the name.
+        let stamp = super::timestamp_from_system_time(
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_797_592_800),
+        );
+        assert_eq!(stamp, "20261218-112000");
+    }
+
+    #[test]
+    fn save_rotates_exactly_the_five_most_recent_config_versions() {
+        let dir = temporary_config_dir("backup-rotation");
+        let path = dir.join("config.json");
+        std::fs::write(&path, br#"{"generation":0}"#).unwrap();
+
+        for generation in 1..=7 {
+            let mut document = ConfigDocument::load_from_path(path.clone());
+            document.value["generation"] = json!(generation);
+            document.save().unwrap();
+        }
+
+        let current: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(current["generation"], json!(7));
+        for index in 1..=5 {
+            let backup_path = dir.join(format!("config.json.bak{index}"));
+            let backup: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(backup_path).unwrap()).unwrap();
+            assert_eq!(backup["generation"], json!(7 - index));
+        }
+        assert!(!dir.join("config.json.bak6").exists());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn reads_sub_positions_before_legacy_item_positions() {
@@ -652,6 +1519,45 @@ mod tests {
         );
     }
     #[test]
+    fn monitor_defaults_on_and_toggle_persists_in_tree() {
+        // An old config.json without the key keeps the monitor line on.
+        let mut document = ConfigDocument::from_value(json!({ "showTopBar": true }));
+        assert!(document.show_monitor());
+        assert_eq!(document.monitor_interval_ms(), 1000);
+        document.set_show_monitor(false);
+        assert!(!document.show_monitor());
+        assert_eq!(document.as_value()["showMonitor"], json!(false));
+        assert_eq!(document.as_value()["showTopBar"], json!(true));
+    }
+
+    #[test]
+    fn watchdog_defaults_off_and_toggle_persists_to_disk() {
+        let dir = temporary_config_dir("watchdog");
+        let path = dir.join("config.json");
+        std::fs::write(&path, br#"{"futureOption":7}"#).unwrap();
+        let mut document = ConfigDocument::load_from_path(path.clone());
+        assert!(!document.watchdog_enabled());
+        document.set_watchdog_enabled(true);
+        assert!(document.watchdog_enabled());
+        assert_eq!(document.as_value()["futureOption"], json!(7));
+        document.save().unwrap();
+        let reloaded = ConfigDocument::load_from_path(path);
+        assert!(reloaded.watchdog_enabled());
+        assert_eq!(reloaded.as_value()["futureOption"], json!(7));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn monitor_interval_reads_either_key_and_is_clamped() {
+        let snake = ConfigDocument::from_value(json!({ "monitor_interval_ms": 2000 }));
+        assert_eq!(snake.monitor_interval_ms(), 2000);
+        let low = ConfigDocument::from_value(json!({ "monitorIntervalMs": 50 }));
+        assert_eq!(low.monitor_interval_ms(), 250);
+        let high = ConfigDocument::from_value(json!({ "monitorIntervalMs": 999_999 }));
+        assert_eq!(high.monitor_interval_ms(), 10_000);
+    }
+
+    #[test]
     fn first_run_creates_defaults_once_and_never_overwrites() {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -673,9 +1579,118 @@ mod tests {
         // Existing numbered folders without config: left alone.
         let root2 = base.join("root2");
         std::fs::create_dir_all(root2.join("5.1.已有分区")).unwrap();
-        let mut fresh = ConfigDocument::from_value(json!({}));
-        fresh.source = Some(base.join("config2.json"));
+        let mut fresh = ConfigDocument::load_from_path(base.join("config2.json"));
         assert!(fresh.ensure_first_run(&root2).unwrap().is_empty());
+        assert!(root2.join("5.1.已有分区").is_dir());
+        assert!(!base.join("config2.json").exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v26_settings_defaults_enable_search_and_preserve_scope() {
+        let mut document = ConfigDocument::from_value(json!({}));
+        assert!(document.clock_visible());
+        assert!(document.show_date());
+        assert!(document.show_weekday());
+        assert!(document.show_version());
+        assert!(document.overflow_badge());
+        assert!(document.partition_fade_enabled());
+        assert_eq!(document.clock_format(), "24h");
+        assert_eq!(document.global_hotkey(), "Ctrl+Alt+Space");
+        assert!(document.global_hotkey_enabled());
+        assert!(document.pinyin_initials());
+        let scope = document.search_scope();
+        assert!(scope["partitions"]);
+        assert!(scope["desktop"]);
+        assert!(scope["startMenu"]);
+        assert!(document.monitor_items().values().all(|enabled| *enabled));
+        document.set_pinyin_initials(true);
+        assert!(document.pinyin_initials());
+    }
+
+    #[test]
+    fn network_direction_settings_inherit_legacy_master_then_override_independently() {
+        let legacy = ConfigDocument::from_value(json!({ "monitorItems": { "network": false } }));
+        let legacy_items = legacy.monitor_items();
+        assert!(!legacy_items["network"]);
+        assert!(!legacy_items["networkUpload"]);
+        assert!(!legacy_items["networkDownload"]);
+
+        let mut split = ConfigDocument::from_value(json!({ "monitorItems": { "network": true } }));
+        split.set_monitor_item("networkUpload", false);
+        split.set_monitor_item("networkDownload", true);
+        let items = split.monitor_items();
+        assert!(!items["networkUpload"]);
+        assert!(items["networkDownload"]);
+        assert!(items["network"]);
+    }
+
+    #[test]
+    fn partition_fade_setting_defaults_on_and_persists_when_disabled() {
+        let mut document = ConfigDocument::from_value(json!({ "futureOption": 42 }));
+        assert!(document.partition_fade_enabled());
+        document.set_partition_fade_enabled(false);
+        assert!(!document.partition_fade_enabled());
+        assert_eq!(document.as_value()["partitionFadeEnabled"], json!(false));
+        assert_eq!(document.as_value()["futureOption"], json!(42));
+    }
+
+    #[test]
+    fn adding_partition_keeps_existing_siblings_and_shared_default() {
+        let mut document = ConfigDocument::from_value(json!({"fences": [
+            {"block": 3, "sub": 1, "folderPath": "C:/3.1.项目", "future": {"keep": true}}
+        ]}));
+        document.set_fence_default_hidden(3, false);
+        document.add_fence(FenceDraft {
+            block: 3,
+            sub: 2,
+            title: "媒体",
+            path: std::path::Path::new("C:/3.2.媒体"),
+            hidden: false,
+            locked: false,
+            default_hidden: false,
+        });
+        assert_eq!(document.fences().len(), 2);
+        assert_eq!(
+            document.as_value()["fences"][0]["future"]["keep"],
+            json!(true)
+        );
+        assert_eq!(document.as_value()["fences"][1]["sub"], json!(2));
+        assert!(!document.fence_default_hidden(3));
+        assert_eq!(
+            document.as_value()["fences"][0]["defaultHidden"],
+            json!(false)
+        );
+    }
+
+    #[test]
+    fn malformed_import_is_rejected_without_touching_current_config() {
+        let dir = temporary_config_dir("malformed-import");
+        let current = dir.join("config.json");
+        let import = dir.join("bad.json");
+        let original = br#"{"future":"keep","version":1}"#;
+        std::fs::write(&current, original).unwrap();
+        std::fs::write(&import, b"[]").unwrap();
+        let mut document = ConfigDocument::load_from_path(current.clone());
+        assert!(document.import_from(&import).is_err());
+        assert_eq!(std::fs::read(&current).unwrap(), original);
+        assert!(!dir.join("config.json.bak1").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn valid_import_is_backed_up_and_restore_returns_previous_unknown_fields() {
+        let dir = temporary_config_dir("import-restore");
+        let current = dir.join("config.json");
+        let import = dir.join("new.json");
+        std::fs::write(&current, br#"{"version":"old","future":{"keep":true}}"#).unwrap();
+        std::fs::write(&import, br#"{"version":"new"}"#).unwrap();
+        let mut document = ConfigDocument::load_from_path(current.clone());
+        document.import_from(&import).unwrap();
+        assert_eq!(document.as_value()["version"], json!("new"));
+        document.restore_backup(1).unwrap();
+        assert_eq!(document.as_value()["version"], json!("old"));
+        assert_eq!(document.as_value()["future"]["keep"], json!(true));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

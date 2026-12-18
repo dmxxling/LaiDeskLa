@@ -1,0 +1,80 @@
+//! System monitor: background sampling of network / CPU / memory / disk / GPU for the
+//! top bar. Ported from `monitor-prototype` v0.2 (same Win32 paths), reshaped so the
+//! sampling thread never touches the UI thread and the bar only reads a snapshot.
+//!
+//! Layout of the module:
+//! - [`model`]: snapshot data (plain Rust, unit-tested on any host)
+//! - [`net`]: `GetIfTable2` counters plus the v0.2 filter that removed the 7×
+//!   inflation from NDIS filter-driver interfaces
+//! - [`sysinfo`]: `GetSystemTimes` / `GlobalMemoryStatusEx` / drive space
+//! - [`pdh`]: disk read/write/activity and GPU 3D engine utilisation
+//! - [`nvml`]: GPU temperature via a dynamically loaded `nvml.dll`
+//! - [`disk_temp`]: per-physical-disk temperature over `IOCTL_STORAGE_QUERY_PROPERTY`
+//! - [`aggregate`]: pure folding of per-process GPU engine instances
+//! - [`bar`]: the 28 DIP single line and its width-based degradation
+//! - [`collector`]: the sampling loop (`cfg(windows)` only)
+//!
+//! The UI never samples: it posts [`WM_MONITOR_UPDATE`] to itself from the sampling
+//! thread and paints whatever [`latest`] holds.
+
+pub mod acpi_temp;
+pub mod aggregate;
+pub mod bar;
+pub mod disk_temp;
+pub mod model;
+pub mod net;
+
+#[cfg(windows)]
+pub mod collector;
+#[cfg(windows)]
+pub mod nvml;
+#[cfg(windows)]
+pub mod pdh;
+#[cfg(windows)]
+pub mod sysinfo;
+
+#[cfg(windows)]
+pub use collector::{spawn, MonitorThread};
+
+/// Posted by the sampling thread to the top-bar window when a fresh snapshot is ready.
+/// Defined with the other private window messages in [`crate::messages`].
+pub use crate::messages::WM_MONITOR_UPDATE;
+
+use std::sync::{Mutex, OnceLock};
+
+use model::Snapshot;
+
+fn latest_cell() -> &'static Mutex<Snapshot> {
+    static LATEST: OnceLock<Mutex<Snapshot>> = OnceLock::new();
+    LATEST.get_or_init(|| Mutex::new(Snapshot::default()))
+}
+
+/// Copy of the most recent sample. `None` until the first sample completes
+/// (the collector primes baselines first, so the first frame is never a half one).
+pub fn latest() -> Option<Snapshot> {
+    let cell = latest_cell();
+    let snapshot = cell.lock().ok()?;
+    snapshot.sampled.then(|| snapshot.clone())
+}
+
+/// Store a frame for the UI (sampling thread, and the test that covers it).
+#[cfg(any(windows, test))]
+fn publish(mut snapshot: Snapshot) {
+    snapshot.sampled = true;
+    if let Ok(mut cell) = latest_cell().lock() {
+        *cell = snapshot;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::model::Snapshot;
+    use super::{latest, publish};
+
+    #[test]
+    fn publish_makes_the_frame_visible() {
+        publish(Snapshot::default());
+        let published = latest().expect("a published frame is visible");
+        assert!(published.sampled);
+    }
+}

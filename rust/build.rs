@@ -9,13 +9,15 @@ fn main() {
     if !icon.is_file() {
         panic!("application icon resource not found: {}", icon.display());
     }
+    let crate_version = std::env::var("CARGO_PKG_VERSION").expect("Cargo must set package version");
+    let file_version = format!("{crate_version}.0");
     let mut resource = winres::WindowsResource::new();
     resource
         .set_icon(icon.to_str().expect("icon path must be valid UTF-8"))
         .set("FileDescription", "LaiDeskLa 来桌面啦")
         .set("ProductName", "LaiDeskLa 来桌面啦")
-        .set("FileVersion", "2.3.0.0")
-        .set("ProductVersion", "2.3.0.0")
+        .set("FileVersion", &file_version)
+        .set("ProductVersion", &file_version)
         .set("OriginalFilename", "LaiDeskLa.exe");
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if target_env == "gnu" && std::env::var("HOST").ok() != std::env::var("TARGET").ok() {

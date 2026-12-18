@@ -70,8 +70,12 @@ const CLSID_SHELL_LINK: Guid = Guid::new(0x00021401, 0, 0, [0xc0, 0, 0, 0, 0, 0,
 const IID_ISHELL_LINK_W: Guid = Guid::new(0x000214f9, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
 const IID_IPERSIST_FILE: Guid = Guid::new(0x0000010b, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
 // IID_IShellItemImageFactory (C# IconExtractor store-icon path).
-const IID_ISHELL_ITEM_IMAGE_FACTORY: Guid =
-    Guid::new(0xbcc18b79, 0xba16, 0x442f, [0x80, 0xc4, 0x8a, 0x59, 0xc3, 0x0c, 0x46, 0x3b]);
+const IID_ISHELL_ITEM_IMAGE_FACTORY: Guid = Guid::new(
+    0xbcc18b79,
+    0xba16,
+    0x442f,
+    [0x80, 0xc4, 0x8a, 0x59, 0xc3, 0x0c, 0x46, 0x3b],
+);
 
 #[repr(C)]
 struct UnknownVtbl {
@@ -96,8 +100,7 @@ struct ShellLinkVtbl {
     set_hotkey: usize,
     get_show_cmd: usize,
     set_show_cmd: usize,
-    get_icon_location:
-        unsafe extern "system" fn(*mut c_void, *mut u16, i32, *mut i32) -> i32,
+    get_icon_location: unsafe extern "system" fn(*mut c_void, *mut u16, i32, *mut i32) -> i32,
 }
 
 #[repr(C)]
@@ -125,12 +128,7 @@ unsafe extern "system" {
 #[repr(C)]
 struct ImageFactoryVtbl {
     unknown: UnknownVtbl,
-    get_image: unsafe extern "system" fn(
-        *mut c_void,
-        SizePx,
-        i32,
-        *mut *mut c_void,
-    ) -> i32,
+    get_image: unsafe extern "system" fn(*mut c_void, SizePx, i32, *mut *mut c_void) -> i32,
 }
 
 #[repr(C)]
@@ -142,17 +140,7 @@ struct SizePx {
 
 #[link(name = "shell32")]
 unsafe extern "system" {
-    fn SHGetNameFromIDList(
-        pidl: *mut c_void,
-        sigdn: u32,
-        name: *mut *mut u16,
-    ) -> i32;
-    fn SHCreateItemFromParsingName(
-        path: *const u16,
-        bind_ctx: *mut c_void,
-        riid: *const Guid,
-        result: *mut *mut c_void,
-    ) -> i32;
+    fn SHGetNameFromIDList(pidl: *mut c_void, sigdn: u32, name: *mut *mut u16) -> i32;
     fn SHCreateItemFromIDList(
         pidl: *mut c_void,
         riid: *const Guid,
@@ -317,12 +305,7 @@ pub fn icon_render_diff_pixels(icon: usize, size_px: i32) -> Option<usize> {
                 3,
             );
             SelectObject(dc, old);
-            (drawn != 0).then(|| {
-                pixels
-                    .iter()
-                    .filter(|pixel| **pixel != 0xff9a_7d2d)
-                    .count()
-            })
+            (drawn != 0).then(|| pixels.iter().filter(|pixel| **pixel != 0xff9a_7d2d).count())
         };
         if !dib.is_null() {
             DeleteObject(dib);
@@ -509,12 +492,8 @@ unsafe fn bitmap_opaque_pixels(bitmap: *mut c_void) -> Option<usize> {
     if read != byte_count {
         return None;
     }
-    Some(
-        pixels
-            .chunks_exact(4)
-            .filter(|pixel| pixel[3] > 16)
-            .count(),
-    )
+    let (pixels, _) = pixels.as_chunks::<4>();
+    Some(pixels.iter().filter(|pixel| pixel[3] > 16).count())
 }
 
 pub fn icon_pixel_hash(icon: usize) -> Option<(i32, i32, u64)> {
@@ -628,7 +607,7 @@ pub fn icon_opaque_pixels(icon: usize) -> Option<usize> {
 /// SHGetFileInfo(SHGFI_PIDL) instead returns the generic white
 /// document icon for these targets -- non-transparent, so the blank
 /// check passed and it got cached (2026-12-17: only PWA icons came
-/// back, store apps stayed blank documents).
+/// back, some apps stayed blank documents).
 unsafe fn pidl_image_factory_icon(pidl: *mut c_void, size_px: i32) -> Option<usize> {
     pidl_image_factory_icon_flags(pidl, size_px, 0x4 | 0x1)
 }
@@ -638,11 +617,7 @@ unsafe fn pidl_image_factory_icon_flags(
     flags: i32,
 ) -> Option<usize> {
     let mut factory = null_mut();
-    let hr = SHCreateItemFromIDList(
-        pidl,
-        &IID_ISHELL_ITEM_IMAGE_FACTORY,
-        &mut factory,
-    );
+    let hr = SHCreateItemFromIDList(pidl, &IID_ISHELL_ITEM_IMAGE_FACTORY, &mut factory);
     if hr < 0 || factory.is_null() {
         return None;
     }
@@ -680,7 +655,7 @@ unsafe fn pidl_image_factory_icon_flags(
         // CreateBitmap with NULL bits leaves the mask undefined; the
         // garbage mask made DrawIconEx render store icons as blank
         // white documents even though the color bitmap held the real
-        // logo (2026-12-17, store apps). Monochrome
+        // logo (2026-12-17, some apps). Monochrome
         // scan lines are WORD-aligned.
         let mask_row_bytes = ((info.width + 15) / 16) * 2;
         let mask_bits = vec![0u8; (mask_row_bytes * info.height.abs()) as usize];
@@ -900,7 +875,6 @@ fn extract_icon_file(location: &str, index: i32, size_px: i32) -> Option<usize> 
         }
     }
 }
-
 
 fn dump_icon_bmp(icon: usize) {
     unsafe {

@@ -10,8 +10,7 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GetParent, GetWindowLongPtrW, IsWindow,
     RegisterWindowMessageW, SetParent, SetWindowLongPtrW, SetWindowPos, GWL_STYLE, HWND_TOP,
-    HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW, WS_CHILD, WS_CLIPSIBLINGS,
-    WS_POPUP,
+    HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, WS_CHILD, WS_CLIPSIBLINGS, WS_POPUP,
 };
 
 pub unsafe fn register_appbar_message() -> Result<u32, String> {
@@ -19,6 +18,16 @@ pub unsafe fn register_appbar_message() -> Result<u32, String> {
     let message = RegisterWindowMessageW(name.as_ptr());
     if message == 0 {
         Err("Could not register the AppBar callback message".to_owned())
+    } else {
+        Ok(message)
+    }
+}
+
+pub unsafe fn register_taskbar_created_message() -> Result<u32, String> {
+    let name = wide("TaskbarCreated");
+    let message = RegisterWindowMessageW(name.as_ptr());
+    if message == 0 {
+        Err("Could not register the TaskbarCreated shell message".to_owned())
     } else {
         Ok(message)
     }
@@ -65,7 +74,7 @@ pub unsafe fn position_appbar(
         data.rc.top,
         width,
         height,
-        SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        SWP_NOACTIVATE | SWP_FRAMECHANGED,
     ) == 0
     {
         return Err("Could not position the status bar after AppBar registration".to_owned());
@@ -107,6 +116,14 @@ pub unsafe fn find_def_view() -> HWND {
         &mut result as *mut HWND as LPARAM,
     );
     result
+}
+
+pub unsafe fn is_child_of_def_view(hwnd: HWND, def_view: HWND) -> bool {
+    !hwnd.is_null()
+        && !def_view.is_null()
+        && IsWindow(hwnd) != 0
+        && IsWindow(def_view) != 0
+        && GetParent(hwnd) == def_view
 }
 
 unsafe extern "system" fn find_def_view_callback(top: HWND, data: LPARAM) -> BOOL {

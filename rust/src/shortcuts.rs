@@ -93,8 +93,8 @@ mod tests {
     #[test]
     fn groups_same_target_and_trimmed_arguments() {
         let groups = duplicate_groups(vec![
-            record("a.lnk", r"C:\Apps\ExampleApp.exe", "  --profile work  ", false),
-            record("b.lnk", "c:/apps/exampleapp.exe", "--profile work", false),
+            record("a.lnk", r"C:\Apps\App.exe", "  --profile work  ", false),
+            record("b.lnk", "c:/apps/app.exe", "--profile work", false),
         ]);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].len(), 2);
@@ -103,8 +103,8 @@ mod tests {
     #[test]
     fn different_arguments_are_not_duplicates() {
         let groups = duplicate_groups(vec![
-            record("a.lnk", r"C:\Apps\ExampleApp.exe", "--profile work", false),
-            record("b.lnk", r"C:\Apps\ExampleApp.exe", "--profile personal", false),
+            record("a.lnk", r"C:\Apps\App.exe", "--profile work", false),
+            record("b.lnk", r"C:\Apps\App.exe", "--profile personal", false),
         ]);
         assert!(groups.is_empty());
     }
@@ -114,7 +114,7 @@ mod tests {
         let groups = duplicate_groups(vec![
             record("a.lnk", "   ", "", false),
             record("b.lnk", "", "", false),
-            record("c.lnk", "C:/Apps/ExampleApp.exe", "", false),
+            record("c.lnk", "C:/Apps/App.exe", "", false),
         ]);
         assert!(groups.is_empty());
     }
@@ -122,9 +122,9 @@ mod tests {
     #[test]
     fn desktop_entry_is_first_and_other_entries_keep_order() {
         let groups = duplicate_groups(vec![
-            record("first.lnk", "C:/Apps/ExampleApp.exe", "", false),
-            record("desktop.lnk", "c:\\apps\\exampleapp.exe", "", true),
-            record("last.lnk", "C:/APPS/EXAMPLEAPP.EXE/", "", false),
+            record("first.lnk", "C:/Apps/App.exe", "", false),
+            record("desktop.lnk", "c:\\apps\\app.exe", "", true),
+            record("last.lnk", "C:/APPS/APP.EXE/", "", false),
         ]);
         assert_eq!(groups.len(), 1);
         assert_eq!(
@@ -139,9 +139,9 @@ mod tests {
     #[test]
     fn path_normalization_is_case_and_slash_insensitive() {
         let groups = duplicate_groups(vec![
-            record(r"C:\Links\One.lnk", r"C:\Apps\ExampleApp.exe\\", "", false),
-            record("c:/links/one.lnk", "c:/apps/exampleapp.exe", "", false),
-            record("other.lnk", "C:/Apps/ExampleApp.exe", "", false),
+            record(r"C:\Links\One.lnk", r"C:\Apps\App.exe\\", "", false),
+            record("c:/links/one.lnk", "c:/apps/app.exe", "", false),
+            record("other.lnk", "C:/Apps/App.exe", "", false),
         ]);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].len(), 2);
@@ -151,7 +151,7 @@ mod tests {
     #[test]
     fn single_items_do_not_enter_results() {
         let groups = duplicate_groups(vec![
-            record("only.lnk", "C:/Apps/ExampleApp.exe", "--one", false),
+            record("only.lnk", "C:/Apps/App.exe", "--one", false),
             record("other.lnk", "C:/Apps/Other.exe", "", false),
         ]);
         assert!(groups.is_empty());

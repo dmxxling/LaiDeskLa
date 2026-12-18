@@ -1,6 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use laideskla::{config::ConfigDocument, selftest};
+#[cfg(any(windows, test))]
+mod bounded_cache;
 pub(crate) const VERSION_LABEL: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 #[cfg(windows)]
@@ -24,6 +26,23 @@ fn main() {
             format!("panic: {info}"),
         );
     }));
+
+    #[cfg(windows)]
+    {
+        let arguments = std::env::args_os().collect::<Vec<_>>();
+        if let Some(index) = arguments
+            .iter()
+            .position(|argument| argument == "--watchdog-guard")
+        {
+            let parent_pid = arguments
+                .get(index + 1)
+                .and_then(|argument| argument.to_string_lossy().parse::<u32>().ok())
+                .unwrap_or(0);
+            win32_system::run_watchdog_guardian(parent_pid);
+            return;
+        }
+    }
+
     if std::env::args().any(|argument| argument.eq_ignore_ascii_case("--selftest")) {
         match selftest() {
             Ok(()) => {
@@ -77,10 +96,7 @@ fn main() {
         let arguments = std::env::args_os().collect::<Vec<_>>();
         for (option, log_name) in [
             ("--icon-probe", "LaiDeskLa-rust-icon-probe.txt"),
-            (
-                "--shellmenu-probe",
-                "LaiDeskLa-rust-shellmenu-probe.txt",
-            ),
+            ("--shellmenu-probe", "LaiDeskLa-rust-shellmenu-probe.txt"),
         ] {
             let Some(index) = arguments.iter().position(|argument| argument == option) else {
                 continue;
@@ -110,13 +126,24 @@ fn main() {
     {
         let instance = match win32_system::acquire_single_instance() {
             Ok(Some(handle)) => handle,
-            Ok(None) => return,
+            Ok(None) => {
+                if let Err(error) = win32_system::wake_existing_instance() {
+                    write_selftest_log(&format!("existing instance wake failed: {error}"));
+                }
+                return;
+            }
             Err(error) => {
                 write_selftest_log(&format!("single-instance error: {error}"));
                 std::process::exit(1);
             }
         };
         let config = ConfigDocument::load_default();
+        let watchdog_managed = std::env::args_os().any(|argument| argument == "--watchdog-managed");
+        if config.watchdog_enabled() && !watchdog_managed {
+            if let Err(error) = win32_system::spawn_watchdog_guardian(std::process::id()) {
+                write_selftest_log(&format!("watchdog guardian startup failed: {error}"));
+            }
+        }
         let result = windows_ui::run(config);
         win32_system::release_single_instance(instance);
         if let Err(error) = result {
