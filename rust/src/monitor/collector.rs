@@ -6,6 +6,7 @@
 //! thread through a condvar (no waiting for a full interval) and joins it, which drops the
 //! PDH query and calls `nvmlShutdown` before the process exits.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -46,6 +47,9 @@ struct Collector {
     session: SessionTraffic,
     /// Temperatures attached to volumes, refreshed every [`TEMP_REFRESH`].
     volume_temps: Vec<DiskTemp>,
+    /// Friendly volume names (physical disk model / volume label), cached per
+    /// mount point and re-read with the 30 s temperature refresh (v2.9.6).
+    volume_names: BTreeMap<String, String>,
     cpu_temp: Option<AcpiTempProbe>,
     disk_temps_at: Instant,
     notes: Vec<String>,
@@ -130,6 +134,7 @@ impl Collector {
             adapters,
             session: SessionTraffic::default(),
             volume_temps,
+            volume_names: BTreeMap::new(),
             cpu_temp,
             disk_temps_at: Instant::now(),
             notes,
@@ -182,9 +187,25 @@ impl Collector {
             // startup already explained why temperatures are missing.
             let (temps, _) = disk_temp::probe();
             self.volume_temps = temps;
+            // Re-read friendly names too, so a swapped USB drive is picked up.
+            self.volume_names.clear();
             self.disk_temps_at = Instant::now();
         }
         disk_temp::attach_to_volumes(&mut snapshot.disks, &self.volume_temps);
+        for disk in snapshot.disks.iter_mut() {
+            let mount = disk.mount.clone();
+            let name = self
+                .volume_names
+                .entry(mount.clone())
+                .or_insert_with(|| disk_temp::volume_name(&mount));
+            disk.name = name.clone();
+        }
+        // v2.9.6: the single top-bar DISK field follows `diskDrive` (auto =
+        // system drive / first volume); a missing drive falls back to auto.
+        crate::monitor::model::apply_disk_preference(
+            &mut snapshot.disks,
+            &crate::monitor::disk_drive_preference(),
+        );
         snapshot.disk_temps = self.volume_temps.clone();
 
         let mut gpu_readings = aggregate::GpuReadings::default();

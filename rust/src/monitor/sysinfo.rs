@@ -145,6 +145,9 @@ pub fn volumes() -> Vec<Volume> {
         }
         out.push(Volume {
             mount: root,
+            // Filled by the collector from the cached friendly-name lookup
+            // (physical disk model / volume label, v2.9.6).
+            name: String::new(),
             total_bytes: total,
             free_bytes: total_free,
             used_percent: used as f64 / total as f64 * 100.0,

@@ -5,17 +5,142 @@
 //! (`"88"`) and are right-aligned inside it (display capped at 99 so `DrawTextW`
 //! never truncates `100`), network rates live in a slot as wide as `"888.8"`
 //! (always one decimal place, right-aligned, no zero padding), units sit in their
-//! own fixed slots (`K`/`M`/`G`/`T`, `%`, `C`), and labels never move. Because a
+//! own fixed slots (`K`/`M`/`G`/`T`, `%`, `°C`), and labels never move. Because a
 //! tier's total width is constant regardless of the values, the same tier stays
-//! selected from frame to frame.
+//! selected from frame to frame. Labels are English by default (`CPU `/`MEM `/
+//! `DISK `/`GPU `) and can be switched to Chinese (`CPU `/`内存 `/`硬盘 `/`显卡 `)
+//! through the `monitorLabelLang` setting (v2.9.6). Since v2.9.9 (#5196) each
+//! of the four items also has its own language (`cpuLabel` / `memLabel` /
+//! `diskLabel` / `gpuLabel`) so mixed lines such as `内存 58%  DISK 63%
+//! GPU 23%` render exactly as configured.
 //!
-//! Full width (`↑1.2M ↓8.0M  CPU 12%  CPU温度 54C  MEM 58%  C:63% 45C  GPU 23% 56C`),
+//! Full width (`↑1.2M ↓8.0M  CPU 12%  CPU温度 54°C  MEM 58%  DISK 63% 45°C  GPU 23% 56°C`),
 //! then narrower screens drop the drive first, then GPU/temperature detail, and finally
 //! everything if even network plus CPU and memory does not fit. Widths are measured by
 //! the caller (GDI in the app, an estimate in tests), so this file stays pure.
 
 use crate::config::{TOPBAR_FONT_MAX, TOPBAR_FONT_MIN};
-use crate::monitor::model::{GpuDetail, Snapshot};
+use crate::monitor::model::{GpuDetail, Snapshot, Volume};
+
+/// Monitor label language (`monitorLabelLang`, v2.9.6): English labels by
+/// default (`CPU `/`MEM `/`DISK `/`GPU `), or Chinese (`CPU `/`CPU温度 `/
+/// `内存 `/`硬盘 `/`显卡 `).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabelLang {
+    En,
+    Zh,
+}
+
+/// Normalize `monitorLabelLang`: `"zh"` (case-insensitive) → Chinese, anything
+/// else (missing, `"en"`, unknown) → English.
+pub fn normalize_label_lang(raw: &str) -> String {
+    if raw.trim().eq_ignore_ascii_case("zh") {
+        "zh".to_owned()
+    } else {
+        "en".to_owned()
+    }
+}
+
+impl LabelLang {
+    /// Parse a `monitorLabelLang` value; unknown values fall back to English.
+    pub fn parse(raw: &str) -> Self {
+        if raw.trim().eq_ignore_ascii_case("zh") {
+            LabelLang::Zh
+        } else {
+            LabelLang::En
+        }
+    }
+
+    /// Normalized `en` / `zh` value for this language.
+    pub fn code(self) -> &'static str {
+        match self {
+            LabelLang::En => "en",
+            LabelLang::Zh => "zh",
+        }
+    }
+
+    pub fn cpu(self) -> &'static str {
+        "CPU "
+    }
+
+    pub fn cpu_temp(self) -> &'static str {
+        "CPU温度 "
+    }
+
+    pub fn mem(self) -> &'static str {
+        match self {
+            LabelLang::Zh => "内存 ",
+            LabelLang::En => "MEM ",
+        }
+    }
+
+    pub fn disk(self) -> &'static str {
+        match self {
+            LabelLang::Zh => "硬盘 ",
+            LabelLang::En => "DISK ",
+        }
+    }
+
+    pub fn gpu(self) -> &'static str {
+        match self {
+            LabelLang::Zh => "显卡 ",
+            LabelLang::En => "GPU ",
+        }
+    }
+}
+
+/// Per-item label languages (v2.9.9, #5196): each monitored item picks its own
+/// English or Chinese label, with the legacy `monitorLabelLang` value as the
+/// default for any item without an explicit setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LabelLangs {
+    pub cpu: LabelLang,
+    pub disk: LabelLang,
+    pub gpu: LabelLang,
+    pub mem: LabelLang,
+}
+
+impl LabelLangs {
+    /// All four items use the same language (legacy `monitorLabelLang`).
+    pub fn uniform(lang: LabelLang) -> Self {
+        Self {
+            cpu: lang,
+            disk: lang,
+            gpu: lang,
+            mem: lang,
+        }
+    }
+
+    /// Parse the four per-item codes (`en` / `zh`, unknown → English).
+    pub fn parse(cpu: &str, disk: &str, gpu: &str, mem: &str) -> Self {
+        Self {
+            cpu: LabelLang::parse(cpu),
+            disk: LabelLang::parse(disk),
+            gpu: LabelLang::parse(gpu),
+            mem: LabelLang::parse(mem),
+        }
+    }
+
+    pub fn cpu_label(self) -> &'static str {
+        self.cpu.cpu()
+    }
+
+    pub fn cpu_temp_label(self) -> &'static str {
+        self.cpu.cpu_temp()
+    }
+
+    pub fn disk_label(self) -> &'static str {
+        self.disk.disk()
+    }
+
+    pub fn gpu_label(self) -> &'static str {
+        self.gpu.gpu()
+    }
+
+    pub fn mem_label(self) -> &'static str {
+        self.mem.mem()
+    }
+}
 
 /// Text colour class; the caller maps it to a bar colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,6 +334,20 @@ pub fn metric_span(
     start.map(|left| (left, x - left))
 }
 
+/// Like [`metric_span`], matching the first prefix that is present in the
+/// line. Used for the English/Chinese monitor labels (`"DISK "`/`"硬盘 "`,
+/// `"GPU "`/`"显卡 "`) so a left click keeps working after the label language
+/// switch (v2.9.6).
+pub fn metric_span_any(
+    pieces: &[Piece],
+    prefixes: &[&str],
+    measure: &dyn Fn(&str) -> i32,
+) -> Option<(i32, i32)> {
+    prefixes
+        .iter()
+        .find_map(|prefix| metric_span(pieces, prefix, measure))
+}
+
 /// Title and values lines for one row of the GPU details popup: `GPU 1:
 /// <name>` with `[顶栏显示]` on the adapter the top-bar field follows, then the
 /// card's live utilisation and temperature (`--` when unsupported).
@@ -242,6 +381,48 @@ pub fn gpu_detail_text(detail: &GpuDetail) -> (String, String) {
     (title, format!("占用 {util}    温度 {temp}"))
 }
 
+/// Byte count in GB with one decimal place, for the disk details popup
+/// (`476.8 GB`).
+pub fn fmt_gb(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / 1_073_741_824.0)
+}
+
+/// Title and values lines for one row of the disk details popup:
+/// `C: <型号/名称>` with `[顶栏显示]` on the volume the top-bar field follows,
+/// then used/total capacity in GB, usage percentage and the volume's disk
+/// temperature (`45°C`, or `--` when unsupported).
+pub fn disk_detail_text(volume: &Volume, is_selected: bool) -> (String, String) {
+    let drive = drive_label(&volume.mount);
+    let name = volume.name.trim();
+    let name = if name.is_empty() { "本地磁盘" } else { name };
+    let title = format!(
+        "{} {}{}",
+        drive,
+        name,
+        if is_selected { "  [顶栏显示]" } else { "" }
+    );
+    let used = volume.total_bytes.saturating_sub(volume.free_bytes);
+    let percent = if volume.used_percent.is_finite() {
+        volume.used_percent.round().clamp(0.0, 100.0) as i32
+    } else {
+        0
+    };
+    let temp = match volume.temp_c {
+        Some(celsius) => format!("{celsius}°C"),
+        None => "--".to_owned(),
+    };
+    (
+        title,
+        format!(
+            "已用 {} / {}    占用 {}%    温度 {}",
+            fmt_gb(used),
+            fmt_gb(volume.total_bytes),
+            percent,
+            temp
+        ),
+    )
+}
+
 /// One metric of the line and the narrowest tier that still shows it.
 ///
 /// Tiers are cumulative: at `level` everything with `tier <= level` is drawn, so a
@@ -272,7 +453,7 @@ const ALERT_GPU_PERCENT: f64 = 95.0;
 
 const RATE_UNITS: &[&str] = &["K", "M", "G", "T"];
 const PERCENT_GLYPHS: &[&str] = &["%"];
-const TEMPERATURE_GLYPHS: &[&str] = &["C"];
+const TEMPERATURE_GLYPHS: &[&str] = &["°C"];
 const AM_PM_GLYPHS: &[&str] = &["AM", "PM"];
 
 /// Compact network rate split into a numeric string and its unit.
@@ -366,7 +547,7 @@ fn temperature_tone(celsius: Option<i32>) -> Tone {
 }
 
 /// Drive label from a mount point (`C:\` → `C:`).
-fn drive_label(mount: &str) -> String {
+pub fn drive_label(mount: &str) -> String {
     match mount.chars().next() {
         Some(letter) if letter.is_ascii_alphabetic() => format!("{letter}:"),
         _ => mount.trim_end_matches('\\').to_owned(),
@@ -376,13 +557,13 @@ fn drive_label(mount: &str) -> String {
 fn percent_pieces(value: Option<f64>, tone: Tone) -> Vec<Piece> {
     vec![
         Piece::number(pct_number(value), tone),
-        Piece::unit("%", tone, PERCENT_GLYPHS),
+        Piece::unit("%", Tone::Muted, PERCENT_GLYPHS),
     ]
 }
 
 /// Optional temperature sub-field with a reserved slot: a missing value leaves
-/// the same blank space so the fields after it never move. The number and its
-/// `C` unit use the value tone (alert when hot), like every other metric.
+/// the same blank space so the fields after it never move. Only the number is
+/// bright (alert when hot); the `°C` unit stays muted like every other unit.
 fn temperature_pieces(value: Option<i32>) -> Vec<Piece> {
     match value {
         Some(number) => {
@@ -390,7 +571,7 @@ fn temperature_pieces(value: Option<i32>) -> Vec<Piece> {
             vec![
                 Piece::label(" ", Tone::Muted),
                 Piece::number(temp_number(Some(number)), tone),
-                Piece::unit("C", tone, TEMPERATURE_GLYPHS),
+                Piece::unit("°C", Tone::Muted, TEMPERATURE_GLYPHS),
             ]
         }
         None => vec![
@@ -407,12 +588,49 @@ pub fn parts(snapshot: &Snapshot) -> Vec<Part> {
 }
 
 /// Build the line with a legacy network master toggle and independent upload/download
-/// visibility. The master toggle always suppresses both directions.
+/// visibility. The master toggle always suppresses both directions. Labels are
+/// English (`LabelLang::En`).
 pub fn parts_with_network_directions(
     snapshot: &Snapshot,
     network_enabled: bool,
     upload_enabled: bool,
     download_enabled: bool,
+) -> Vec<Part> {
+    parts_with_lang(
+        snapshot,
+        network_enabled,
+        upload_enabled,
+        download_enabled,
+        LabelLang::En,
+    )
+}
+
+/// Build the line with network visibility switches and the chosen label
+/// language (`monitorLabelLang`, v2.9.6); all four items share `lang`.
+pub fn parts_with_lang(
+    snapshot: &Snapshot,
+    network_enabled: bool,
+    upload_enabled: bool,
+    download_enabled: bool,
+    lang: LabelLang,
+) -> Vec<Part> {
+    parts_with_label_langs(
+        snapshot,
+        network_enabled,
+        upload_enabled,
+        download_enabled,
+        LabelLangs::uniform(lang),
+    )
+}
+
+/// Build the line with network visibility switches and independent label
+/// languages for CPU / memory / disk / GPU (v2.9.9, #5196).
+pub fn parts_with_label_langs(
+    snapshot: &Snapshot,
+    network_enabled: bool,
+    upload_enabled: bool,
+    download_enabled: bool,
+    langs: LabelLangs,
 ) -> Vec<Part> {
     let mut parts = Vec::new();
     if network_enabled && (upload_enabled || download_enabled) {
@@ -424,7 +642,7 @@ pub fn parts_with_network_directions(
                 Some(net) => {
                     let (number, unit) = fmt_rate_parts(net.tx_bps);
                     net_pieces.push(Piece::rate(number, Tone::Value));
-                    net_pieces.push(Piece::unit(unit, Tone::Value, RATE_UNITS));
+                    net_pieces.push(Piece::unit(unit, Tone::Muted, RATE_UNITS));
                 }
                 None => {
                     net_pieces.push(Piece::rate("--", Tone::Value));
@@ -442,7 +660,7 @@ pub fn parts_with_network_directions(
                 Some(net) => {
                     let (number, unit) = fmt_rate_parts(net.rx_bps);
                     net_pieces.push(Piece::rate(number, Tone::Value));
-                    net_pieces.push(Piece::unit(unit, Tone::Value, RATE_UNITS));
+                    net_pieces.push(Piece::unit(unit, Tone::Muted, RATE_UNITS));
                 }
                 None => {
                     net_pieces.push(Piece::rate("--", Tone::Value));
@@ -457,7 +675,7 @@ pub fn parts_with_network_directions(
     }
 
     let cpu_tone = snapshot.cpu_percent.map(tone_for).unwrap_or(Tone::Value);
-    let mut cpu_pieces = vec![Piece::label("CPU ", Tone::Muted)];
+    let mut cpu_pieces = vec![Piece::label(langs.cpu_label(), Tone::Muted)];
     cpu_pieces.extend(percent_pieces(snapshot.cpu_percent, cpu_tone));
     parts.push(Part {
         tier: TIER_NARROW,
@@ -468,15 +686,15 @@ pub fn parts_with_network_directions(
     parts.push(Part {
         tier: TIER_MEDIUM,
         pieces: vec![
-            Piece::label("CPU温度 ", Tone::Muted),
+            Piece::label(langs.cpu_temp_label(), Tone::Muted),
             Piece::number(temp_number(snapshot.cpu_temp_c), cpu_temp_tone),
-            Piece::unit("C", cpu_temp_tone, TEMPERATURE_GLYPHS),
+            Piece::unit("°C", Tone::Muted, TEMPERATURE_GLYPHS),
         ],
     });
 
     if let Some(memory) = &snapshot.mem {
         let tone = tone_for(memory.percent);
-        let mut memory_pieces = vec![Piece::label("MEM ", Tone::Muted)];
+        let mut memory_pieces = vec![Piece::label(langs.mem_label(), Tone::Muted)];
         memory_pieces.extend(percent_pieces(Some(memory.percent), tone));
         parts.push(Part {
             tier: TIER_NARROW,
@@ -486,7 +704,7 @@ pub fn parts_with_network_directions(
 
     if let Some(disk) = snapshot.primary_disk() {
         let tone = tone_for(disk.used_percent);
-        let mut disk_pieces = vec![Piece::label(drive_label(&disk.mount), Tone::Muted)];
+        let mut disk_pieces = vec![Piece::label(langs.disk_label(), Tone::Muted)];
         disk_pieces.extend(percent_pieces(Some(disk.used_percent), tone));
         disk_pieces.extend(temperature_pieces(disk.temp_c));
         parts.push(Part {
@@ -500,7 +718,7 @@ pub fn parts_with_network_directions(
         Some(percent) if percent >= ALERT_GPU_PERCENT => Tone::Alert,
         _ => Tone::Value,
     };
-    let mut gpu_pieces = vec![Piece::label("GPU ", Tone::Muted)];
+    let mut gpu_pieces = vec![Piece::label(langs.gpu_label(), Tone::Muted)];
     gpu_pieces.extend(percent_pieces(gpu_percent, gpu_tone));
     gpu_pieces.extend(temperature_pieces(
         snapshot
@@ -565,17 +783,18 @@ pub fn apply_item_switches(
             }
             continue;
         }
-        if metric.starts_with("MEM") {
+        if metric.starts_with("MEM") || metric.starts_with("内存") {
             if enabled("memory") {
                 kept.push(part);
             }
             continue;
         }
-        let (usage_key, temperature_key) = if metric.starts_with("GPU") {
-            ("gpu", "gpuTemperature")
-        } else {
-            ("disk", "diskTemperature")
-        };
+        let (usage_key, temperature_key) =
+            if metric.starts_with("GPU") || metric.starts_with("显卡") {
+                ("gpu", "gpuTemperature")
+            } else {
+                ("disk", "diskTemperature")
+            };
         if !enabled(usage_key) {
             continue;
         }
@@ -655,18 +874,78 @@ pub fn topbar_arrow_slot(arrow_font: i32) -> i32 {
     (arrow_font.clamp(12, 24) - 2).max(12)
 }
 
-/// Width (DIP) of the clock/date slot at the given bar font size. In 24-hour
-/// form it stays 138 DIP at the default 13 DIP (unchanged from v2.9.1); the
-/// 12-hour form adds room for the ` AM`/` PM` suffix so the longest clock
-/// (`12月18日 周五 08:18 PM`) fits at every size.
-pub fn topbar_clock_width(base: i32, twelve_hour: bool) -> i32 {
-    let base = base.clamp(TOPBAR_FONT_MIN, TOPBAR_FONT_MAX);
-    let base_width = (138 * base + 6) / 13;
-    if twelve_hour {
-        base_width + (12 * base + 6) / 13
-    } else {
-        base_width
+/// Top-bar date format (v2.9.9, #5273/#5276): `12.18` by default, with
+/// optional year variants and Chinese / slash forms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DateFormat {
+    Dot,
+    YmdDot,
+    Zh,
+    YmdZh,
+    Slash,
+    YmdSlash,
+}
+
+/// Normalize `dateFormat` (`dot` default, six supported values).
+pub fn normalize_date_format(raw: &str) -> String {
+    DateFormat::parse(raw).code().to_owned()
+}
+
+impl DateFormat {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ymd_dot" => DateFormat::YmdDot,
+            "zh" => DateFormat::Zh,
+            "ymd_zh" => DateFormat::YmdZh,
+            "slash" => DateFormat::Slash,
+            "ymd_slash" => DateFormat::YmdSlash,
+            _ => DateFormat::Dot,
+        }
     }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            DateFormat::Dot => "dot",
+            DateFormat::YmdDot => "ymd_dot",
+            DateFormat::Zh => "zh",
+            DateFormat::YmdZh => "ymd_zh",
+            DateFormat::Slash => "slash",
+            DateFormat::YmdSlash => "ymd_slash",
+        }
+    }
+
+    pub fn has_year(self) -> bool {
+        matches!(
+            self,
+            DateFormat::YmdDot | DateFormat::YmdZh | DateFormat::YmdSlash
+        )
+    }
+}
+
+/// Width (DIP) of the clock/date slot at the given bar font size. In 24-hour
+/// form without year or seconds it stays 138 DIP at the default 13 DIP
+/// (unchanged from v2.9.1); the 12-hour form adds room for the ` AM`/` PM`
+/// suffix, year formats add ~48 DIP for `2026年` / `2026.` / `2026/`, and
+/// `show_seconds` adds ~28 DIP for `:08`, so the longest clock
+/// (`2026年12月18日 周六 11:59:59 PM`) fits at every size.
+pub fn topbar_clock_width(
+    base: i32,
+    twelve_hour: bool,
+    date_format: DateFormat,
+    show_seconds: bool,
+) -> i32 {
+    let base = base.clamp(TOPBAR_FONT_MIN, TOPBAR_FONT_MAX);
+    let mut width = (138 * base + 6) / 13;
+    if date_format.has_year() {
+        width += (48 * base + 6) / 13;
+    }
+    if twelve_hour {
+        width += (12 * base + 6) / 13;
+    }
+    if show_seconds {
+        width += (28 * base + 6) / 13;
+    }
+    width
 }
 
 /// Width (DIP) reserved before the search box for the version label (the label
@@ -679,12 +958,14 @@ pub fn topbar_version_slot(base: i32) -> i32 {
 /// Local clock fields passed to [`clock_pieces`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClockInput {
+    pub year: u32,
     pub month: u32,
     pub day: u32,
     /// 0 = 周日 … 6 = 周六 (Win32 `SYSTEMTIME.wDayOfWeek`).
     pub weekday: u8,
     pub hour: u32,
     pub minute: u32,
+    pub second: u32,
 }
 
 /// Which clock parts the user enabled.
@@ -694,27 +975,67 @@ pub struct ClockDisplay {
     pub show_date: bool,
     pub show_weekday: bool,
     pub twelve_hour: bool,
+    pub date_format: DateFormat,
+    pub show_seconds: bool,
 }
 
-/// Build the clock/date cluster with fixed sub-slots so that minute, hour, day,
-/// month and weekday changes never move the `月`/`日`/`:`/`AM`/`PM` labels or
-/// any neighbouring field.
+/// Build the clock/date cluster with fixed sub-slots so that second, minute,
+/// hour, day, month and weekday changes never move the separators or any
+/// neighbouring field. Date formats (v2.9.9, #5273/#5276): `12.18` (default),
+/// `2026.12.18`, `12月18日`, `2026年12月18日`, `12/18`, `2026/12/18`.
 pub fn clock_pieces(input: &ClockInput, display: &ClockDisplay) -> Vec<Piece> {
     if !display.visible {
         return Vec::new();
     }
     let mut pieces = Vec::new();
     if display.show_date {
-        pieces.push(Piece::digits2(
-            input.month.clamp(1, 12).to_string(),
-            Tone::Value,
-        ));
-        pieces.push(Piece::label("月", Tone::Value));
-        pieces.push(Piece::digits2(
-            input.day.clamp(1, 31).to_string(),
-            Tone::Value,
-        ));
-        pieces.push(Piece::label("日", Tone::Value));
+        let year = format!("{:04}", input.year.min(9999));
+        let month_value = input.month.clamp(1, 12);
+        let day_value = input.day.clamp(1, 31);
+        let month = month_value.to_string();
+        let day = day_value.to_string();
+        let month2 = format!("{month_value:02}");
+        let day2 = format!("{day_value:02}");
+        match display.date_format {
+            DateFormat::Dot => {
+                pieces.push(Piece::digits2(month2, Tone::Value));
+                pieces.push(Piece::label(".", Tone::Value));
+                pieces.push(Piece::digits2(day2, Tone::Value));
+            }
+            DateFormat::YmdDot => {
+                pieces.push(Piece::label(year, Tone::Value));
+                pieces.push(Piece::label(".", Tone::Value));
+                pieces.push(Piece::digits2(month2, Tone::Value));
+                pieces.push(Piece::label(".", Tone::Value));
+                pieces.push(Piece::digits2(day2, Tone::Value));
+            }
+            DateFormat::Zh => {
+                pieces.push(Piece::digits2(month, Tone::Value));
+                pieces.push(Piece::label("月", Tone::Value));
+                pieces.push(Piece::digits2(day, Tone::Value));
+                pieces.push(Piece::label("日", Tone::Value));
+            }
+            DateFormat::YmdZh => {
+                pieces.push(Piece::label(year, Tone::Value));
+                pieces.push(Piece::label("年", Tone::Value));
+                pieces.push(Piece::digits2(month, Tone::Value));
+                pieces.push(Piece::label("月", Tone::Value));
+                pieces.push(Piece::digits2(day, Tone::Value));
+                pieces.push(Piece::label("日", Tone::Value));
+            }
+            DateFormat::Slash => {
+                pieces.push(Piece::digits2(month2, Tone::Value));
+                pieces.push(Piece::label("/", Tone::Value));
+                pieces.push(Piece::digits2(day2, Tone::Value));
+            }
+            DateFormat::YmdSlash => {
+                pieces.push(Piece::label(year, Tone::Value));
+                pieces.push(Piece::label("/", Tone::Value));
+                pieces.push(Piece::digits2(month2, Tone::Value));
+                pieces.push(Piece::label("/", Tone::Value));
+                pieces.push(Piece::digits2(day2, Tone::Value));
+            }
+        }
     }
     if display.show_weekday {
         if !pieces.is_empty() {
@@ -745,6 +1066,13 @@ pub fn clock_pieces(input: &ClockInput, display: &ClockDisplay) -> Vec<Piece> {
         format!("{:02}", input.minute.min(59)),
         Tone::Value,
     ));
+    if display.show_seconds {
+        pieces.push(Piece::label(":", Tone::Value));
+        pieces.push(Piece::digits2(
+            format!("{:02}", input.second.min(59)),
+            Tone::Value,
+        ));
+    }
     if let Some(suffix) = suffix {
         pieces.push(Piece::label(" ", Tone::Value));
         pieces.push(Piece::unit(suffix, Tone::Value, AM_PM_GLYPHS));
@@ -776,6 +1104,7 @@ mod tests {
             }),
             disks: vec![Volume {
                 mount: "C:\\".to_owned(),
+                name: "Samsung SSD 980 PRO 1TB".to_owned(),
                 total_bytes: 512_000_000_000,
                 free_bytes: 190_000_000_000,
                 used_percent: 62.9,
@@ -812,8 +1141,8 @@ mod tests {
         let line = line_text(&pieces);
         assert!(line.contains("CPU 12%"), "got {line}");
         assert!(line.contains("MEM 58%"), "got {line}");
-        assert!(line.contains("C:63% 45C"), "got {line}");
-        assert!(line.contains("GPU 23% 56C"), "got {line}");
+        assert!(line.contains("DISK 63% 45°C"), "got {line}");
+        assert!(line.contains("GPU 23% 56°C"), "got {line}");
         assert!(line.starts_with("↑1.2M ↓8.0M"), "got {line}");
         assert!(!line.contains('\n'));
     }
@@ -824,8 +1153,8 @@ mod tests {
         let full = pieces_width(&flatten(&parts, TIER_FULL), &measure);
         let pieces = fit(&parts, full - 1, &measure);
         let line = line_text(&pieces);
-        assert!(!line.contains("C:"), "drive should be gone: {line}");
-        assert!(line.contains("GPU 23% 56C"), "GPU stays: {line}");
+        assert!(!line.contains("DISK"), "drive should be gone: {line}");
+        assert!(line.contains("GPU 23% 56°C"), "GPU stays: {line}");
         assert!(line.contains("CPU 12%"), "got {line}");
     }
 
@@ -857,9 +1186,9 @@ mod tests {
         let snapshot = Snapshot::default();
         let line = line_text(&fit(&parts(&snapshot), 1000, &measure));
         assert!(line.contains("CPU --%"), "got {line}");
-        assert!(line.contains("CPU温度 --C"), "got {line}");
+        assert!(line.contains("CPU温度 --°C"), "got {line}");
         assert!(!line.contains("MEM"), "no memory, no item: {line}");
-        assert!(!line.contains("C:"), "no disk, no item: {line}");
+        assert!(!line.contains("DISK"), "no disk, no item: {line}");
     }
 
     #[test]
@@ -868,9 +1197,9 @@ mod tests {
         snapshot.disks[0].temp_c = None;
         let pieces = fit(&parts(&snapshot), 1000, &measure);
         let line = line_text(&pieces);
-        assert!(line.contains("C:63%"), "got {line}");
-        assert!(!line.contains("45C"), "got {line}");
-        // No stray "C" after the percent sign, and the GPU field keeps the same
+        assert!(line.contains("DISK 63%"), "got {line}");
+        assert!(!line.contains("45°C"), "got {line}");
+        // No stray unit after the percent sign, and the GPU field keeps the same
         // pixel position as when the temperature is present.
         let with_temp = fit(&parts(&full_snapshot()), 1000, &measure);
         assert_eq!(widths(&pieces), widths(&with_temp));
@@ -878,7 +1207,7 @@ mod tests {
         let gpu_x_with = start_x_of(&with_temp, "GPU ");
         assert_eq!(gpu_x_without, gpu_x_with);
         let last_label = line.trim_end();
-        assert!(last_label.ends_with("56C"), "got {line}");
+        assert!(last_label.ends_with("56°C"), "got {line}");
     }
 
     fn start_x_of(pieces: &[Piece], label: &str) -> i32 {
@@ -915,8 +1244,8 @@ mod tests {
             .filter(|run| run.tone == Tone::Alert)
             .map(|run| run.text.as_str())
             .collect();
-        // Value and its unit share the alert tone so "96%" stays one coloured run.
-        assert_eq!(alert, vec!["96", "%", "93", "%", "99", "%"]);
+        // Only the numbers use the alert tone; all units (%, °C) stay muted.
+        assert_eq!(alert, vec!["96", "93", "99"]);
     }
 
     #[test]
@@ -925,7 +1254,7 @@ mod tests {
         snapshot.cpu_temp_c = Some(54);
         let pieces = flatten(&parts(&snapshot), TIER_FULL);
         // Network arrows are labels, so they share the muted label tone; the
-        // rates stay in the bright value tone.
+        // rates stay in the bright value tone while the unit (K/M/G/T) is muted.
         for (arrow, number, unit) in [("↑", "1.2", "M"), ("↓", "8.0", "M")] {
             let index = pieces
                 .iter()
@@ -937,21 +1266,36 @@ mod tests {
             assert_eq!(number_run.tone, Tone::Value);
             let unit_run = pieces[index + 2].run.as_ref().unwrap();
             assert_eq!(unit_run.text, unit);
-            assert_eq!(unit_run.tone, Tone::Value);
+            assert_eq!(
+                unit_run.tone,
+                Tone::Muted,
+                "rate unit {unit} must stay muted so only the digits are bright"
+            );
         }
-        // Every temperature number and its C unit use the value tone, not the
-        // muted label tone: CPU 54C, disk 45C, GPU 56C in the fixture.
+        // Every temperature number is bright while its °C unit is muted:
+        // CPU 54°C, disk 45°C, GPU 56°C in the fixture.
         for number in ["54", "45", "56"] {
             let index = pieces
                 .iter()
                 .position(|piece| piece.run.as_ref().is_some_and(|run| run.text == number))
                 .unwrap_or_else(|| panic!("missing temperature {number}"));
             let unit = pieces[index + 1].run.as_ref().expect("unit follows number");
-            assert_eq!(unit.text, "C");
+            assert_eq!(unit.text, "°C");
             assert_eq!(pieces[index].run.as_ref().unwrap().tone, Tone::Value);
-            assert_eq!(unit.tone, Tone::Value);
+            assert_eq!(unit.tone, Tone::Muted);
         }
-        // Hot temperatures switch to the alert tone with their unit.
+        // Every % and °C unit is muted while the number right before it is bright.
+        for (index, piece) in pieces.iter().enumerate() {
+            let Some(run) = piece.run.as_ref() else {
+                continue;
+            };
+            if run.text == "%" || run.text == "°C" {
+                assert_eq!(run.tone, Tone::Muted, "unit {} must be muted", run.text);
+                let number = pieces[index - 1].run.as_ref().expect("number before unit");
+                assert_eq!(number.tone, Tone::Value, "number before unit stays bright");
+            }
+        }
+        // Hot temperatures switch only the number to the alert tone; °C stays muted.
         let mut hot = full_snapshot();
         hot.cpu_temp_c = Some(85);
         hot.disks[0].temp_c = Some(90);
@@ -963,7 +1307,16 @@ mod tests {
             .filter(|run| run.tone == Tone::Alert)
             .map(|run| run.text.as_str())
             .collect();
-        assert_eq!(alert, vec!["85", "C", "90", "C", "95", "C"]);
+        assert_eq!(alert, vec!["85", "90", "95"]);
+        for piece in &pieces {
+            if piece
+                .run
+                .as_ref()
+                .is_some_and(|run| run.text == "°C" || run.text == "%")
+            {
+                assert_eq!(piece.run.as_ref().unwrap().tone, Tone::Muted);
+            }
+        }
         // A missing temperature keeps the bright tone for its placeholder.
         let mut missing = full_snapshot();
         missing.cpu_temp_c = None;
@@ -1139,23 +1492,21 @@ mod tests {
         let pieces = flatten(&parts(&snapshot), TIER_FULL);
         let line = line_text(&pieces);
         assert!(line.contains("CPU 99%"), "got {line}");
-        assert!(line.contains("CPU温度 99C"), "got {line}");
+        assert!(line.contains("CPU温度 99°C"), "got {line}");
         assert!(line.contains("MEM 99%"), "got {line}");
-        assert!(line.contains("C:99% 99C"), "got {line}");
-        assert!(line.contains("GPU 99% 99C"), "got {line}");
+        assert!(line.contains("DISK 99% 99°C"), "got {line}");
+        assert!(line.contains("GPU 99% 99°C"), "got {line}");
         assert!(!line.contains("100"), "three-digit value leaked: {line}");
         // High-load alert tone still comes from the raw snapshot values
-        // (CPU 100, TEMP 100, MEM 99.6, C: 100/123, GPU 100/105).
+        // (CPU 100, TEMP 100, MEM 99.6, DISK 100/123, GPU 100/105); only the
+        // numbers turn alert, units stay muted.
         let alert: Vec<&str> = pieces
             .iter()
             .filter_map(|piece| piece.run.as_ref())
             .filter(|run| run.tone == Tone::Alert)
             .map(|run| run.text.as_str())
             .collect();
-        assert_eq!(
-            alert,
-            vec!["99", "%", "99", "C", "99", "%", "99", "%", "99", "C", "99", "%", "99", "C"]
-        );
+        assert_eq!(alert, vec!["99", "99", "99", "99", "99", "99", "99"]);
         // Direct cap boundaries: percentages round then clamp to 99, and
         // temperatures clamp to 0..=99 for the two-digit slot.
         assert_eq!(pct_number(Some(0.0)), "0");
@@ -1181,7 +1532,7 @@ mod tests {
                 + measure("%")
                 + measure(" ")
                 + measure("88")
-                + measure("C")
+                + measure("°C")
         );
         // A narrow tier (network + CPU + MEM) drops the GPU field: no hit span.
         let narrow = fit(&parts(&full_snapshot()), 350, &measure);
@@ -1287,10 +1638,10 @@ mod tests {
         assert!(narrow.contains("CPU 12%"), "got {narrow}");
         assert!(!narrow.contains("CPU温度"), "got {narrow}");
         let line = line_text(&fit(&parts(&snapshot), 1000, &measure));
-        assert!(line.contains("CPU温度 --C"), "got {line}");
+        assert!(line.contains("CPU温度 --°C"), "got {line}");
         snapshot.cpu_temp_c = Some(54);
         let line = line_text(&fit(&parts(&snapshot), 1000, &measure));
-        assert!(line.contains("CPU温度 54C"), "got {line}");
+        assert!(line.contains("CPU温度 54°C"), "got {line}");
     }
 
     #[test]
@@ -1344,16 +1695,47 @@ mod tests {
 
     #[test]
     fn topbar_geometry_widths_grow_with_the_font() {
-        assert_eq!(topbar_clock_width(13, false), 138);
-        assert_eq!(topbar_clock_width(13, true), 150);
+        assert_eq!(topbar_clock_width(13, false, DateFormat::Dot, false), 138);
+        assert_eq!(topbar_clock_width(13, true, DateFormat::Dot, false), 150);
         assert_eq!(topbar_version_slot(13), 48);
         let mut previous = 0;
         for base in TOPBAR_FONT_MIN..=TOPBAR_FONT_MAX {
-            assert!(topbar_clock_width(base, false) > previous);
-            assert!(topbar_clock_width(base, true) > topbar_clock_width(base, false));
-            previous = topbar_clock_width(base, false);
+            assert!(topbar_clock_width(base, false, DateFormat::Dot, false) > previous);
+            assert!(
+                topbar_clock_width(base, true, DateFormat::Dot, false)
+                    > topbar_clock_width(base, false, DateFormat::Dot, false)
+            );
+            previous = topbar_clock_width(base, false, DateFormat::Dot, false);
         }
-        assert_eq!(topbar_clock_width(99, true), topbar_clock_width(16, true));
+        assert_eq!(
+            topbar_clock_width(99, true, DateFormat::Dot, false),
+            topbar_clock_width(16, true, DateFormat::Dot, false)
+        );
+        // Year formats add ~48 DIP at the default font; seconds add ~28 DIP.
+        assert_eq!(
+            topbar_clock_width(13, false, DateFormat::YmdZh, false)
+                - topbar_clock_width(13, false, DateFormat::Dot, false),
+            48
+        );
+        assert_eq!(
+            topbar_clock_width(13, false, DateFormat::Dot, true)
+                - topbar_clock_width(13, false, DateFormat::Dot, false),
+            28
+        );
+        for base in TOPBAR_FONT_MIN..=TOPBAR_FONT_MAX {
+            assert!(
+                topbar_clock_width(base, true, DateFormat::YmdZh, true)
+                    > topbar_clock_width(base, true, DateFormat::Zh, true)
+            );
+            assert!(
+                topbar_clock_width(base, true, DateFormat::YmdSlash, false)
+                    > topbar_clock_width(base, true, DateFormat::Slash, false)
+            );
+            assert!(
+                topbar_clock_width(base, false, DateFormat::Dot, true)
+                    > topbar_clock_width(base, false, DateFormat::Dot, false)
+            );
+        }
     }
 
     #[test]
@@ -1407,9 +1789,9 @@ mod tests {
             1000,
             &measure,
         ));
-        assert!(full.contains("CPU温度 54C"), "{full}");
-        assert!(full.contains("C:63% 45C"), "{full}");
-        assert!(full.contains("GPU 23% 56C"), "{full}");
+        assert!(full.contains("CPU温度 54°C"), "{full}");
+        assert!(full.contains("DISK 63% 45°C"), "{full}");
+        assert!(full.contains("GPU 23% 56°C"), "{full}");
 
         let mut no_cpu_temp = all_on.clone();
         no_cpu_temp.insert("cpuTemperature".into(), false);
@@ -1421,10 +1803,10 @@ mod tests {
         assert!(!line.contains("CPU温度"), "{line}");
         assert!(line.contains("CPU 12%"), "CPU usage stays: {line}");
         assert!(
-            line.contains("GPU 23% 56C"),
+            line.contains("GPU 23% 56°C"),
             "other temperatures stay: {line}"
         );
-        assert!(line.contains("C:63% 45C"), "disk temperature stays: {line}");
+        assert!(line.contains("DISK 63% 45°C"), "disk temperature stays: {line}");
 
         let mut no_disk_temp = all_on.clone();
         no_disk_temp.insert("diskTemperature".into(), false);
@@ -1433,10 +1815,10 @@ mod tests {
             1000,
             &measure,
         ));
-        assert!(line.contains("C:63%"), "disk usage stays: {line}");
-        assert!(!line.contains("45C"), "disk temperature hidden: {line}");
+        assert!(line.contains("DISK 63%"), "disk usage stays: {line}");
+        assert!(!line.contains("45°C"), "disk temperature hidden: {line}");
         assert!(
-            line.contains("GPU 23% 56C"),
+            line.contains("GPU 23% 56°C"),
             "GPU temperature stays: {line}"
         );
 
@@ -1448,10 +1830,10 @@ mod tests {
             &measure,
         ));
         assert!(line.contains("GPU 23%"), "GPU usage stays: {line}");
-        assert!(!line.contains("56C"), "GPU temperature hidden: {line}");
-        assert!(line.contains("C:63% 45C"), "disk temperature stays: {line}");
+        assert!(!line.contains("56°C"), "GPU temperature hidden: {line}");
+        assert!(line.contains("DISK 63% 45°C"), "disk temperature stays: {line}");
         assert!(
-            line.contains("CPU温度 54C"),
+            line.contains("CPU温度 54°C"),
             "CPU temperature stays: {line}"
         );
 
@@ -1464,7 +1846,7 @@ mod tests {
         ));
         assert!(!line.contains("CPU 12%"), "{line}");
         assert!(
-            line.contains("CPU温度 54C"),
+            line.contains("CPU温度 54°C"),
             "CPU temperature switch is independent of usage: {line}"
         );
     }
@@ -1476,24 +1858,30 @@ mod tests {
             show_date: true,
             show_weekday: true,
             twelve_hour: true,
+            date_format: DateFormat::Zh,
+            show_seconds: false,
         };
         let morning = clock_pieces(
             &ClockInput {
+                year: 2026,
                 month: 1,
                 day: 9,
                 weekday: 1,
                 hour: 8,
                 minute: 5,
+                second: 0,
             },
             &display,
         );
         let evening = clock_pieces(
             &ClockInput {
+                year: 2026,
                 month: 12,
                 day: 31,
                 weekday: 6,
                 hour: 23,
                 minute: 59,
+                second: 0,
             },
             &display,
         );
@@ -1528,6 +1916,52 @@ mod tests {
                 assert_eq!(piece_width(piece, &measure), measure("88"));
             }
         }
+    }
+
+    #[test]
+    fn date_formats_and_seconds_render_all_variants() {
+        let input = ClockInput {
+            year: 2026,
+            month: 12,
+            day: 18,
+            weekday: 5,
+            hour: 16,
+            minute: 45,
+            second: 8,
+        };
+        let display = |date_format, show_seconds| ClockDisplay {
+            visible: true,
+            show_date: true,
+            show_weekday: false,
+            twelve_hour: false,
+            date_format,
+            show_seconds,
+        };
+        assert_eq!(line_text(&clock_pieces(&input, &display(DateFormat::Dot, false))), "12.18 16:45");
+        assert_eq!(line_text(&clock_pieces(&input, &display(DateFormat::YmdDot, false))), "2026.12.18 16:45");
+        assert_eq!(line_text(&clock_pieces(&input, &display(DateFormat::Zh, false))), "12月18日 16:45");
+        assert_eq!(line_text(&clock_pieces(&input, &display(DateFormat::YmdZh, false))), "2026年12月18日 16:45");
+        assert_eq!(line_text(&clock_pieces(&input, &display(DateFormat::Slash, false))), "12/18 16:45");
+        assert_eq!(line_text(&clock_pieces(&input, &display(DateFormat::YmdSlash, false))), "2026/12/18 16:45");
+        assert_eq!(line_text(&clock_pieces(&input, &display(DateFormat::Dot, true))), "12.18 16:45:08");
+        assert_eq!(line_text(&clock_pieces(&input, &display(DateFormat::YmdZh, true))), "2026年12月18日 16:45:08");
+        let afternoon = ClockInput { hour: 16, ..input };
+        let mut twelve = display(DateFormat::Dot, true);
+        twelve.twelve_hour = true;
+        assert_eq!(line_text(&clock_pieces(&afternoon, &twelve)), "12.18 04:45:08 PM");
+        // Single-digit month/day are zero-padded in dot/slash forms.
+        let jan = ClockInput { month: 1, day: 9, hour: 4, minute: 5, second: 6, ..input };
+        assert_eq!(line_text(&clock_pieces(&jan, &display(DateFormat::Dot, true))), "01.09 04:05:06");
+        assert_eq!(line_text(&clock_pieces(&jan, &display(DateFormat::Slash, false))), "01/09 04:05");
+        assert_eq!(line_text(&clock_pieces(&jan, &display(DateFormat::Zh, false))), "1月9日 04:05");
+        // Parsing and normalization.
+        assert_eq!(normalize_date_format("YMD_ZH"), "ymd_zh");
+        assert_eq!(normalize_date_format("slash"), "slash");
+        assert_eq!(normalize_date_format("bogus"), "dot");
+        assert_eq!(normalize_date_format(""), "dot");
+        assert_eq!(DateFormat::parse("ymd_dot").has_year(), true);
+        assert_eq!(DateFormat::parse("dot").has_year(), false);
+        assert_eq!(DateFormat::parse("zh").code(), "zh");
     }
 
     #[test]
@@ -1571,11 +2005,13 @@ mod tests {
     #[test]
     fn clock_respects_visibility_and_hour_format() {
         let input = ClockInput {
+            year: 2026,
             month: 12,
             day: 18,
             weekday: 5,
             hour: 0,
             minute: 0,
+            second: 0,
         };
         let hidden = clock_pieces(
             &input,
@@ -1584,6 +2020,8 @@ mod tests {
                 show_date: true,
                 show_weekday: true,
                 twelve_hour: false,
+                date_format: DateFormat::Dot,
+                show_seconds: false,
             },
         );
         assert!(hidden.is_empty());
@@ -1594,6 +2032,8 @@ mod tests {
                 show_date: false,
                 show_weekday: false,
                 twelve_hour: true,
+                date_format: DateFormat::Dot,
+                show_seconds: false,
             },
         ));
         assert_eq!(midnight12, "12:00 AM");
@@ -1604,6 +2044,8 @@ mod tests {
                 show_date: false,
                 show_weekday: false,
                 twelve_hour: false,
+                date_format: DateFormat::Dot,
+                show_seconds: false,
             },
         ));
         assert_eq!(midnight24, "00:00");
@@ -1614,6 +2056,8 @@ mod tests {
                 show_date: true,
                 show_weekday: false,
                 twelve_hour: false,
+                date_format: DateFormat::Zh,
+                show_seconds: false,
             },
         ));
         assert_eq!(date_only, "12月18日 00:00");
@@ -1633,5 +2077,213 @@ mod tests {
         assert_eq!(fmt_bytes(12_288), "12 KB");
         assert_eq!(fmt_bytes(1_288_490_188), "1.2 GB");
         assert_eq!(fmt_bytes(1_099_511_627_776), "1.0 TB");
+    }
+
+    #[test]
+    fn disk_label_uses_disk_and_celsius_with_a_disk_metric_span() {
+        let pieces = fit(&parts(&full_snapshot()), 1000, &measure);
+        let line = line_text(&pieces);
+        assert!(line.contains("DISK 63% 45°C"), "got {line}");
+        assert!(!line.contains("C:63"), "old drive label leaked: {line}");
+        assert!(line.contains("CPU温度 --°C"), "got {line}");
+        assert!(line.contains("GPU 23% 56°C"), "got {line}");
+        let (offset, width) =
+            metric_span(&pieces, "DISK ", &measure).expect("DISK field is shown at full width");
+        assert_eq!(offset, start_x_of(&pieces, "DISK "));
+        assert_eq!(
+            width,
+            measure("DISK ")
+                + measure("88")
+                + measure("%")
+                + measure(" ")
+                + measure("88")
+                + measure("°C")
+        );
+        // Picking the metric with the bilingual helper works for English too.
+        assert_eq!(
+            metric_span_any(&pieces, &["DISK ", "硬盘 "], &measure),
+            Some((offset, width))
+        );
+        // Temperature units are muted even on the normal (non-alert) line.
+        for (index, piece) in pieces.iter().enumerate() {
+            let Some(run) = piece.run.as_ref() else {
+                continue;
+            };
+            if run.text == "°C" || run.text == "%" {
+                assert_eq!(run.tone, Tone::Muted, "unit {} must be muted", run.text);
+                let number = pieces[index - 1].run.as_ref().expect("number before unit");
+                assert_eq!(number.tone, Tone::Value);
+            }
+        }
+        // A narrow tier drops the DISK field: no hit span for either language.
+        let narrow = fit(&parts(&full_snapshot()), 350, &measure);
+        assert_eq!(metric_span_any(&narrow, &["DISK ", "硬盘 "], &measure), None);
+    }
+
+    #[test]
+    fn chinese_labels_and_hit_spans_follow_the_language_switch() {
+        let zh = parts_with_lang(&full_snapshot(), true, true, true, LabelLang::Zh);
+        let pieces = fit(&zh, 1000, &measure);
+        let line = line_text(&pieces);
+        assert!(line.contains("CPU 12%"), "got {line}");
+        assert!(line.contains("CPU温度 --°C"), "got {line}");
+        assert!(line.contains("内存 58%"), "got {line}");
+        assert!(line.contains("硬盘 63% 45°C"), "got {line}");
+        assert!(line.contains("显卡 23% 56°C"), "got {line}");
+        assert!(!line.contains("MEM"), "got {line}");
+        assert!(!line.contains("DISK"), "got {line}");
+        assert!(!line.contains("GPU"), "got {line}");
+        let disk_span =
+            metric_span_any(&pieces, &["DISK ", "硬盘 "], &measure).expect("Chinese disk span");
+        let gpu_span =
+            metric_span_any(&pieces, &["GPU ", "显卡 "], &measure).expect("Chinese GPU span");
+        assert_eq!(disk_span.0, start_x_of(&pieces, "硬盘 "));
+        assert_eq!(gpu_span.0, start_x_of(&pieces, "显卡 "));
+        assert_eq!(
+            disk_span.1,
+            measure("硬盘 ")
+                + measure("88")
+                + measure("%")
+                + measure(" ")
+                + measure("88")
+                + measure("°C")
+        );
+        assert_eq!(
+            gpu_span.1,
+            measure("显卡 ")
+                + measure("88")
+                + measure("%")
+                + measure(" ")
+                + measure("88")
+                + measure("°C")
+        );
+        // Per-item switches still recognize the Chinese labels.
+        let mut items = std::collections::BTreeMap::new();
+        items.insert("gpuTemperature".to_owned(), false);
+        items.insert("disk".to_owned(), false);
+        items.insert("memory".to_owned(), false);
+        let filtered = fit(&apply_item_switches(zh.clone(), &items), 1000, &measure);
+        let line = line_text(&filtered);
+        assert!(line.contains("显卡 23%"), "got {line}");
+        assert!(!line.contains("56°C"), "got {line}");
+        assert!(!line.contains("硬盘"), "got {line}");
+        assert!(!line.contains("内存"), "got {line}");
+        assert_eq!(metric_span_any(&filtered, &["DISK ", "硬盘 "], &measure), None);
+        // normalize_label_lang defaults to English and accepts zh.
+        assert_eq!(normalize_label_lang("zh"), "zh");
+        assert_eq!(normalize_label_lang(" ZH "), "zh");
+        assert_eq!(normalize_label_lang("en"), "en");
+        assert_eq!(normalize_label_lang("bogus"), "en");
+        assert_eq!(normalize_label_lang(""), "en");
+        assert_eq!(LabelLang::parse("zh"), LabelLang::Zh);
+        assert_eq!(LabelLang::parse("nonsense"), LabelLang::En);
+        assert_eq!(LabelLang::Zh.cpu(), "CPU ");
+        assert_eq!(LabelLang::Zh.cpu_temp(), "CPU温度 ");
+        assert_eq!(LabelLang::Zh.mem(), "内存 ");
+        assert_eq!(LabelLang::Zh.disk(), "硬盘 ");
+        assert_eq!(LabelLang::Zh.gpu(), "显卡 ");
+        assert_eq!(LabelLang::En.mem(), "MEM ");
+        assert_eq!(LabelLang::En.disk(), "DISK ");
+        assert_eq!(LabelLang::En.gpu(), "GPU ");
+    }
+
+    #[test]
+    fn per_item_labels_mix_languages_and_keep_hit_spans_and_switches() {
+        // v2.9.9 (#5196): MEM in Chinese while GPU/DISK stay English, CPU stays CPU.
+        let mixed = LabelLangs::parse("en", "en", "en", "zh");
+        assert_eq!(mixed.cpu_label(), "CPU ");
+        assert_eq!(mixed.mem_label(), "内存 ");
+        assert_eq!(mixed.disk_label(), "DISK ");
+        assert_eq!(mixed.gpu_label(), "GPU ");
+        let parts = parts_with_label_langs(&full_snapshot(), true, true, true, mixed);
+        let pieces = fit(&parts, 1000, &measure);
+        let line = line_text(&pieces);
+        assert!(line.contains("CPU 12%"), "got {line}");
+        assert!(line.contains("内存 58%"), "got {line}");
+        assert!(line.contains("DISK 63% 45°C"), "got {line}");
+        assert!(line.contains("GPU 23% 56°C"), "got {line}");
+        assert!(!line.contains("MEM"), "got {line}");
+        assert!(!line.contains("硬盘"), "got {line}");
+        assert!(!line.contains("显卡"), "got {line}");
+        assert_eq!(
+            metric_span_any(&pieces, &["DISK ", "硬盘 "], &measure).map(|span| span.0),
+            Some(start_x_of(&pieces, "DISK "))
+        );
+        assert_eq!(
+            metric_span_any(&pieces, &["GPU ", "显卡 "], &measure).map(|span| span.0),
+            Some(start_x_of(&pieces, "GPU "))
+        );
+        // Per-item switches still match the mixed labels.
+        let mut items = std::collections::BTreeMap::new();
+        items.insert("memory".to_owned(), false);
+        items.insert("diskTemperature".to_owned(), false);
+        let filtered = fit(&apply_item_switches(parts.clone(), &items), 1000, &measure);
+        let text = line_text(&filtered);
+        assert!(!text.contains("内存"), "got {text}");
+        assert!(text.contains("DISK 63%"), "got {text}");
+        assert!(!text.contains("45°C"), "got {text}");
+        assert!(text.contains("GPU 23% 56°C"), "got {text}");
+        // Opposite mix: DISK/GPU Chinese, MEM English.
+        let mixed2 = LabelLangs::parse("zh", "zh", "zh", "en");
+        let pieces2 = fit(
+            &parts_with_label_langs(&full_snapshot(), true, true, true, mixed2),
+            1000,
+            &measure,
+        );
+        let line2 = line_text(&pieces2);
+        assert!(line2.contains("MEM 58%"), "got {line2}");
+        assert!(line2.contains("硬盘 63% 45°C"), "got {line2}");
+        assert!(line2.contains("显卡 23% 56°C"), "got {line2}");
+        assert_eq!(
+            metric_span_any(&pieces2, &["DISK ", "硬盘 "], &measure).map(|span| span.0),
+            Some(start_x_of(&pieces2, "硬盘 "))
+        );
+        assert_eq!(LabelLang::Zh.code(), "zh");
+        assert_eq!(LabelLang::En.code(), "en");
+        assert_eq!(LabelLangs::uniform(LabelLang::Zh), LabelLangs::parse("zh", "zh", "zh", "zh"));
+    }
+
+    #[test]
+    fn disk_detail_text_marks_selected_volume_and_missing_readings() {
+        let selected = Volume {
+            mount: "C:\\".to_owned(),
+            name: "Samsung SSD 980 PRO 1TB".to_owned(),
+            total_bytes: 512_000_000_000,
+            free_bytes: 190_000_000_000,
+            used_percent: 62.9,
+            primary: true,
+            temp_c: Some(45),
+        };
+        assert_eq!(
+            disk_detail_text(&selected, true),
+            (
+                "C: Samsung SSD 980 PRO 1TB  [顶栏显示]".to_owned(),
+                "已用 299.9 GB / 476.8 GB    占用 63%    温度 45°C".to_owned()
+            )
+        );
+        assert_eq!(
+            disk_detail_text(&selected, false),
+            (
+                "C: Samsung SSD 980 PRO 1TB".to_owned(),
+                "已用 299.9 GB / 476.8 GB    占用 63%    温度 45°C".to_owned()
+            )
+        );
+        // Unsupported temperature shows --, an unnamed volume falls back to 本地磁盘.
+        let data = Volume {
+            mount: "D:\\".to_owned(),
+            name: "  ".to_owned(),
+            total_bytes: 107_374_182_400,
+            free_bytes: 21_474_836_480,
+            used_percent: 80.0,
+            primary: false,
+            temp_c: None,
+        };
+        assert_eq!(
+            disk_detail_text(&data, false),
+            (
+                "D: 本地磁盘".to_owned(),
+                "已用 80.0 GB / 100.0 GB    占用 80%    温度 --".to_owned()
+            )
+        );
     }
 }

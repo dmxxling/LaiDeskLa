@@ -566,6 +566,48 @@ impl ConfigDocument {
     pub fn set_show_version(&mut self, value: bool) {
         self.set_bool_setting("showVersion", value);
     }
+    /// Top-bar date format (v2.9.9, #5273/#5276): `dot` (default, `12.18`),
+    /// `ymd_dot` (`2026.12.18`), `zh` (`12月18日`), `ymd_zh`
+    /// (`2026年12月18日`), `slash` (`12/18`), `ymd_slash` (`2026/12/18`).
+    /// Missing or unknown values fall back to `dot`.
+    pub fn date_format(&self) -> String {
+        crate::monitor::bar::normalize_date_format(
+            self.value
+                .get("dateFormat")
+                .and_then(Value::as_str)
+                .unwrap_or("dot"),
+        )
+    }
+    pub fn set_date_format(&mut self, value: &str) {
+        let normalized = crate::monitor::bar::normalize_date_format(value);
+        self.set_string_setting("dateFormat", &normalized);
+    }
+    /// Whether the top-bar clock shows seconds (v2.9.9, #5284). Default off;
+    /// missing or non-boolean values stay off.
+    pub fn show_seconds(&self) -> bool {
+        self.bool_setting("showSeconds", false)
+    }
+    pub fn set_show_seconds(&mut self, value: bool) {
+        self.set_bool_setting("showSeconds", value);
+    }
+    /// Selectable date formats in settings order: `(code, label)`.
+    pub const DATE_FORMAT_OPTIONS: [(&'static str, &'static str); 6] = [
+        ("dot", "12.18"),
+        ("ymd_dot", "2026.12.18"),
+        ("zh", "12月18日"),
+        ("ymd_zh", "2026年12月18日"),
+        ("slash", "12/18"),
+        ("ymd_slash", "2026/12/18"),
+    ];
+    /// Whether the top bar shows its search box (v2.9.7, #5142). Default on;
+    /// an old `config.json` without `showSearch` keeps the search box visible.
+    /// When off, the search box width is released to the monitor line.
+    pub fn show_search(&self) -> bool {
+        self.bool_setting("showSearch", true)
+    }
+    pub fn set_show_search(&mut self, value: bool) {
+        self.set_bool_setting("showSearch", value);
+    }
     /// Top-bar text size in DIP. Missing keys fall back to 13 DIP (the v2.9.1
     /// design); out-of-range values stored by hand or by an older build are
     /// clamped so the 28 DIP bar can never be overrun.
@@ -715,6 +757,90 @@ impl ConfigDocument {
         if let Some(object) = self.value.as_object_mut() {
             object.insert("gpuAdapter".into(), json!(normalized));
         }
+    }
+    /// Which volume the single top-bar DISK field follows (v2.9.6).
+    /// `diskDrive` is `auto` (default, system drive first) or a drive letter
+    /// such as `C:` / `D:`; missing or unknown values fall back to `auto`.
+    pub fn disk_drive(&self) -> String {
+        crate::monitor::model::normalize_disk_drive(
+            self.value
+                .get("diskDrive")
+                .and_then(Value::as_str)
+                .unwrap_or("auto"),
+        )
+    }
+    pub fn set_disk_drive(&mut self, value: &str) {
+        let normalized = crate::monitor::model::normalize_disk_drive(value);
+        if let Some(object) = self.value.as_object_mut() {
+            object.insert("diskDrive".into(), json!(normalized));
+        }
+    }
+    /// Monitor label language (v2.9.6): `monitorLabelLang` is `en` (default,
+    /// `CPU `/`MEM `/`DISK `/`GPU `) or `zh` (`CPU `/`内存 `/`硬盘 `/`显卡 `);
+    /// missing or unknown values fall back to `en`.
+    pub fn monitor_label_lang(&self) -> String {
+        crate::monitor::bar::normalize_label_lang(
+            self.value
+                .get("monitorLabelLang")
+                .and_then(Value::as_str)
+                .unwrap_or("en"),
+        )
+    }
+    pub fn set_monitor_label_lang(&mut self, value: &str) {
+        let normalized = crate::monitor::bar::normalize_label_lang(value);
+        if let Some(object) = self.value.as_object_mut() {
+            object.insert("monitorLabelLang".into(), json!(normalized));
+        }
+    }
+    /// v2.9.9 (#5196): per-item label language keys (`en` default / `zh`).
+    /// The top-level key (`cpuLabel`, `memLabel`, `diskLabel`, `gpuLabel`) is
+    /// preferred; a key inside `monitorItems` is also accepted. Missing keys
+    /// inherit the legacy `monitorLabelLang` value so old configs keep their
+    /// look, while each item can now be switched independently.
+    pub fn monitor_item_label_lang(&self, item: &str) -> String {
+        let key = match item {
+            "cpu" => "cpuLabel",
+            "disk" => "diskLabel",
+            "gpu" => "gpuLabel",
+            "mem" | "memory" => "memLabel",
+            _ => return self.monitor_label_lang(),
+        };
+        let raw = self
+            .value
+            .get(key)
+            .and_then(Value::as_str)
+            .or_else(|| {
+                self.value
+                    .get("monitorItems")
+                    .and_then(|items| items.get(key))
+                    .and_then(Value::as_str)
+            });
+        match raw {
+            Some(value) => crate::monitor::bar::normalize_label_lang(value),
+            None => self.monitor_label_lang(),
+        }
+    }
+    pub fn set_monitor_item_label_lang(&mut self, item: &str, value: &str) {
+        let key = match item {
+            "cpu" => "cpuLabel",
+            "disk" => "diskLabel",
+            "gpu" => "gpuLabel",
+            "mem" | "memory" => "memLabel",
+            _ => return,
+        };
+        let normalized = crate::monitor::bar::normalize_label_lang(value);
+        if let Some(object) = self.value.as_object_mut() {
+            object.insert(key.into(), json!(normalized));
+        }
+    }
+    /// Effective per-item label languages used by the top-bar monitor line.
+    pub fn monitor_label_langs(&self) -> crate::monitor::bar::LabelLangs {
+        crate::monitor::bar::LabelLangs::parse(
+            &self.monitor_item_label_lang("cpu"),
+            &self.monitor_item_label_lang("disk"),
+            &self.monitor_item_label_lang("gpu"),
+            &self.monitor_item_label_lang("mem"),
+        )
     }
     pub fn search_scope(&self) -> BTreeMap<String, bool> {
         self.bool_map("searchScope", &["partitions", "desktop", "startMenu"], true)
@@ -1923,6 +2049,173 @@ mod tests {
         assert_eq!(reloaded.gpu_adapter(), "index:1");
         assert_eq!(reloaded.as_value()["gpuAdapter"], json!("index:1"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn disk_drive_defaults_auto_and_persists_normalized_drive_letters() {
+        let fresh = ConfigDocument::from_value(json!({}));
+        assert_eq!(fresh.disk_drive(), "auto");
+        let unknown = ConfigDocument::from_value(json!({ "diskDrive": "nonsense" }));
+        assert_eq!(unknown.disk_drive(), "auto");
+        let dir = temporary_config_dir("disk-drive");
+        let path = dir.join("config.json");
+        std::fs::write(&path, br#"{"diskDrive":"d:\\"}"#).unwrap();
+        let mut document = ConfigDocument::load_from_path(path.clone());
+        assert_eq!(document.disk_drive(), "D:");
+        document.set_disk_drive("c:");
+        document.save().unwrap();
+        let reloaded = ConfigDocument::load_from_path(path);
+        assert_eq!(reloaded.disk_drive(), "C:");
+        assert_eq!(reloaded.as_value()["diskDrive"], json!("C:"));
+        document.set_disk_drive("bogus");
+        assert_eq!(document.disk_drive(), "auto");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn monitor_label_lang_defaults_en_and_persists_zh() {
+        let fresh = ConfigDocument::from_value(json!({}));
+        assert_eq!(fresh.monitor_label_lang(), "en");
+        let unknown = ConfigDocument::from_value(json!({ "monitorLabelLang": "fr" }));
+        assert_eq!(unknown.monitor_label_lang(), "en");
+        let dir = temporary_config_dir("label-lang");
+        let path = dir.join("config.json");
+        std::fs::write(&path, br#"{"monitorLabelLang":"ZH"}"#).unwrap();
+        let mut document = ConfigDocument::load_from_path(path.clone());
+        assert_eq!(document.monitor_label_lang(), "zh");
+        document.set_monitor_label_lang("en");
+        document.save().unwrap();
+        let reloaded = ConfigDocument::load_from_path(path);
+        assert_eq!(reloaded.monitor_label_lang(), "en");
+        assert_eq!(reloaded.as_value()["monitorLabelLang"], json!("en"));
+        document.set_monitor_label_lang("中文");
+        assert_eq!(document.monitor_label_lang(), "en");
+        document.set_monitor_label_lang("zh");
+        assert_eq!(document.monitor_label_lang(), "zh");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn per_item_label_langs_inherit_legacy_and_persist_independently() {
+        // Legacy monitorLabelLang is the default for every item.
+        let legacy_zh = ConfigDocument::from_value(json!({ "monitorLabelLang": "zh" }));
+        assert_eq!(legacy_zh.monitor_item_label_lang("cpu"), "zh");
+        assert_eq!(legacy_zh.monitor_item_label_lang("disk"), "zh");
+        assert_eq!(legacy_zh.monitor_item_label_lang("gpu"), "zh");
+        assert_eq!(legacy_zh.monitor_item_label_lang("mem"), "zh");
+        assert_eq!(
+            legacy_zh.monitor_label_langs(),
+            crate::monitor::bar::LabelLangs::uniform(crate::monitor::bar::LabelLang::Zh)
+        );
+        // One item overriding to English leaves the other three on the legacy zh.
+        let mixed = ConfigDocument::from_value(json!({
+            "monitorLabelLang": "zh",
+            "gpuLabel": "en"
+        }));
+        assert_eq!(mixed.monitor_item_label_lang("gpu"), "en");
+        assert_eq!(mixed.monitor_item_label_lang("mem"), "zh");
+        // Nested monitorItems keys are accepted too.
+        let nested = ConfigDocument::from_value(json!({
+            "monitorItems": { "memLabel": "zh", "cpuLabel": "en" }
+        }));
+        assert_eq!(nested.monitor_item_label_lang("mem"), "zh");
+        assert_eq!(nested.monitor_item_label_lang("cpu"), "en");
+        assert_eq!(nested.monitor_item_label_lang("disk"), "en");
+        // Invalid values normalize to English, missing keys default to en.
+        let fresh = ConfigDocument::from_value(json!({}));
+        assert_eq!(fresh.monitor_item_label_lang("gpu"), "en");
+        let bogus = ConfigDocument::from_value(json!({ "gpuLabel": "fr" }));
+        assert_eq!(bogus.monitor_item_label_lang("gpu"), "en");
+        // Independently saved keys survive save + reload.
+        let dir = temporary_config_dir("item-labels");
+        let path = dir.join("config.json");
+        std::fs::write(&path, br#"{"monitorLabelLang":"en"}"#).unwrap();
+        let mut document = ConfigDocument::load_from_path(path.clone());
+        document.set_monitor_item_label_lang("mem", "zh");
+        document.set_monitor_item_label_lang("gpu", "en");
+        document.set_monitor_item_label_lang("disk", "ZH");
+        document.set_monitor_item_label_lang("cpu", "zh");
+        document.save().unwrap();
+        let reloaded = ConfigDocument::load_from_path(path);
+        assert_eq!(reloaded.monitor_item_label_lang("mem"), "zh");
+        assert_eq!(reloaded.monitor_item_label_lang("gpu"), "en");
+        assert_eq!(reloaded.monitor_item_label_lang("disk"), "zh");
+        assert_eq!(reloaded.monitor_item_label_lang("cpu"), "zh");
+        assert_eq!(reloaded.as_value()["memLabel"], json!("zh"));
+        assert_eq!(reloaded.as_value()["gpuLabel"], json!("en"));
+        assert_eq!(reloaded.as_value()["diskLabel"], json!("zh"));
+        assert_eq!(reloaded.as_value()["cpuLabel"], json!("zh"));
+        assert_eq!(reloaded.monitor_label_lang(), "en");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn date_format_and_show_seconds_default_and_persist_all_values() {
+        let fresh = ConfigDocument::from_value(json!({}));
+        assert_eq!(fresh.date_format(), "dot");
+        assert!(!fresh.show_seconds());
+        let unknown = ConfigDocument::from_value(json!({"dateFormat":"yyyy-mm-dd","showSeconds":"yes"}));
+        assert_eq!(unknown.date_format(), "dot");
+        assert!(!unknown.show_seconds());
+        let dir = temporary_config_dir("date-format");
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            br#"{"dateFormat":"YMD_SLASH","showSeconds":true}"#,
+        )
+        .unwrap();
+        let mut document = ConfigDocument::load_from_path(path.clone());
+        assert_eq!(document.date_format(), "ymd_slash");
+        assert!(document.show_seconds());
+        for (code, _) in ConfigDocument::DATE_FORMAT_OPTIONS {
+            document.set_date_format(code);
+            assert_eq!(document.date_format(), code);
+            document.save().unwrap();
+            let reloaded = ConfigDocument::load_from_path(path.clone());
+            assert_eq!(reloaded.date_format(), code);
+            assert_eq!(reloaded.as_value()["dateFormat"], json!(code));
+        }
+        document.set_date_format("nonsense");
+        assert_eq!(document.date_format(), "dot");
+        document.set_show_seconds(false);
+        document.save().unwrap();
+        let reloaded = ConfigDocument::load_from_path(path);
+        assert!(!reloaded.show_seconds());
+        assert_eq!(reloaded.as_value()["showSeconds"], json!(false));
+        assert_eq!(ConfigDocument::DATE_FORMAT_OPTIONS.len(), 6);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn show_search_defaults_true_and_persists_false_across_save_reload() {
+        // v2.9.7 (#5142): top-bar search box switch, default visible.
+        let fresh = ConfigDocument::from_value(json!({}));
+        assert!(fresh.show_search());
+        let non_bool = ConfigDocument::from_value(json!({ "showSearch": "no" }));
+        assert!(non_bool.show_search());
+        let dir = temporary_config_dir("show-search");
+        let path = dir.join("config.json");
+        std::fs::write(&path, br#"{"showSearch":false,"futureOption":7}"#).unwrap();
+        let mut document = ConfigDocument::load_from_path(path.clone());
+        assert!(!document.show_search());
+        document.set_show_search(true);
+        assert!(document.show_search());
+        document.save().unwrap();
+        let reloaded = ConfigDocument::load_from_path(path.clone());
+        assert!(reloaded.show_search());
+        assert_eq!(reloaded.as_value()["showSearch"], json!(true));
+        assert_eq!(reloaded.as_value()["futureOption"], json!(7));
+        reloaded_set_false_and_check_saved(path);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn reloaded_set_false_and_check_saved(path: std::path::PathBuf) {
+        let mut document = ConfigDocument::load_from_path(path.clone());
+        document.set_show_search(false);
+        document.save().unwrap();
+        let reloaded = ConfigDocument::load_from_path(path);
+        assert!(!reloaded.show_search());
+        assert_eq!(reloaded.as_value()["showSearch"], json!(false));
     }
 
     #[test]

@@ -100,10 +100,15 @@ pub struct GpuDetail {
 pub struct Volume {
     /// Mount point such as `C:\`.
     pub mount: String,
+    /// Friendly name (v2.9.6): the physical disk vendor/product model from
+    /// `IOCTL_STORAGE_QUERY_PROPERTY` (`StorageDeviceProperty`), else the
+    /// volume label; empty when neither is available.
+    pub name: String,
     pub total_bytes: u64,
     pub free_bytes: u64,
     pub used_percent: f64,
-    /// System drive (or the first fixed disk): the one the bar shows.
+    /// System drive (or the first fixed disk) by default; the volume selected
+    /// by the `diskDrive` preference after [`apply_disk_preference`].
     pub primary: bool,
     pub temp_c: Option<i32>,
 }
@@ -142,6 +147,54 @@ pub struct DiskTemp {
     pub note: String,
 }
 
+/// Normalize `diskDrive`: `"auto"` (default) or a drive letter such as `"C:"`.
+/// Accepts `"c:"`, `"C:\\"` and `"C:/"`; anything else falls back to `"auto"`.
+pub fn normalize_disk_drive(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return "auto".to_owned();
+    }
+    let cleaned = trimmed.trim_end_matches(['\\', '/']);
+    let bytes = cleaned.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return format!("{}:", (bytes[0] as char).to_ascii_uppercase());
+    }
+    "auto".to_owned()
+}
+
+/// Drive letter of a volume mount point (`C:\\` → `C:`), or `None` when the
+/// mount is not a local drive letter (e.g. a UNC share).
+pub fn mount_drive(mount: &str) -> Option<String> {
+    let cleaned = mount.trim_end_matches(['\\', '/']);
+    let bytes = cleaned.as_bytes();
+    (bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        .then(|| format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
+}
+
+/// Apply the `diskDrive` preference to a frame's volumes (v2.9.6): a matching
+/// drive letter becomes the single primary disk; `auto` or a drive that is not
+/// present keeps the system-drive/first-volume primary chosen by the collector,
+/// falling back to the first volume.
+pub fn apply_disk_preference(disks: &mut [Volume], preference: &str) {
+    if disks.is_empty() {
+        return;
+    }
+    let normalized = normalize_disk_drive(preference);
+    let explicit = if normalized == "auto" {
+        None
+    } else {
+        disks
+            .iter()
+            .position(|disk| mount_drive(&disk.mount).as_deref() == Some(normalized.as_str()))
+    };
+    let target = explicit
+        .or_else(|| disks.iter().position(|disk| disk.primary))
+        .unwrap_or(0);
+    for (index, disk) in disks.iter_mut().enumerate() {
+        disk.primary = index == target;
+    }
+}
+
 impl Snapshot {
     /// The volume the single line shows: system drive first, else the first volume.
     pub fn primary_disk(&self) -> Option<&Volume> {
@@ -159,6 +212,7 @@ mod tests {
     fn volume(mount: &str, primary: bool) -> Volume {
         Volume {
             mount: mount.to_owned(),
+            name: String::new(),
             total_bytes: 100,
             free_bytes: 40,
             used_percent: 60.0,
@@ -190,5 +244,65 @@ mod tests {
             Some("D:\\")
         );
         assert!(Snapshot::default().primary_disk().is_none());
+    }
+
+    #[test]
+    fn disk_drive_normalization_accepts_letters_and_falls_back_to_auto() {
+        assert_eq!(super::normalize_disk_drive("auto"), "auto");
+        assert_eq!(super::normalize_disk_drive(" AUTO "), "auto");
+        assert_eq!(super::normalize_disk_drive(""), "auto");
+        assert_eq!(super::normalize_disk_drive("c:"), "C:");
+        assert_eq!(super::normalize_disk_drive("d:\\"), "D:");
+        assert_eq!(super::normalize_disk_drive("E:/"), "E:");
+        assert_eq!(super::normalize_disk_drive("C"), "auto");
+        assert_eq!(super::normalize_disk_drive("CD:"), "auto");
+        assert_eq!(super::normalize_disk_drive("nonsense"), "auto");
+        assert_eq!(super::mount_drive("C:\\"), Some("C:".to_owned()));
+        assert_eq!(super::mount_drive("d:"), Some("D:".to_owned()));
+        assert_eq!(super::mount_drive("\\\\server\\share\\"), None);
+    }
+
+    #[test]
+    fn disk_preference_selects_one_primary_and_falls_back_when_missing() {
+        let disks = vec![
+            volume("C:\\", true),
+            volume("D:\\", false),
+            volume("E:\\", false),
+        ];
+        let mut selected = disks.clone();
+        super::apply_disk_preference(&mut selected, "D:");
+        assert_eq!(
+            selected.iter().filter(|disk| disk.primary).count(),
+            1,
+            "exactly one primary"
+        );
+        assert_eq!(
+            selected.iter().position(|disk| disk.primary),
+            Some(1)
+        );
+        let snapshot = Snapshot {
+            disks: selected,
+            ..Default::default()
+        };
+        assert_eq!(
+            snapshot.primary_disk().map(|disk| disk.mount.as_str()),
+            Some("D:\\")
+        );
+        // auto keeps the system-drive default.
+        let mut auto = disks.clone();
+        super::apply_disk_preference(&mut auto, "auto");
+        assert_eq!(auto.iter().position(|disk| disk.primary), Some(0));
+        // A drive that is not present falls back to auto (system drive here).
+        let mut missing = disks.clone();
+        super::apply_disk_preference(&mut missing, "Z:");
+        assert_eq!(missing.iter().position(|disk| disk.primary), Some(0));
+        // auto with no pre-marked primary falls back to the first volume.
+        let mut unmarked = vec![volume("D:\\", false), volume("E:\\", false)];
+        super::apply_disk_preference(&mut unmarked, "auto");
+        assert_eq!(unmarked.iter().position(|disk| disk.primary), Some(0));
+        // Empty list stays empty.
+        let mut none: Vec<Volume> = Vec::new();
+        super::apply_disk_preference(&mut none, "C:");
+        assert!(none.is_empty());
     }
 }

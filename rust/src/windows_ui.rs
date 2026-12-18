@@ -43,7 +43,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW,
     Ellipse, EndPaint, FillRect, GetDC, GetSysColor, GetTextExtentPoint32W, InvalidateRect,
-    Polygon, ReleaseDC, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+    Polygon, ReleaseDC, RoundRect, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
     CLEARTYPE_QUALITY, COLOR_DESKTOP, DEFAULT_CHARSET, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
     DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, PAINTSTRUCT, TRANSPARENT,
 };
@@ -236,6 +236,7 @@ const CLASS_SEARCH: &str = "LaiDeskLaRustSearchV26";
 const CLASS_OVERFLOW: &str = "LaiDeskLaRustOverflowV27";
 const CLASS_TRAFFIC: &str = "LaiDeskLaRustTrafficV294";
 const CLASS_GPU: &str = "LaiDeskLaRustGpuV294";
+const CLASS_DISK: &str = "LaiDeskLaRustDiskV296";
 const GLOBAL_SEARCH_HOTKEY_ID: i32 = 0x7f26;
 const SEARCH_EDIT_ID: usize = 3001;
 const SEARCH_LIST_ID: usize = 3002;
@@ -253,11 +254,19 @@ const EM_SETSEL: u32 = 0x00b1;
 // v2.9.3: the separate shortcut-review button was removed from the top bar;
 // its action now lives in the shared tray/left-label right-click menu.
 const BAR_BTN_X: i32 = 95;
-const BAR_BTN_W: i32 = 76;
-const BAR_BTN_STEP: i32 = 78;
+// v2.9.9 (#5240/#5249/#5257): each partition button now carries a 15 DIP
+// vector number badge (2/3/4/5) before its title, so the button is wide enough
+// for the badge + 4 CJK glyphs at the 16 DIP maximum top-bar font.
+const BAR_BTN_W: i32 = 94;
+const BAR_BTN_STEP: i32 = 96;
 const BAR_SEARCH_W: i32 = 210;
-// 82 DIP fit the bitmap font; real 13 DIP text + lock needs ~90.
-const BAR_WORK_W: i32 = 90;
+// Work-partition button (block 5) carries the same 15 DIP badge; 112 DIP
+// fits badge + 4 CJK glyphs + the lock glyph at the 16 DIP maximum font.
+const BAR_WORK_W: i32 = 112;
+/// Left padding, badge size and badge-to-title gap (DIP) inside a top-bar button.
+const BAR_BADGE_LEFT_DIP: i32 = 5;
+const BAR_BADGE_SIZE_DIP: i32 = 15;
+const BAR_BADGE_GAP_DIP: i32 = 4; 
 // Monitor line: fixed slots centred horizontally inside the empty middle band,
 // which starts 8 DIP right of the last partition button (block 4) and ends 8
 // DIP before the version slot (which sits left of the search box). The band
@@ -271,19 +280,100 @@ const BAR_PARTITIONS_RIGHT_DIP: i32 = BAR_BTN_X + 2 * BAR_BTN_STEP + BAR_BTN_W;
 fn bar_dip_width(screen_width: i32, dpi: u32) -> i32 {
     screen_width * 96 / dpi as i32
 }
-fn bar_clock_x(screen_width: i32, dpi: u32, font_base: i32, twelve_hour: bool) -> i32 {
-    bar_dip_width(screen_width, dpi) - 12 - monitor_bar::topbar_clock_width(font_base, twelve_hour)
+fn bar_clock_x(
+    screen_width: i32,
+    dpi: u32,
+    font_base: i32,
+    twelve_hour: bool,
+    date_format: monitor_bar::DateFormat,
+    show_seconds: bool,
+) -> i32 {
+    bar_dip_width(screen_width, dpi)
+        - 12
+        - monitor_bar::topbar_clock_width(font_base, twelve_hour, date_format, show_seconds)
 }
-fn bar_work_x(screen_width: i32, dpi: u32, font_base: i32, twelve_hour: bool) -> i32 {
-    bar_clock_x(screen_width, dpi, font_base, twelve_hour) - 8 - BAR_WORK_W
+fn bar_work_x(
+    screen_width: i32,
+    dpi: u32,
+    font_base: i32,
+    twelve_hour: bool,
+    date_format: monitor_bar::DateFormat,
+    show_seconds: bool,
+) -> i32 {
+    bar_clock_x(screen_width, dpi, font_base, twelve_hour, date_format, show_seconds) - 8
+        - BAR_WORK_W
 }
-fn bar_search_x(screen_width: i32, dpi: u32, font_base: i32, twelve_hour: bool) -> i32 {
-    bar_work_x(screen_width, dpi, font_base, twelve_hour) - 8 - BAR_SEARCH_W
+fn bar_search_x(
+    screen_width: i32,
+    dpi: u32,
+    font_base: i32,
+    twelve_hour: bool,
+    date_format: monitor_bar::DateFormat,
+    show_seconds: bool,
+) -> i32 {
+    bar_work_x(screen_width, dpi, font_base, twelve_hour, date_format, show_seconds) - 8
+        - BAR_SEARCH_W
+}
+/// Right edge (DIP) of the right-cluster slot that sits left of the version
+/// label: the search box when it is shown, otherwise the work-partition button
+/// (v2.9.7 `showSearch = false` hides the search box and shifts the version
+/// label, so its 218 DIP band joins the monitor line).
+fn bar_cluster_anchor(
+    screen_width: i32,
+    dpi: u32,
+    font_base: i32,
+    twelve_hour: bool,
+    date_format: monitor_bar::DateFormat,
+    show_seconds: bool,
+    show_search: bool,
+) -> i32 {
+    if show_search {
+        bar_search_x(screen_width, dpi, font_base, twelve_hour, date_format, show_seconds)
+    } else {
+        bar_work_x(screen_width, dpi, font_base, twelve_hour, date_format, show_seconds)
+    }
+}
+/// Left edge (DIP) of the font-scaled version label slot.
+fn bar_version_x(
+    screen_width: i32,
+    dpi: u32,
+    font_base: i32,
+    twelve_hour: bool,
+    date_format: monitor_bar::DateFormat,
+    show_seconds: bool,
+    show_search: bool,
+) -> i32 {
+    bar_cluster_anchor(
+        screen_width,
+        dpi,
+        font_base,
+        twelve_hour,
+        date_format,
+        show_seconds,
+        show_search,
+    ) - monitor_bar::topbar_version_slot(font_base)
 }
 /// Right edge of the monitor line: the version label keeps its font-scaled slot.
-fn bar_monitor_right(screen_width: i32, dpi: u32, font_base: i32, twelve_hour: bool) -> i32 {
-    bar_search_x(screen_width, dpi, font_base, twelve_hour)
-        - monitor_bar::topbar_version_slot(font_base)
+/// With the search box hidden the monitor band extends right up to the version
+/// slot (which itself slides next to the work button), freeing `BAR_SEARCH_W`.
+fn bar_monitor_right(
+    screen_width: i32,
+    dpi: u32,
+    font_base: i32,
+    twelve_hour: bool,
+    date_format: monitor_bar::DateFormat,
+    show_seconds: bool,
+    show_search: bool,
+) -> i32 {
+    bar_cluster_anchor(
+        screen_width,
+        dpi,
+        font_base,
+        twelve_hour,
+        date_format,
+        show_seconds,
+        show_search,
+    ) - monitor_bar::topbar_version_slot(font_base)
         - BAR_MONITOR_GAP_DIP
 }
 /// Left limit of the monitor line: 8 DIP right of the last partition button
@@ -291,13 +381,23 @@ fn bar_monitor_right(screen_width: i32, dpi: u32, font_base: i32, twelve_hour: b
 fn bar_monitor_left(_screen_width: i32, _dpi: u32, _font_base: i32) -> i32 {
     BAR_PARTITIONS_RIGHT_DIP + BAR_MONITOR_GAP_DIP
 }
-fn bar_block_at(x: i32, screen_width: i32, dpi: u32, font_base: i32, twelve_hour: bool) -> u8 {
-    if x >= scale(bar_work_x(screen_width, dpi, font_base, twelve_hour), dpi)
-        && x < scale(
-            bar_work_x(screen_width, dpi, font_base, twelve_hour) + BAR_WORK_W,
-            dpi,
-        )
-    {
+fn bar_block_at(
+    x: i32,
+    screen_width: i32,
+    dpi: u32,
+    font_base: i32,
+    twelve_hour: bool,
+    date_format: monitor_bar::DateFormat,
+    show_seconds: bool,
+) -> u8 {
+    if x >= scale(
+        bar_work_x(screen_width, dpi, font_base, twelve_hour, date_format, show_seconds),
+        dpi,
+    ) && x < scale(
+        bar_work_x(screen_width, dpi, font_base, twelve_hour, date_format, show_seconds)
+            + BAR_WORK_W,
+        dpi,
+    ) {
         return 5;
     }
     if x >= scale(BAR_BTN_X, dpi) && x < scale(BAR_BTN_X + 3 * BAR_BTN_STEP, dpi) {
@@ -391,6 +491,8 @@ struct AppState {
     traffic_popup_hwnd: HWND,
     /// GPU details popup (left click on the top-bar GPU field, v2.9.4).
     gpu_popup_hwnd: HWND,
+    /// Disk details popup (left click on the top-bar DISK/硬盘 field, v2.9.6).
+    disk_popup_hwnd: HWND,
     settings_hwnd: HWND,
     /// Background sampling thread; `None` when the monitor line is switched off.
     monitor: Option<laideskla::monitor::MonitorThread>,
@@ -613,6 +715,7 @@ pub fn run(
             overflow_items: Vec::new(),
             traffic_popup_hwnd: null_mut(),
             gpu_popup_hwnd: null_mut(),
+            disk_popup_hwnd: null_mut(),
             settings_hwnd: null_mut(),
             monitor: None,
             tray_registered: false,
@@ -873,6 +976,7 @@ unsafe fn message_loop(startup_origin: Instant) -> Result<(), String> {
     register_class(instance, CLASS_OVERFLOW, Some(overflow_popup_proc))?;
     register_class(instance, CLASS_TRAFFIC, Some(traffic_popup_proc))?;
     register_class(instance, CLASS_GPU, Some(gpu_popup_proc))?;
+    register_class(instance, CLASS_DISK, Some(disk_popup_proc))?;
     let bar = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
         wide(CLASS_BAR).as_ptr(),
@@ -925,13 +1029,16 @@ unsafe fn message_loop(startup_origin: Instant) -> Result<(), String> {
     }
     log_error("stage: watcher done");
     startup_log(startup_origin, "directory watcher started");
-    let (dpi, screen_width, font_base, twelve_hour) = {
+    let (dpi, screen_width, font_base, twelve_hour, date_format, show_seconds, show_search) = {
         let s = state().lock().unwrap();
         (
             s.dpi,
             s.screen_width,
             s.config.topbar_font_size(),
             s.config.clock_format() == "12h",
+            monitor_bar::DateFormat::parse(&s.config.date_format()),
+            s.config.show_seconds(),
+            s.config.show_search(),
         )
     };
     let bar_fonts = monitor_bar::topbar_fonts(font_base);
@@ -939,8 +1046,18 @@ unsafe fn message_loop(startup_origin: Instant) -> Result<(), String> {
         0,
         wide("EDIT").as_ptr(),
         wide("").as_ptr(),
-        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
-        scale(bar_search_x(screen_width, dpi, font_base, twelve_hour), dpi),
+        WS_CHILD | if show_search { WS_VISIBLE } else { 0 } | ES_AUTOHSCROLL as u32,
+        scale(
+            bar_search_x(
+                screen_width,
+                dpi,
+                font_base,
+                twelve_hour,
+                date_format,
+                show_seconds,
+            ),
+            dpi,
+        ),
         scale(2, dpi),
         scale(BAR_SEARCH_W, dpi),
         scale(22, dpi),
@@ -1008,7 +1125,8 @@ unsafe fn message_loop(startup_origin: Instant) -> Result<(), String> {
     ShowWindow(bar, if show_bar { SW_SHOW } else { SW_HIDE });
     InvalidateRect(bar, null(), 1);
     if !edit.is_null() {
-        ShowWindow(edit, SW_SHOW);
+        let show_search = state().lock().unwrap().config.show_search();
+        ShowWindow(edit, if show_search { SW_SHOW } else { SW_HIDE });
         InvalidateRect(edit, null(), 1);
     }
     // Force the first paint now so the bar (and visible boxes) appear before
@@ -1573,11 +1691,14 @@ unsafe fn reconfigure_primary_geometry(
         );
     }
     let edit = state().lock().unwrap().search_hwnd;
-    let (font_base, twelve_hour) = {
+    let (font_base, twelve_hour, date_format, show_seconds, show_search) = {
         let s = state().lock().unwrap();
         (
             s.config.topbar_font_size(),
             s.config.clock_format() == "12h",
+            monitor_bar::DateFormat::parse(&s.config.date_format()),
+            s.config.show_seconds(),
+            s.config.show_search(),
         )
     };
     let bar_fonts = monitor_bar::topbar_fonts(font_base);
@@ -1585,7 +1706,17 @@ unsafe fn reconfigure_primary_geometry(
         SetWindowPos(
             edit,
             null_mut(),
-            scale(bar_search_x(width, dpi, font_base, twelve_hour), dpi),
+            scale(
+                bar_search_x(
+                    width,
+                    dpi,
+                    font_base,
+                    twelve_hour,
+                    date_format,
+                    show_seconds,
+                ),
+                dpi,
+            ),
             scale(2, dpi),
             scale(BAR_SEARCH_W, dpi),
             scale(22, dpi),
@@ -1600,6 +1731,9 @@ unsafe fn reconfigure_primary_geometry(
         let left = scale(24, dpi) as isize;
         let right = scale(6, dpi) as isize;
         SendMessageW(edit, 0x00d3, 0x0001 | 0x0002, left | (right << 16));
+        // v2.9.7: `showSearch = false` hides the search box; the bar paint then
+        // lets the monitor line use its width.
+        ShowWindow(edit, if show_search { SW_SHOW } else { SW_HIDE });
         InvalidateRect(edit, null(), 0);
     }
     refresh_all();
@@ -2287,11 +2421,15 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let x = (lp as u32 & 0xffff) as i16 as i32;
             // v2.9.4: a left click on the traffic readout opens the detailed
             // traffic popup, a left click on the GPU field opens the GPU details
-            // popup; every other click goes to the partition buttons.
+            // popup; v2.9.6 adds the disk details popup on the DISK/硬盘 field.
+            // Every other click goes to the partition buttons.
             if open_traffic_from_bar(hwnd, x) {
                 return 0;
             }
             if open_gpu_from_bar(hwnd, x) {
+                return 0;
+            }
+            if open_disk_from_bar(hwnd, x) {
                 return 0;
             }
             // v2.9.3: no separate shortcut-review button on the bar; every
@@ -2313,11 +2451,15 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     s.config.watchdog_enabled(),
                 )
             };
-            let (font_base, twelve_hour) = {
+            let (font_base, twelve_hour, date_format, show_seconds, langs, show_search) = {
                 let s = state().lock().unwrap();
                 (
                     s.config.topbar_font_size(),
                     s.config.clock_format() == "12h",
+                    monitor_bar::DateFormat::parse(&s.config.date_format()),
+                    s.config.show_seconds(),
+                    s.config.monitor_label_langs(),
+                    s.config.show_search(),
                 )
             };
             // Monitor right-click hit span follows the centred readout, not
@@ -2331,6 +2473,10 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     &items,
                     monitor_bar::topbar_fonts(font_base),
                     twelve_hour,
+                    date_format,
+                    show_seconds,
+                    langs,
+                    show_search,
                 )
             } else {
                 None
@@ -2406,20 +2552,27 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         // The sampler only says "a new snapshot is ready"; the paint reads it.
         WM_MONITOR_UPDATE => {
-            let (popup, gpu_popup) = {
+            let (popup, gpu_popup, disk_popup) = {
                 let s = state().lock().unwrap();
                 if s.shutting_down {
                     return 0;
                 }
-                (s.traffic_popup_hwnd, s.gpu_popup_hwnd)
+                (
+                    s.traffic_popup_hwnd,
+                    s.gpu_popup_hwnd,
+                    s.disk_popup_hwnd,
+                )
             };
             InvalidateRect(hwnd, null(), 0);
-            // Open detailed-traffic / GPU details popups repaint live every second.
+            // Open detailed-traffic / GPU / disk details popups repaint live every second.
             if !popup.is_null() && IsWindow(popup) != 0 {
                 InvalidateRect(popup, null(), 0);
             }
             if !gpu_popup.is_null() && IsWindow(gpu_popup) != 0 {
                 InvalidateRect(gpu_popup, null(), 0);
+            }
+            if !disk_popup.is_null() && IsWindow(disk_popup) != 0 {
+                InvalidateRect(disk_popup, null(), 0);
             }
             0
         }
@@ -2495,6 +2648,7 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 search_popup,
                 traffic_popup,
                 gpu_popup,
+                disk_popup,
             ) = {
                 let mut s = state().lock().unwrap();
                 s.shutting_down = true;
@@ -2509,6 +2663,8 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 s.traffic_popup_hwnd = null_mut();
                 let gpu_popup = s.gpu_popup_hwnd;
                 s.gpu_popup_hwnd = null_mut();
+                let disk_popup = s.disk_popup_hwnd;
+                s.disk_popup_hwnd = null_mut();
                 let watcher = s.watcher.take();
                 let session_notifications = s.session_notifications;
                 s.session_notifications = false;
@@ -2528,6 +2684,7 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     search_popup,
                     traffic_popup,
                     gpu_popup,
+                    disk_popup,
                 )
             };
             // Joins the sampling thread: PDH query and nvmlShutdown before process exit.
@@ -2551,6 +2708,9 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             if !gpu_popup.is_null() {
                 DestroyWindow(gpu_popup);
+            }
+            if !disk_popup.is_null() {
+                DestroyWindow(disk_popup);
             }
             for child in children {
                 if !child.is_null() {
@@ -4118,6 +4278,7 @@ unsafe fn paint_topbar(hwnd: HWND) {
             s.boxes.get(block).map(|b| !b.fence.hidden).unwrap_or(false),
             s.dpi,
             fonts.bar,
+            Some(*block),
         );
     }
     // Monitor line: fixed slots anchored right of the partition buttons, same 28 DIP row.
@@ -4131,22 +4292,46 @@ unsafe fn paint_topbar(hwnd: HWND) {
         &monitor_items,
         fonts,
         s.config.clock_format() == "12h",
+        monitor_bar::DateFormat::parse(&s.config.date_format()),
+        s.config.show_seconds(),
+        s.config.monitor_label_langs(),
+        s.config.show_search(),
     );
     // right cluster: version, search (EDIT child), work, date/time
     // Version: muted small font, right-aligned 8 DIP before the search box
-    // (C# Margin 0,0,8,0); the slot scales with the bar font.
+    // (C# Margin 0,0,8,0); with the search box hidden (v2.9.7) it slides right
+    // next to the work button and the monitor line reclaims the free width.
     let twelve_hour = s.config.clock_format() == "12h";
-    let search_x = bar_search_x(s.screen_width, s.dpi, fonts.bar, twelve_hour);
+    let date_format = monitor_bar::DateFormat::parse(&s.config.date_format());
+    let show_seconds = s.config.show_seconds();
+    let show_search = s.config.show_search();
+    let cluster_x = bar_cluster_anchor(
+        s.screen_width,
+        s.dpi,
+        fonts.bar,
+        twelve_hour,
+        date_format,
+        show_seconds,
+        show_search,
+    );
     if s.config.show_version() {
         text(
             dc,
             RECT {
                 left: scale(
-                    search_x - monitor_bar::topbar_version_slot(fonts.bar),
+                    bar_version_x(
+                        s.screen_width,
+                        s.dpi,
+                        fonts.bar,
+                        twelve_hour,
+                        date_format,
+                        show_seconds,
+                        show_search,
+                    ),
                     s.dpi,
                 ),
                 top: 0,
-                right: scale(search_x - 8, s.dpi),
+                right: scale(cluster_x - 8, s.dpi),
                 bottom: s.bar_height,
             },
             VERSION_LABEL,
@@ -4170,7 +4355,14 @@ unsafe fn paint_topbar(hwnd: HWND) {
     draw_button(
         dc,
         scale(
-            bar_work_x(s.screen_width, s.dpi, fonts.bar, twelve_hour),
+            bar_work_x(
+                s.screen_width,
+                s.dpi,
+                fonts.bar,
+                twelve_hour,
+                date_format,
+                show_seconds,
+            ),
             s.dpi,
         ),
         scale(3, s.dpi),
@@ -4180,6 +4372,7 @@ unsafe fn paint_topbar(hwnd: HWND) {
         b5.map(|b| !b.fence.hidden).unwrap_or(false),
         s.dpi,
         fonts.bar,
+        Some(5),
     );
     // Clock/date: fixed sub-slots (2-digit right-aligned numbers, fixed units)
     // right-aligned to the 12 DIP right margin inside a font-scaled slot.
@@ -4194,7 +4387,12 @@ unsafe fn paint_topbar(hwnd: HWND) {
         let clock_right = s.screen_width - scale(12, s.dpi);
         let clock_slot_left = clock_right
             - scale(
-                monitor_bar::topbar_clock_width(fonts.bar, twelve_hour),
+                monitor_bar::topbar_clock_width(
+                    fonts.bar,
+                    twelve_hour,
+                    date_format,
+                    show_seconds,
+                ),
                 s.dpi,
             );
         let total = monitor_bar::pieces_width(&clock_pieces, &clock_measure);
@@ -4255,10 +4453,14 @@ struct MonitorLine {
     total_px: i32,
     /// Width of the leading traffic pieces (↑/↓ rates); 0 when hidden.
     traffic_px: i32,
-    /// Hit span of the `GPU …% …C` field relative to `start_px`:
-    /// `gpu_px = gpu_offset_px..gpu_offset_px + gpu_width_px`; `None` when the
-    /// GPU field is switched off or dropped by the width tier.
+    /// Hit span of the `GPU …% …°C` / `显卡 …% …°C` field relative to
+    /// `start_px`: `gpu_px = gpu_offset_px..gpu_offset_px + gpu_width_px`;
+    /// `None` when the GPU field is switched off or dropped by the width tier.
     gpu_px: Option<(i32, i32)>,
+    /// Hit span of the `DISK …% …°C` / `硬盘 …% …°C` field relative to
+    /// `start_px` (v2.9.6); `None` when the disk field is switched off or
+    /// dropped by the width tier.
+    disk_px: Option<(i32, i32)>,
 }
 
 /// Lay out the monitor readout: fit the widest tier into the band between the
@@ -4270,6 +4472,7 @@ struct MonitorLine {
 /// values: changing values only repaints digits and labels/neighbouring fields
 /// never move. All widths are measured with their actual fonts so the level of
 /// detail drops exactly where space runs out.
+#[allow(clippy::too_many_arguments)]
 unsafe fn layout_monitor_line(
     dc: HDC,
     dpi: u32,
@@ -4278,6 +4481,10 @@ unsafe fn layout_monitor_line(
     items: &BTreeMap<String, bool>,
     fonts: monitor_bar::TopbarFonts,
     twelve_hour: bool,
+    date_format: monitor_bar::DateFormat,
+    show_seconds: bool,
+    langs: monitor_bar::LabelLangs,
+    show_search: bool,
 ) -> Option<MonitorLine> {
     if !enabled {
         return None;
@@ -4285,18 +4492,19 @@ unsafe fn layout_monitor_line(
     let snapshot = laideskla::monitor::latest()?;
     let band_left = scale(bar_monitor_left(screen_width, dpi, fonts.bar), dpi);
     let band_right = scale(
-        bar_monitor_right(screen_width, dpi, fonts.bar, twelve_hour),
+        bar_monitor_right(screen_width, dpi, fonts.bar, twelve_hour, date_format, show_seconds, show_search),
         dpi,
     );
     let available = band_right - band_left;
     if available <= 0 {
         return None;
     }
-    let parts = monitor_bar::parts_with_network_directions(
+    let parts = monitor_bar::parts_with_label_langs(
         &snapshot,
         items.get("network").copied().unwrap_or(true),
         items.get("networkUpload").copied().unwrap_or(true),
         items.get("networkDownload").copied().unwrap_or(true),
+        langs,
     );
     // Per-device switches (v2.9.3): CPU / disk / GPU usage and temperature are
     // independent; the pure filter lives in monitor::bar for host tests.
@@ -4332,7 +4540,11 @@ unsafe fn layout_monitor_line(
         .collect();
     let total_px: i32 = widths.iter().sum();
     let traffic_px: i32 = widths.iter().take(traffic_pieces).sum();
-    let gpu_px = monitor_bar::metric_span(&pieces, "GPU ", &measure)
+    // Bilingual hit spans: English (`GPU `/`DISK `) and Chinese (`显卡 `/`硬盘 `)
+    // labels both resolve to the same clickable field (v2.9.6).
+    let gpu_px = monitor_bar::metric_span_any(&pieces, &["GPU ", "显卡 "], &measure)
+        .map(|(offset, width)| (offset, offset + width));
+    let disk_px = monitor_bar::metric_span_any(&pieces, &["DISK ", "硬盘 "], &measure)
         .map(|(offset, width)| (offset, offset + width));
     let start_px = monitor_bar::centered_offset(band_left, band_right, total_px);
     Some(MonitorLine {
@@ -4342,12 +4554,14 @@ unsafe fn layout_monitor_line(
         total_px,
         traffic_px,
         gpu_px,
+        disk_px,
     })
 }
 
 /// Right-click hit span (physical pixels) of the monitor readout: the centred
 /// extent actually drawn on the bar. Falls back to the whole available band
 /// before the first snapshot arrives so the monitor menu stays reachable.
+#[allow(clippy::too_many_arguments)]
 unsafe fn monitor_hit_bounds(
     hwnd: HWND,
     dpi: u32,
@@ -4355,10 +4569,26 @@ unsafe fn monitor_hit_bounds(
     items: &BTreeMap<String, bool>,
     fonts: monitor_bar::TopbarFonts,
     twelve_hour: bool,
+    date_format: monitor_bar::DateFormat,
+    show_seconds: bool,
+    langs: monitor_bar::LabelLangs,
+    show_search: bool,
 ) -> Option<(i32, i32)> {
     let dc = GetDC(hwnd);
     if !dc.is_null() {
-        let line = layout_monitor_line(dc, dpi, screen_width, true, items, fonts, twelve_hour);
+        let line = layout_monitor_line(
+            dc,
+            dpi,
+            screen_width,
+            true,
+            items,
+            fonts,
+            twelve_hour,
+            date_format,
+            show_seconds,
+            langs,
+            show_search,
+        );
         ReleaseDC(hwnd, dc);
         if let Some(line) = line {
             return Some((line.start_px, line.start_px + line.total_px));
@@ -4366,7 +4596,7 @@ unsafe fn monitor_hit_bounds(
     }
     let band_left = scale(bar_monitor_left(screen_width, dpi, fonts.bar), dpi);
     let band_right = scale(
-        bar_monitor_right(screen_width, dpi, fonts.bar, twelve_hour),
+        bar_monitor_right(screen_width, dpi, fonts.bar, twelve_hour, date_format, show_seconds, show_search),
         dpi,
     );
     (band_right > band_left).then_some((band_left, band_right))
@@ -4375,6 +4605,7 @@ unsafe fn monitor_hit_bounds(
 /// Left-click hit span (physical pixels) of the leading traffic readout (↑/↓).
 /// `None` when the traffic field is switched off or the monitor line is not
 /// drawn; the right-click monitor area keeps its wider [`monitor_hit_bounds`].
+#[allow(clippy::too_many_arguments)]
 unsafe fn traffic_hit_bounds(
     hwnd: HWND,
     dpi: u32,
@@ -4382,21 +4613,38 @@ unsafe fn traffic_hit_bounds(
     items: &BTreeMap<String, bool>,
     fonts: monitor_bar::TopbarFonts,
     twelve_hour: bool,
+    date_format: monitor_bar::DateFormat,
+    show_seconds: bool,
+    langs: monitor_bar::LabelLangs,
+    show_search: bool,
 ) -> Option<(i32, i32)> {
     let dc = GetDC(hwnd);
     if dc.is_null() {
         return None;
     }
-    let line = layout_monitor_line(dc, dpi, screen_width, true, items, fonts, twelve_hour);
+    let line = layout_monitor_line(
+        dc,
+        dpi,
+        screen_width,
+        true,
+        items,
+        fonts,
+        twelve_hour,
+        date_format,
+        show_seconds,
+        langs,
+        show_search,
+    );
     ReleaseDC(hwnd, dc);
     let line = line?;
     (line.traffic_px > 0).then_some((line.start_px, line.start_px + line.traffic_px))
 }
 
-/// Left-click hit span (physical pixels) of the `GPU …% …C` field,
-/// `gpu_px = gpu_offset_px..gpu_offset_px + gpu_width_px` shifted by the
+/// Left-click hit span (physical pixels) of the `GPU …% …°C` / `显卡 …% …°C`
+/// field, `gpu_px = gpu_offset_px..gpu_offset_px + gpu_width_px` shifted by the
 /// centred line start. `None` when the GPU field is switched off, dropped by
 /// the width tier, or the monitor line is not drawn.
+#[allow(clippy::too_many_arguments)]
 unsafe fn gpu_hit_bounds(
     hwnd: HWND,
     dpi: u32,
@@ -4404,18 +4652,77 @@ unsafe fn gpu_hit_bounds(
     items: &BTreeMap<String, bool>,
     fonts: monitor_bar::TopbarFonts,
     twelve_hour: bool,
+    date_format: monitor_bar::DateFormat,
+    show_seconds: bool,
+    langs: monitor_bar::LabelLangs,
+    show_search: bool,
 ) -> Option<(i32, i32)> {
     let dc = GetDC(hwnd);
     if dc.is_null() {
         return None;
     }
-    let line = layout_monitor_line(dc, dpi, screen_width, true, items, fonts, twelve_hour);
+    let line = layout_monitor_line(
+        dc,
+        dpi,
+        screen_width,
+        true,
+        items,
+        fonts,
+        twelve_hour,
+        date_format,
+        show_seconds,
+        langs,
+        show_search,
+    );
     ReleaseDC(hwnd, dc);
     let line = line?;
     let (gpu_offset_px, gpu_end_px) = line.gpu_px?;
     Some((
         line.start_px + gpu_offset_px,
         line.start_px + gpu_end_px,
+    ))
+}
+
+/// Left-click hit span (physical pixels) of the `DISK …% …°C` / `硬盘 …% …°C`
+/// field, `disk_px = disk_offset_px..disk_offset_px + disk_width_px` shifted by
+/// the centred line start (v2.9.6). `None` when the disk field is switched off,
+/// dropped by the width tier, or the monitor line is not drawn.
+#[allow(clippy::too_many_arguments)]
+unsafe fn disk_hit_bounds(
+    hwnd: HWND,
+    dpi: u32,
+    screen_width: i32,
+    items: &BTreeMap<String, bool>,
+    fonts: monitor_bar::TopbarFonts,
+    twelve_hour: bool,
+    date_format: monitor_bar::DateFormat,
+    show_seconds: bool,
+    langs: monitor_bar::LabelLangs,
+    show_search: bool,
+) -> Option<(i32, i32)> {
+    let dc = GetDC(hwnd);
+    if dc.is_null() {
+        return None;
+    }
+    let line = layout_monitor_line(
+        dc,
+        dpi,
+        screen_width,
+        true,
+        items,
+        fonts,
+        twelve_hour,
+        date_format,
+        show_seconds,
+        langs,
+        show_search,
+    );
+    ReleaseDC(hwnd, dc);
+    let line = line?;
+    let (disk_offset_px, disk_end_px) = line.disk_px?;
+    Some((
+        line.start_px + disk_offset_px,
+        line.start_px + disk_end_px,
     ))
 }
 
@@ -4433,9 +4740,24 @@ unsafe fn paint_monitor(
     items: &BTreeMap<String, bool>,
     fonts: monitor_bar::TopbarFonts,
     twelve_hour: bool,
+    date_format: monitor_bar::DateFormat,
+    show_seconds: bool,
+    langs: monitor_bar::LabelLangs,
+    show_search: bool,
 ) {
-    let Some(line) = layout_monitor_line(dc, dpi, screen_width, enabled, items, fonts, twelve_hour)
-    else {
+    let Some(line) = layout_monitor_line(
+        dc,
+        dpi,
+        screen_width,
+        enabled,
+        items,
+        fonts,
+        twelve_hour,
+        date_format,
+        show_seconds,
+        langs,
+        show_search,
+    ) else {
         return;
     };
     // Centred start: the line is symmetric inside the band, and because the
@@ -4583,7 +4905,7 @@ unsafe fn destroy_traffic_popup(hwnd: HWND) {
 /// Toggle the detailed-traffic popup when a top-bar left click landed on the
 /// traffic readout (`x` in physical pixels). Returns true when it handled the click.
 unsafe fn open_traffic_from_bar(hwnd: HWND, x: i32) -> bool {
-    let (dpi, screen_width, monitor_shown, font_base, twelve_hour, items) = {
+    let (dpi, screen_width, monitor_shown, font_base, twelve_hour, date_format, show_seconds, items, langs, show_search) = {
         let s = state().lock().unwrap();
         (
             s.dpi,
@@ -4591,7 +4913,11 @@ unsafe fn open_traffic_from_bar(hwnd: HWND, x: i32) -> bool {
             s.config.show_monitor(),
             s.config.topbar_font_size(),
             s.config.clock_format() == "12h",
+            monitor_bar::DateFormat::parse(&s.config.date_format()),
+            s.config.show_seconds(),
             s.config.monitor_items(),
+            s.config.monitor_label_langs(),
+            s.config.show_search(),
         )
     };
     if !monitor_shown {
@@ -4604,22 +4930,31 @@ unsafe fn open_traffic_from_bar(hwnd: HWND, x: i32) -> bool {
         &items,
         monitor_bar::topbar_fonts(font_base),
         twelve_hour,
+        date_format,
+        show_seconds,
+        langs,
+        show_search,
     ) else {
         return false;
     };
     if x < left || x >= right {
         return false;
     }
-    let (existing, gpu_existing) = {
+    let (existing, gpu_existing, disk_existing) = {
         let s = state().lock().unwrap();
-        (s.traffic_popup_hwnd, s.gpu_popup_hwnd)
+        (
+            s.traffic_popup_hwnd,
+            s.gpu_popup_hwnd,
+            s.disk_popup_hwnd,
+        )
     };
     if !existing.is_null() && IsWindow(existing) != 0 {
         destroy_traffic_popup(existing);
         return true;
     }
-    // Only one monitor popup at a time: opening traffic closes GPU details.
+    // Only one monitor popup at a time: opening traffic closes GPU/disk details.
     destroy_gpu_popup(gpu_existing);
+    destroy_disk_popup(disk_existing);
     show_traffic_popup((left + right) / 2);
     true
 }
@@ -4890,7 +5225,7 @@ unsafe fn destroy_gpu_popup(hwnd: HWND) {
 /// field `gpu_px` (`x` in physical pixels). Returns true when it handled the
 /// click.
 unsafe fn open_gpu_from_bar(hwnd: HWND, x: i32) -> bool {
-    let (dpi, screen_width, monitor_shown, font_base, twelve_hour, items) = {
+    let (dpi, screen_width, monitor_shown, font_base, twelve_hour, date_format, show_seconds, items, langs, show_search) = {
         let s = state().lock().unwrap();
         (
             s.dpi,
@@ -4898,7 +5233,11 @@ unsafe fn open_gpu_from_bar(hwnd: HWND, x: i32) -> bool {
             s.config.show_monitor(),
             s.config.topbar_font_size(),
             s.config.clock_format() == "12h",
+            monitor_bar::DateFormat::parse(&s.config.date_format()),
+            s.config.show_seconds(),
             s.config.monitor_items(),
+            s.config.monitor_label_langs(),
+            s.config.show_search(),
         )
     };
     if !monitor_shown {
@@ -4911,22 +5250,31 @@ unsafe fn open_gpu_from_bar(hwnd: HWND, x: i32) -> bool {
         &items,
         monitor_bar::topbar_fonts(font_base),
         twelve_hour,
+        date_format,
+        show_seconds,
+        langs,
+        show_search,
     ) else {
         return false;
     };
     if x < left || x >= right {
         return false;
     }
-    let (existing, traffic_existing) = {
+    let (existing, traffic_existing, disk_existing) = {
         let s = state().lock().unwrap();
-        (s.gpu_popup_hwnd, s.traffic_popup_hwnd)
+        (
+            s.gpu_popup_hwnd,
+            s.traffic_popup_hwnd,
+            s.disk_popup_hwnd,
+        )
     };
     if !existing.is_null() && IsWindow(existing) != 0 {
         destroy_gpu_popup(existing);
         return true;
     }
-    // Only one monitor popup at a time: opening GPU details closes traffic.
+    // Only one monitor popup at a time: opening GPU details closes traffic/disk.
     destroy_traffic_popup(traffic_existing);
+    destroy_disk_popup(disk_existing);
     show_gpu_popup((left + right) / 2);
     true
 }
@@ -5165,6 +5513,338 @@ unsafe fn paint_gpu_popup(hwnd: HWND) {
     EndPaint(hwnd, &paint);
 }
 
+
+/// Height in DIP of the disk details popup for `disk_count` detected volumes.
+fn disk_popup_height_dip(disk_count: usize) -> i32 {
+    166 + disk_count.max(1) as i32 * 46
+}
+
+const DISK_POPUP_WIDTH_DIP: i32 = 420;
+
+unsafe fn destroy_disk_popup(hwnd: HWND) {
+    if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+        DestroyWindow(hwnd);
+    }
+}
+
+/// Toggle the disk details popup when a top-bar left click landed on the
+/// `DISK …% …°C` / `硬盘 …% …°C` field (`x` in physical pixels). Returns true
+/// when it handled the click.
+unsafe fn open_disk_from_bar(hwnd: HWND, x: i32) -> bool {
+    let (dpi, screen_width, monitor_shown, font_base, twelve_hour, date_format, show_seconds, items, langs, show_search) = {
+        let s = state().lock().unwrap();
+        (
+            s.dpi,
+            s.screen_width,
+            s.config.show_monitor(),
+            s.config.topbar_font_size(),
+            s.config.clock_format() == "12h",
+            monitor_bar::DateFormat::parse(&s.config.date_format()),
+            s.config.show_seconds(),
+            s.config.monitor_items(),
+            s.config.monitor_label_langs(),
+            s.config.show_search(),
+        )
+    };
+    if !monitor_shown {
+        return false;
+    }
+    let Some((left, right)) = disk_hit_bounds(
+        hwnd,
+        dpi,
+        screen_width,
+        &items,
+        monitor_bar::topbar_fonts(font_base),
+        twelve_hour,
+        date_format,
+        show_seconds,
+        langs,
+        show_search,
+    ) else {
+        return false;
+    };
+    if x < left || x >= right {
+        return false;
+    }
+    let (existing, traffic_existing, gpu_existing) = {
+        let s = state().lock().unwrap();
+        (
+            s.disk_popup_hwnd,
+            s.traffic_popup_hwnd,
+            s.gpu_popup_hwnd,
+        )
+    };
+    if !existing.is_null() && IsWindow(existing) != 0 {
+        destroy_disk_popup(existing);
+        return true;
+    }
+    // Only one monitor popup at a time: opening disk details closes traffic/GPU.
+    destroy_traffic_popup(traffic_existing);
+    destroy_gpu_popup(gpu_existing);
+    show_disk_popup((left + right) / 2);
+    true
+}
+
+/// Open (or refresh) the disk details popup just below the top bar, horizontally
+/// centred on `anchor_x` and clamped to the screen.
+unsafe fn show_disk_popup(anchor_x: i32) {
+    let (dpi, bar_height, screen_width) = {
+        let s = state().lock().unwrap();
+        (s.dpi, s.bar_height, s.screen_width)
+    };
+    let disk_count = laideskla::monitor::latest()
+        .map(|snapshot| snapshot.disks.len())
+        .unwrap_or(0);
+    let width = scale(DISK_POPUP_WIDTH_DIP, dpi);
+    let height = scale(disk_popup_height_dip(disk_count), dpi);
+    let margin = scale(8, dpi);
+    let max_x = (screen_width - width - margin).max(margin);
+    let x = (anchor_x - width / 2).clamp(margin, max_x);
+    let y = bar_height + scale(4, dpi);
+    let existing = state().lock().unwrap().disk_popup_hwnd;
+    if !existing.is_null() && IsWindow(existing) != 0 {
+        SetWindowPos(
+            existing,
+            null_mut(),
+            x,
+            y,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        InvalidateRect(existing, null(), 1);
+        return;
+    }
+    let instance = GetModuleHandleW(null());
+    let popup = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        wide(CLASS_DISK).as_ptr(),
+        wide("LaiDeskLa 硬盘详情").as_ptr(),
+        WS_POPUP,
+        x,
+        y,
+        width,
+        height,
+        null_mut_hwnd(),
+        null_mut(),
+        instance,
+        null(),
+    );
+    if popup.is_null() {
+        log_error("disk popup: CreateWindowExW failed");
+        return;
+    }
+    state().lock().unwrap().disk_popup_hwnd = popup;
+    ShowWindow(popup, SW_SHOWNORMAL);
+    SetForegroundWindow(popup);
+    SetFocus(popup);
+}
+
+unsafe extern "system" fn disk_popup_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            paint_disk_popup(hwnd);
+            0
+        }
+        WM_KEYDOWN if wp as u16 == VK_ESCAPE => {
+            destroy_disk_popup(hwnd);
+            0
+        }
+        // Clicking anywhere outside activates another window and dismisses it.
+        WM_ACTIVATE if (wp as u32 & 0xffff) == 0 => {
+            destroy_disk_popup(hwnd);
+            0
+        }
+        WM_CLOSE => {
+            destroy_disk_popup(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            let mut s = state().lock().unwrap();
+            if s.disk_popup_hwnd == hwnd {
+                s.disk_popup_hwnd = null_mut();
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// Draw the disk details surface with the active theme palette: total disk
+/// read/write rates, every detected volume (`C: <型号/名称>` …, `[顶栏显示]`
+/// on the volume the top-bar field follows, used/total GB, usage % and °C
+/// temperature with `--` when unsupported).
+unsafe fn paint_disk_popup(hwnd: HWND) {
+    let mut paint: PAINTSTRUCT = zeroed();
+    let dc = BeginPaint(hwnd, &mut paint);
+    let mut client: RECT = zeroed();
+    GetClientRect(hwnd, &mut client);
+    let dpi = GetDpiForWindow(hwnd).max(96);
+    let palette = pal();
+    fill(dc, client, palette.menu_border);
+    let border = scale(1, dpi).max(1);
+    let inner = RECT {
+        left: client.left + border,
+        top: client.top + border,
+        right: client.right - border,
+        bottom: client.bottom - border,
+    };
+    fill(dc, inner, palette.menu_bg);
+    let left = inner.left + scale(14, dpi);
+    let right = inner.right - scale(14, dpi);
+    let top = inner.top;
+    let line_rect = |y_dip: i32, h_dip: i32| RECT {
+        left,
+        top: top + scale(y_dip, dpi),
+        right,
+        bottom: top + scale(y_dip + h_dip, dpi),
+    };
+    text(
+        dc,
+        line_rect(12, 22),
+        "硬盘详情",
+        palette.menu_text,
+        dpi,
+        15,
+        FONT_SEMIBOLD,
+        DT_LEFT,
+    );
+    let snapshot = laideskla::monitor::latest();
+    let disks: &[laideskla::monitor::model::Volume] = snapshot
+        .as_ref()
+        .map(|frame| frame.disks.as_slice())
+        .unwrap_or(&[]);
+    let selected_mount = snapshot
+        .as_ref()
+        .and_then(|frame| frame.primary_disk())
+        .map(|disk| disk.mount.clone());
+    let summary = match (disks.len(), selected_mount.as_deref()) {
+        (0, _) => "未检测到硬盘/卷".to_owned(),
+        (count, Some(mount)) => format!(
+            "共检测到 {count} 块硬盘/卷 · 顶栏显示 {}",
+            monitor_bar::drive_label(mount)
+        ),
+        (count, None) => format!("共检测到 {count} 块硬盘/卷"),
+    };
+    text(
+        dc,
+        line_rect(40, 22),
+        &summary,
+        palette.menu_text,
+        dpi,
+        13,
+        FONT_NORMAL,
+        DT_LEFT,
+    );
+    let (read_bps, write_bps) = snapshot
+        .as_ref()
+        .map(|frame| (frame.io.read_bps, frame.io.write_bps))
+        .unwrap_or((None, None));
+    let rate_text = |value: Option<f64>| match value {
+        Some(value) if value.is_finite() => monitor_bar::fmt_rate_detail(value),
+        _ => "--".to_owned(),
+    };
+    text(
+        dc,
+        line_rect(66, 22),
+        &format!(
+            "当前磁盘总读写   读取 {} · 写入 {}",
+            rate_text(read_bps),
+            rate_text(write_bps)
+        ),
+        palette.menu_text,
+        dpi,
+        13,
+        FONT_NORMAL,
+        DT_LEFT,
+    );
+    let sep_top = top + scale(94, dpi);
+    fill(
+        dc,
+        RECT {
+            left,
+            top: sep_top,
+            right,
+            bottom: sep_top + scale(1, dpi).max(1),
+        },
+        palette.menu_separator,
+    );
+    text(
+        dc,
+        line_rect(102, 20),
+        &format!("硬盘/卷（{}）", disks.len()),
+        palette.menu_muted,
+        dpi,
+        12,
+        FONT_SEMIBOLD,
+        DT_LEFT,
+    );
+    let stride = 46;
+    if disks.is_empty() {
+        text(
+            dc,
+            line_rect(126, 20),
+            "（未检测到硬盘/卷）",
+            palette.menu_muted,
+            dpi,
+            12,
+            FONT_NORMAL,
+            DT_LEFT,
+        );
+    }
+    for (row, disk) in disks.iter().enumerate() {
+        let y = 126 + row as i32 * stride;
+        let is_selected = selected_mount.as_deref() == Some(disk.mount.as_str());
+        let (title, values) = monitor_bar::disk_detail_text(disk, is_selected);
+        text(
+            dc,
+            line_rect(y, 20),
+            &title,
+            if is_selected {
+                palette.accent
+            } else {
+                palette.menu_text
+            },
+            dpi,
+            13,
+            if is_selected {
+                FONT_SEMIBOLD
+            } else {
+                FONT_NORMAL
+            },
+            DT_LEFT,
+        );
+        text(
+            dc,
+            line_rect(y + 20, 18),
+            &values,
+            palette.menu_muted,
+            dpi,
+            12,
+            FONT_NORMAL,
+            DT_LEFT,
+        );
+    }
+    let footer_y = 126 + disks.len().max(1) as i32 * stride + 6;
+    text(
+        dc,
+        line_rect(footer_y, 20),
+        "温度为物理硬盘传感器读数；不支持时显示 --",
+        palette.menu_muted,
+        dpi,
+        12,
+        FONT_NORMAL,
+        DT_LEFT,
+    );
+    EndPaint(hwnd, &paint);
+}
+
 /// Start the background sampler when the config allows it and none is running.
 ///
 /// The thread does all collection itself, so this only costs a `CreateThread`.
@@ -5181,8 +5861,12 @@ unsafe fn start_monitor() {
     if !enabled || running || owner.is_null() {
         return;
     }
-    let gpu_adapter = state().lock().unwrap().config.gpu_adapter();
+    let (gpu_adapter, disk_drive) = {
+        let s = state().lock().unwrap();
+        (s.config.gpu_adapter(), s.config.disk_drive())
+    };
     laideskla::monitor::set_gpu_adapter_preference(&gpu_adapter);
+    laideskla::monitor::set_disk_drive_preference(&disk_drive);
     let thread = laideskla::monitor::spawn(owner as usize, interval, log_error);
     log_error(&format!(
         "monitor: sampling every {} ms",
@@ -5927,16 +6611,18 @@ unsafe fn toggle_bar(hwnd: HWND) {
 }
 
 unsafe fn toggle_from_bar(hwnd: HWND, x: i32) {
-    let (dpi, width, font_base, twelve_hour) = {
+    let (dpi, width, font_base, twelve_hour, date_format, show_seconds) = {
         let s = state().lock().unwrap();
         (
             s.dpi,
             s.screen_width,
             s.config.topbar_font_size(),
             s.config.clock_format() == "12h",
+            monitor_bar::DateFormat::parse(&s.config.date_format()),
+            s.config.show_seconds(),
         )
     };
-    let block = bar_block_at(x, width, dpi, font_base, twelve_hour);
+    let block = bar_block_at(x, width, dpi, font_base, twelve_hour, date_format, show_seconds);
     if !(2..=5).contains(&block) {
         return;
     }
@@ -5965,7 +6651,7 @@ unsafe fn toggle_from_bar(hwnd: HWND, x: i32) {
     }
 }
 unsafe fn bar_menu(hwnd: HWND, x: i32, y: i32) {
-    let (dpi, width, root, font_base, twelve_hour) = {
+    let (dpi, width, root, font_base, twelve_hour, date_format, show_seconds) = {
         let s = state().lock().unwrap();
         (
             s.dpi,
@@ -5973,9 +6659,11 @@ unsafe fn bar_menu(hwnd: HWND, x: i32, y: i32) {
             s.root.clone(),
             s.config.topbar_font_size(),
             s.config.clock_format() == "12h",
+            monitor_bar::DateFormat::parse(&s.config.date_format()),
+            s.config.show_seconds(),
         )
     };
-    let block = bar_block_at(x, width, dpi, font_base, twelve_hour);
+    let block = bar_block_at(x, width, dpi, font_base, twelve_hour, date_format, show_seconds);
     if block == 0 {
         return;
     }
@@ -6331,11 +7019,13 @@ fn local_clock_input() -> monitor_bar::ClockInput {
     let mut local: WinSystemTime = unsafe { zeroed() };
     unsafe { GetLocalTime(&mut local) };
     monitor_bar::ClockInput {
+        year: local.year as u32,
         month: local.month as u32,
         day: local.day as u32,
         weekday: (local.day_of_week % 7) as u8,
         hour: local.hour as u32,
         minute: local.minute as u32,
+        second: local.second as u32,
     }
 }
 
@@ -6345,6 +7035,8 @@ fn clock_display(config: &ConfigDocument) -> monitor_bar::ClockDisplay {
         show_date: config.show_date(),
         show_weekday: config.show_weekday(),
         twelve_hour: config.clock_format() == "12h",
+        date_format: monitor_bar::DateFormat::parse(&config.date_format()),
+        show_seconds: config.show_seconds(),
     }
 }
 fn log_timestamp() -> String {
@@ -6375,6 +7067,7 @@ unsafe fn draw_button(
     active: bool,
     dpi: u32,
     size_dip: i32,
+    badge: Option<u8>,
 ) {
     if active {
         fill(
@@ -6394,10 +7087,26 @@ unsafe fn draw_button(
         Some(title) => (title, true),
         None => (label, false),
     };
+    // v2.9.9 (#5240/#5249/#5257): rounded square number badge before the title.
+    let text_left = if let Some(number) = badge {
+        let badge_size = scale(BAR_BADGE_SIZE_DIP, dpi);
+        let badge_left = x + scale(BAR_BADGE_LEFT_DIP, dpi);
+        let badge_top = y + (h - badge_size) / 2;
+        let badge_rect = RECT {
+            left: badge_left,
+            top: badge_top,
+            right: badge_left + badge_size,
+            bottom: badge_top + badge_size,
+        };
+        draw_bar_badge(dc, badge_rect, number, active, dpi);
+        badge_rect.right + scale(BAR_BADGE_GAP_DIP, dpi)
+    } else {
+        x + scale(9, dpi)
+    };
     text(
         dc,
         RECT {
-            left: x + scale(9, dpi),
+            left: text_left,
             top: y,
             right: x + w,
             bottom: y + h,
@@ -6422,7 +7131,7 @@ unsafe fn draw_button(
             &mut extent,
         );
         SelectObject(dc, old_font);
-        let lock_x = x + scale(9, dpi) + extent.cx + scale(4, dpi);
+        let lock_x = text_left + extent.cx + scale(4, dpi);
         text_face(
             dc,
             RECT {
@@ -6440,6 +7149,60 @@ unsafe fn draw_button(
             true,
         );
     }
+}
+
+/// Rounded square number badge (`2`/`3`/`4`/`5`) inside a top-bar partition
+/// button (v2.9.9, #5257): 15 DIP square with 4 DIP corners, soft accent fill +
+/// accent border + accent digit while the partition is shown, low-contrast
+/// idle fill + field border + muted digit while hidden. Pure GDI, transparent
+/// text background, so both dark and light themes stay clean.
+unsafe fn draw_bar_badge(dc: HDC, rect: RECT, number: u8, active: bool, dpi: u32) {
+    let (fill_color, border_color, text_color) = if active {
+        let soft_fill = if theme::is_dark() {
+            0x003C_4E24_u32 // RGB(36, 78, 60) soft green on dark
+        } else {
+            0x00DB_E9CF_u32 // RGB(207, 233, 219) pale green on light
+        };
+        (soft_fill, pal().accent, pal().accent)
+    } else {
+        (pal().button_idle, pal().field_border, pal().text_muted)
+    };
+    let brush = CreateSolidBrush(fill_color);
+    let pen = CreatePen(0, scale(1, dpi).max(1), border_color);
+    if !brush.is_null() && !pen.is_null() {
+        let old_brush = SelectObject(dc, brush as _);
+        let old_pen = SelectObject(dc, pen as _);
+        let corner = scale(8, dpi);
+        RoundRect(
+            dc,
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom,
+            corner,
+            corner,
+        );
+        SelectObject(dc, old_brush);
+        SelectObject(dc, old_pen);
+    }
+    if !brush.is_null() {
+        DeleteObject(brush);
+    }
+    if !pen.is_null() {
+        DeleteObject(pen);
+    }
+    SetBkMode(dc, TRANSPARENT as i32);
+    let digit = number.to_string();
+    text(
+        dc,
+        rect,
+        &digit,
+        text_color,
+        dpi,
+        10,
+        FONT_SEMIBOLD,
+        DT_CENTER,
+    );
 }
 unsafe fn fill(dc: windows_sys::Win32::Graphics::Gdi::HDC, r: RECT, c: u32) {
     let b = CreateSolidBrush(c);
@@ -6709,7 +7472,7 @@ unsafe fn apply_theme_runtime(dark: bool) {
         retheme_settings_controls(settings_hwnd);
         InvalidateRect(settings_hwnd, null(), 1);
     }
-    let (bar, edit, popup, traffic, gpu) = {
+    let (bar, edit, popup, traffic, gpu, disk) = {
         let s = state().lock().unwrap();
         (
             s.bar_hwnd,
@@ -6717,6 +7480,7 @@ unsafe fn apply_theme_runtime(dark: bool) {
             s.search_popup_hwnd,
             s.traffic_popup_hwnd,
             s.gpu_popup_hwnd,
+            s.disk_popup_hwnd,
         )
     };
     if !bar.is_null() {
@@ -6739,6 +7503,9 @@ unsafe fn apply_theme_runtime(dark: bool) {
     }
     if !gpu.is_null() && IsWindow(gpu) != 0 {
         InvalidateRect(gpu, null(), 1);
+    }
+    if !disk.is_null() && IsWindow(disk) != 0 {
+        InvalidateRect(disk, null(), 1);
     }
     invalidate_boxes();
     log_error(&format!(
@@ -6893,6 +7660,54 @@ fn settings_is_check(id: usize) -> bool {
         laideskla::settings_layout::slot(page, id)
             .is_some_and(|slot| slot.kind == laideskla::settings_layout::SlotKind::Check)
     })
+}
+
+/// v2.9.9 (#5196): one two-segment language capsule per monitored item.
+/// `(config item, English label, Chinese label)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CapsuleSpec {
+    item: &'static str,
+    en: &'static str,
+    zh: &'static str,
+}
+
+fn settings_capsule_spec(id: usize) -> Option<CapsuleSpec> {
+    let spec = |item, en, zh| { Some(CapsuleSpec { item, en, zh }) };
+    match id {
+        settings_layout::CAPSULE_CPU => spec("cpu", "CPU", "CPU"),
+        settings_layout::CAPSULE_DISK => spec("disk", "DISK", "硬盘"),
+        settings_layout::CAPSULE_GPU => spec("gpu", "GPU", "显卡"),
+        settings_layout::CAPSULE_MEM => spec("mem", "MEM", "内存"),
+        _ => None,
+    }
+}
+
+/// Resolve a capsule half control id: the slot id is the left (English) half,
+/// `id + CAPSULE_RIGHT_OFFSET` is the right (Chinese) half. Returns the spec,
+/// the language code and whether this is the right half.
+fn settings_capsule_half(id: usize) -> Option<(CapsuleSpec, &'static str, bool)> {
+    if let Some(spec) = settings_capsule_spec(id) {
+        return Some((spec, "en", false));
+    }
+    if id > settings_layout::CAPSULE_RIGHT_OFFSET {
+        let base = id - settings_layout::CAPSULE_RIGHT_OFFSET;
+        if let Some(spec) = settings_capsule_spec(base) {
+            return Some((spec, "zh", true));
+        }
+    }
+    None
+}
+
+fn settings_is_capsule(id: usize) -> bool {
+    settings_capsule_half(id).is_some()
+}
+
+/// True when the capsule half `id` matches the item's saved label language.
+fn settings_capsule_selected(id: usize) -> bool {
+    let Some((spec, lang, _)) = settings_capsule_half(id) else {
+        return false;
+    };
+    settings_state().config.monitor_item_label_lang(spec.item) == lang
 }
 
 /// Text role by control id: title, subtitle, section, hint or body.
@@ -7337,6 +8152,43 @@ unsafe fn setting_check(hwnd: HWND, page: usize, id: usize, label: &str, checked
     );
 }
 
+/// Owner-drawn two-segment language capsule (v2.9.9, #5196): the layout slot
+/// spans both 60 DIP halves; the left button (slot id) shows the English label
+/// and the right button (`id + CAPSULE_RIGHT_OFFSET`) shows the Chinese label.
+unsafe fn setting_capsule(hwnd: HWND, page: usize, id: usize) {
+    let Some(slot) = laideskla::settings_layout::slot(page, id) else {
+        log_error(&format!(
+            "settings: layout slot {id} missing on page {page}; capsule skipped"
+        ));
+        return;
+    };
+    let Some(spec) = settings_capsule_spec(id) else {
+        return;
+    };
+    let body = settings_body_font();
+    let half_w = slot.w / 2;
+    create_setting_control(
+        hwnd,
+        "BUTTON",
+        spec.en,
+        id,
+        (slot.x, slot.y, half_w, slot.h),
+        BS_OWNERDRAW_STYLE,
+        body,
+        FONT_NORMAL,
+    );
+    create_setting_control(
+        hwnd,
+        "BUTTON",
+        spec.zh,
+        id + settings_layout::CAPSULE_RIGHT_OFFSET,
+        (slot.x + half_w, slot.y, slot.w - half_w, slot.h),
+        BS_OWNERDRAW_STYLE,
+        body,
+        FONT_NORMAL,
+    );
+}
+
 unsafe fn setting_edit(hwnd: HWND, page: usize, id: usize, value: &str) {
     let Some(rect) = setting_slot_rect(page, id) else {
         return;
@@ -7552,6 +8404,81 @@ unsafe fn draw_settings_item(hwnd: HWND, item: &windows_sys::Win32::UI::Controls
         );
         return;
     }
+    if let Some((spec, _lang, is_zh)) = settings_capsule_half(id) {
+        let selected = settings_capsule_selected(id);
+        let label = if is_zh { spec.zh } else { spec.en };
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        // The full pill spans both halves; each half control paints the whole
+        // pill clipped to its own window so the outer ends stay semicircular
+        // and the middle seam is a straight vertical divider.
+        let full = if is_zh {
+            RECT {
+                left: rect.left - w,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            }
+        } else {
+            RECT {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right + w,
+                bottom: rect.bottom,
+            }
+        };
+        let thick = scale(1, dpi).max(1);
+        draw_settings_pill(
+            dc,
+            full,
+            if selected {
+                pal().accent
+            } else {
+                pal().field_bg
+            },
+            pal().field_border,
+            h,
+            thick,
+        );
+        if is_zh {
+            fill(
+                dc,
+                RECT {
+                    left: rect.left,
+                    top: rect.top + scale(2, dpi),
+                    right: rect.left + thick,
+                    bottom: rect.bottom - scale(2, dpi),
+                },
+                pal().field_border,
+            );
+        } else {
+            fill(
+                dc,
+                RECT {
+                    left: rect.right - thick,
+                    top: rect.top + scale(2, dpi),
+                    right: rect.right,
+                    bottom: rect.bottom - scale(2, dpi),
+                },
+                pal().field_border,
+            );
+        }
+        text(
+            dc,
+            rect,
+            label,
+            if selected {
+                pal().bar_bg
+            } else {
+                pal().text_muted
+            },
+            dpi,
+            body,
+            if selected { FONT_SEMIBOLD } else { FONT_NORMAL },
+            DT_CENTER,
+        );
+        return;
+    }
     if settings_is_check(id) {
         let checked = settings_check_state(id);
         let box_size = scale(17, dpi);
@@ -7617,6 +8544,37 @@ unsafe fn draw_settings_item(hwnd: HWND, item: &windows_sys::Win32::UI::Controls
         FONT_NORMAL,
         DT_CENTER,
     );
+}
+
+/// Rounded pill background + border used by the two-segment language capsule
+/// (v2.9.9, #5196). `corner` is the ellipse diameter; passing the pill height
+/// gives semicircular ends.
+unsafe fn draw_settings_pill(
+    dc: HDC,
+    rect: RECT,
+    fill_color: u32,
+    border_color: u32,
+    corner: i32,
+    thickness: i32,
+) {
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return;
+    }
+    let brush = CreateSolidBrush(fill_color);
+    let pen = CreatePen(0, thickness, border_color);
+    if !brush.is_null() && !pen.is_null() {
+        let old_brush = SelectObject(dc, brush as _);
+        let old_pen = SelectObject(dc, pen as _);
+        RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, corner, corner);
+        SelectObject(dc, old_brush);
+        SelectObject(dc, old_pen);
+    }
+    if !brush.is_null() {
+        DeleteObject(brush);
+    }
+    if !pen.is_null() {
+        DeleteObject(pen);
+    }
 }
 
 unsafe fn draw_settings_outline(dc: HDC, rect: RECT, color: u32, thickness: i32) {
@@ -7843,27 +8801,59 @@ unsafe fn build_topbar_page(hwnd: HWND) {
     setting_check(hwnd, page, 2032, "显示日期", value.show_date());
     setting_check(hwnd, page, 2033, "显示星期", value.show_weekday());
     setting_check(hwnd, page, 2034, "显示版本号", value.show_version());
+    // v2.9.7 (#5142): optional top-bar search box; hiding it releases its width
+    // to the monitor line (the version label slides next to 工作分区).
+    setting_check(hwnd, page, 2025, "显示搜索框", value.show_search());
+    // v2.9.9 (#5273/#5276): date format dropdown (6 options, default 12.18).
+    setting_label(hwnd, page, settings_layout::DATE_FORMAT_LABEL, "日期格式");
+    if let Some(combo) = setting_combo(hwnd, page, settings_layout::DATE_FORMAT_COMBO) {
+        for (_, label) in ConfigDocument::DATE_FORMAT_OPTIONS {
+            SendMessageW(combo, CB_ADDSTRING, 0, wide(label).as_ptr() as LPARAM);
+        }
+        let current = value.date_format();
+        let selected = ConfigDocument::DATE_FORMAT_OPTIONS
+            .iter()
+            .position(|(code, _)| *code == current)
+            .unwrap_or(0);
+        SendMessageW(combo, CB_SETCURSEL, selected, 0);
+    }
+    // v2.9.9 (#5284): optional seconds in the top-bar clock.
+    setting_check(
+        hwnd,
+        page,
+        settings_layout::SHOW_SECONDS_CHECK,
+        "显示秒",
+        value.show_seconds(),
+    );
     setting_section(hwnd, page, 2081, "监控项目");
     let items = value.monitor_items();
     let checked = |key: &str| items.get(key).copied().unwrap_or(true);
-    // Network row: master switch plus independent upload/download.
+    // Network row: master switch plus independent upload/download aligned
+    // with the shared check columns x=404 / x=504 (v2.9.9, #5214).
     setting_check(hwnd, page, 2036, "网速总开关", checked("network"));
     setting_check(hwnd, page, 2044, "上行", checked("networkUpload"));
     setting_check(hwnd, page, 2045, "下行", checked("networkDownload"));
-    // One row per hardware device: usage and temperature checked separately.
+    // Unified rows in top-bar order: CPU → 内存 → 硬盘 → GPU (v2.9.9 #5227).
+    // Each row: 224 label | 272 two-segment language capsule | 404 占用 | 504 温度.
     setting_label(hwnd, page, 2048, "CPU");
+    setting_capsule(hwnd, page, settings_layout::CAPSULE_CPU);
     setting_check(hwnd, page, 2037, "占用", checked("cpu"));
     setting_check(hwnd, page, 2041, "温度", checked("cpuTemperature"));
+    setting_label(hwnd, page, settings_layout::MEM_LABEL, "内存");
+    setting_capsule(hwnd, page, settings_layout::CAPSULE_MEM);
+    setting_check(hwnd, page, 2038, "占用", checked("memory"));
     setting_label(hwnd, page, 2049, "硬盘");
+    setting_capsule(hwnd, page, settings_layout::CAPSULE_DISK);
     setting_check(hwnd, page, 2039, "占用", checked("disk"));
     setting_check(hwnd, page, 2046, "温度", checked("diskTemperature"));
     setting_label(hwnd, page, 2083, "GPU");
+    setting_capsule(hwnd, page, settings_layout::CAPSULE_GPU);
     setting_check(hwnd, page, 2040, "占用", checked("gpu"));
     setting_check(hwnd, page, 2047, "温度", checked("gpuTemperature"));
-    setting_check(hwnd, page, 2038, "内存", checked("memory"));
     setting_label(hwnd, page, 2042, "刷新间隔（毫秒）");
     setting_edit(hwnd, page, 2043, &value.monitor_interval_ms().to_string());
-    setting_label(hwnd, page, 2084, "显示显卡");
+    // v2.9.7: the GPU picker (2099) is folded into the GPU device row next to
+    // 占用/温度; its former standalone 「显示显卡」 label (2084) is gone.
     if let Some(combo) = setting_combo(hwnd, page, 2099) {
         SendMessageW(
             combo,
@@ -7887,6 +8877,38 @@ unsafe fn build_topbar_page(hwnd: HWND) {
                 adapter.luid
             ));
             if current == luid_value || current == format!("index:{index}") {
+                selected = position;
+            }
+        }
+        SendMessageW(combo, CB_SETCURSEL, selected, 0);
+    }
+    // v2.9.7: the disk picker (2086) is folded into the 硬盘 device row next to
+    // 占用/温度; its former standalone 「显示硬盘」 label (2085) is gone.
+    if let Some(combo) = setting_combo(hwnd, page, 2086) {
+        SendMessageW(
+            combo,
+            CB_ADDSTRING,
+            0,
+            wide("自动（系统盘优先）").as_ptr() as LPARAM,
+        );
+        SendMessageW(combo, CB_SETITEMDATA, 0, 0);
+        let disks = laideskla::monitor::latest()
+            .map(|snapshot| snapshot.disks)
+            .unwrap_or_default();
+        let current = value.disk_drive();
+        let mut selected = 0usize;
+        for (index, disk) in disks.iter().enumerate() {
+            let drive = monitor_bar::drive_label(&disk.mount);
+            let name = disk.name.trim();
+            let label = if name.is_empty() {
+                format!("{drive} 本地磁盘")
+            } else {
+                format!("{drive} {name}")
+            };
+            let position =
+                SendMessageW(combo, CB_ADDSTRING, 0, wide(&label).as_ptr() as LPARAM) as usize;
+            SendMessageW(combo, CB_SETITEMDATA, position, index as LPARAM);
+            if current.eq_ignore_ascii_case(&drive) {
                 selected = position;
             }
         }
@@ -8131,6 +9153,81 @@ unsafe fn settings_command(hwnd: HWND, id: usize, notify: usize, _lp: LPARAM) {
         }
         return;
     }
+    if id == 2086 && notify == CBN_SELCHANGE {
+        let combo = GetDlgItem(hwnd, 2086);
+        let selected = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+        if selected >= 0 {
+            let value = if selected == 0 {
+                "auto".to_owned()
+            } else {
+                let disks = laideskla::monitor::latest()
+                    .map(|snapshot| snapshot.disks)
+                    .unwrap_or_default();
+                match disks.get(selected as usize - 1) {
+                    Some(disk) => {
+                        laideskla::monitor::model::normalize_disk_drive(&disk.mount)
+                    }
+                    None => "auto".to_owned(),
+                }
+            };
+            if let Err(error) = update_config(|document| document.set_disk_drive(&value)) {
+                settings_error(hwnd, "设置显示硬盘", &error);
+                return;
+            }
+            let normalized = laideskla::monitor::model::normalize_disk_drive(&value);
+            laideskla::monitor::set_disk_drive_preference(&normalized);
+            invalidate_topbar();
+            log_error(&format!("settings: diskDrive -> {normalized}"));
+        }
+        return;
+    }
+    if id == settings_layout::DATE_FORMAT_COMBO && notify == CBN_SELCHANGE {
+        // v2.9.9 (#5273/#5276): save the selected date format immediately and
+        // re-layout the right cluster (year formats widen the clock slot).
+        let combo = GetDlgItem(hwnd, settings_layout::DATE_FORMAT_COMBO as i32);
+        let selected = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+        if selected >= 0 {
+            let code = ConfigDocument::DATE_FORMAT_OPTIONS
+                .get(selected as usize)
+                .map(|(code, _)| *code)
+                .unwrap_or("dot");
+            if let Err(error) = update_config(|document| document.set_date_format(code)) {
+                settings_error(hwnd, "设置日期格式", &error);
+                return;
+            }
+            refresh_topbar_fonts();
+            log_error(&format!("settings: dateFormat -> {code}"));
+        }
+        return;
+    }
+    if settings_is_capsule(id) && notify == BN_CLICKED {
+        // v2.9.9 (#5196): each capsule half saves that item's own label
+        // language (cpuLabel/memLabel/diskLabel/gpuLabel) at once, repaints
+        // both halves and the top bar so the new label shows immediately.
+        let Some((spec, lang, _)) = settings_capsule_half(id) else {
+            return;
+        };
+        if let Err(error) =
+            update_config(|document| document.set_monitor_item_label_lang(spec.item, lang))
+        {
+            settings_error(hwnd, "设置标签语言", &error);
+            return;
+        }
+        invalidate_topbar();
+        let base = if id >= 2000 + settings_layout::CAPSULE_RIGHT_OFFSET {
+            id - settings_layout::CAPSULE_RIGHT_OFFSET
+        } else {
+            id
+        };
+        for control_id in [base, base + settings_layout::CAPSULE_RIGHT_OFFSET] {
+            let control = GetDlgItem(hwnd, control_id as i32);
+            if !control.is_null() {
+                InvalidateRect(control, null(), 1);
+            }
+        }
+        log_error(&format!("settings: {}Label -> {lang}", spec.item));
+        return;
+    }
     if id == 2093 && notify == CBN_SELCHANGE {
         let combo = GetDlgItem(hwnd, 2093);
         let selected = SendMessageW(combo, CB_GETCURSEL, 0, 0);
@@ -8308,12 +9405,34 @@ unsafe fn settings_command(hwnd: HWND, id: usize, notify: usize, _lp: LPARAM) {
             {
                 settings_error(hwnd, "设置时钟格式", &error);
             } else {
-                invalidate_topbar();
+                // v2.9.9: the 12h AM/PM suffix widens the clock slot, so the
+                // search box and monitor band must be re-laid out as well.
+                refresh_topbar_fonts();
+            }
+        }
+        settings_layout::SHOW_SECONDS_CHECK => {
+            if let Err(error) = update_config(|document| {
+                document.set_show_seconds(setting_is_checked(hwnd, id))
+            }) {
+                settings_error(hwnd, "设置显示秒", &error);
+            } else {
+                refresh_topbar_fonts();
             }
         }
         2032 => set_topbar_option(hwnd, "showDate", setting_is_checked(hwnd, id)),
         2033 => set_topbar_option(hwnd, "showWeekday", setting_is_checked(hwnd, id)),
         2034 => set_topbar_option(hwnd, "showVersion", setting_is_checked(hwnd, id)),
+        2025 => {
+            // v2.9.7 (#5142): show/hide the top-bar search box immediately;
+            // hiding it also re-centres the monitor line in the freed width.
+            if let Err(error) =
+                update_config(|document| document.set_show_search(setting_is_checked(hwnd, id)))
+            {
+                settings_error(hwnd, "设置显示搜索框", &error);
+            } else {
+                refresh_topbar_fonts();
+            }
+        }
         2036..=2041 => {
             // 2036 network, 2037 cpu, 2038 memory, 2039 disk, 2040 gpu,
             // 2041 cpuTemperature (v2.9.3 split from the old temperature master).
@@ -8471,9 +9590,10 @@ unsafe fn invalidate_topbar() {
 }
 
 /// Re-applies the status-bar font to the search EDIT child (and its font-scaled
-/// position) and repaints the bar, so a `topbarFontSize` change is visible at once.
+/// position), honours `showSearch`, and repaints the bar, so a
+/// `topbarFontSize` / `showSearch` change is visible at once.
 unsafe fn refresh_topbar_fonts() {
-    let (bar, edit, dpi, width, font_base, twelve_hour) = {
+    let (bar, edit, dpi, width, font_base, twelve_hour, date_format, show_seconds, show_search) = {
         let s = settings_state();
         (
             s.bar_hwnd,
@@ -8482,6 +9602,9 @@ unsafe fn refresh_topbar_fonts() {
             s.screen_width,
             s.config.topbar_font_size(),
             s.config.clock_format() == "12h",
+            monitor_bar::DateFormat::parse(&s.config.date_format()),
+            s.config.show_seconds(),
+            s.config.show_search(),
         )
     };
     let fonts = monitor_bar::topbar_fonts(font_base);
@@ -8489,7 +9612,17 @@ unsafe fn refresh_topbar_fonts() {
         SetWindowPos(
             edit,
             null_mut(),
-            scale(bar_search_x(width, dpi, font_base, twelve_hour), dpi),
+            scale(
+                bar_search_x(
+                    width,
+                    dpi,
+                    font_base,
+                    twelve_hour,
+                    date_format,
+                    show_seconds,
+                ),
+                dpi,
+            ),
             scale(2, dpi),
             scale(BAR_SEARCH_W, dpi),
             scale(22, dpi),
@@ -8501,6 +9634,7 @@ unsafe fn refresh_topbar_fonts() {
             ui_font(dpi, fonts.bar, FONT_NORMAL) as usize,
             1,
         );
+        ShowWindow(edit, if show_search { SW_SHOW } else { SW_HIDE });
         InvalidateRect(edit, null(), 1);
     }
     if !bar.is_null() {
@@ -9533,6 +10667,7 @@ mod settings_window_tests {
                 overflow_items: Vec::new(),
                 traffic_popup_hwnd: null_mut(),
                 gpu_popup_hwnd: null_mut(),
+                disk_popup_hwnd: null_mut(),
                 settings_hwnd: null_mut(),
                 monitor: None,
                 tray_registered: false,
@@ -9625,6 +10760,282 @@ mod settings_window_tests {
                 SendMessageW(gpu_combo, 0x0146, 0, 0) >= 1,
                 "GPU adapter combo must at least offer 自动"
             );
+            // v2.9.6: the disk combo always offers 自动.
+            let disk_combo = GetDlgItem(hwnd, 2086);
+            assert!(
+                SendMessageW(disk_combo, 0x0146, 0, 0) >= 1,
+                "disk combo must at least offer 自动"
+            );
+            // v2.9.9 (#5196): each monitored item has an owner-drawn two-segment
+            // capsule: left English half (slot id) + right Chinese half (id+100).
+            let class_of = |control: HWND| -> String {
+                let mut buffer = [0u16; 32];
+                let length = GetClassNameW(control, buffer.as_mut_ptr(), buffer.len() as i32).max(0)
+                    as usize;
+                String::from_utf16_lossy(&buffer[..length])
+            };
+            let rect_of = |control: HWND| -> RECT {
+                let mut rect: RECT = zeroed();
+                GetWindowRect(control, &mut rect);
+                rect
+            };
+            let cpu_cap_en = GetDlgItem(hwnd, 2087);
+            let cpu_cap_zh = GetDlgItem(hwnd, 2187);
+            let mem_cap_en = GetDlgItem(hwnd, 2084);
+            let mem_cap_zh = GetDlgItem(hwnd, 2184);
+            let disk_cap_en = GetDlgItem(hwnd, 2088);
+            let disk_cap_zh = GetDlgItem(hwnd, 2188);
+            let gpu_cap_en = GetDlgItem(hwnd, 2089);
+            let gpu_cap_zh = GetDlgItem(hwnd, 2189);
+            for (control, text) in [
+                (cpu_cap_en, "CPU"),
+                (cpu_cap_zh, "CPU"),
+                (mem_cap_en, "MEM"),
+                (mem_cap_zh, "内存"),
+                (disk_cap_en, "DISK"),
+                (disk_cap_zh, "硬盘"),
+                (gpu_cap_en, "GPU"),
+                (gpu_cap_zh, "显卡"),
+            ] {
+                assert!(!control.is_null(), "capsule half {text} missing");
+                assert_eq!(class_of(control), "Button");
+                assert_eq!(settings_control_text(control), text);
+                assert_eq!(
+                    SendMessageW(control, 0x0146, 0, 0),
+                    0,
+                    "capsules must not be combos"
+                );
+            }
+            // v2.9.9 (#5273/#5276/#5284): clock date format dropdown + 显示秒.
+            let date_label = GetDlgItem(hwnd, settings_layout::DATE_FORMAT_LABEL as i32);
+            let date_combo = GetDlgItem(hwnd, settings_layout::DATE_FORMAT_COMBO as i32);
+            let seconds_check = GetDlgItem(hwnd, settings_layout::SHOW_SECONDS_CHECK as i32);
+            assert!(!date_label.is_null() && !date_combo.is_null() && !seconds_check.is_null());
+            assert_eq!(settings_control_text(date_label), "日期格式");
+            assert_eq!(settings_control_text(seconds_check), "显示秒");
+            assert_eq!(class_of(date_combo), "ComboBox");
+            assert_eq!(
+                SendMessageW(date_combo, 0x0146, 0, 0),
+                ConfigDocument::DATE_FORMAT_OPTIONS.len() as isize,
+                "date format combo must offer all six formats"
+            );
+            // v2.9.7 (#5130/#5142): 显示搜索框 exists on the 显示版本号 row.
+            let search_check = GetDlgItem(hwnd, 2025);
+            assert!(!search_check.is_null(), "显示搜索框 checkbox missing");
+            assert_eq!(settings_control_text(search_check), "显示搜索框");
+            let version_check = GetDlgItem(hwnd, 2034);
+            let cpu_label = GetDlgItem(hwnd, 2048);
+            let mem_label = GetDlgItem(hwnd, 2085);
+            let disk_label = GetDlgItem(hwnd, 2049);
+            let gpu_label = GetDlgItem(hwnd, 2083);
+            let cpu_usage = GetDlgItem(hwnd, 2037);
+            let cpu_temp = GetDlgItem(hwnd, 2041);
+            let mem_usage = GetDlgItem(hwnd, 2038);
+            let disk_usage = GetDlgItem(hwnd, 2039);
+            let disk_temp = GetDlgItem(hwnd, 2046);
+            let gpu_usage = GetDlgItem(hwnd, 2040);
+            let gpu_temp = GetDlgItem(hwnd, 2047);
+            let net_check = GetDlgItem(hwnd, 2036);
+            let net_up = GetDlgItem(hwnd, 2044);
+            let net_down = GetDlgItem(hwnd, 2045);
+            let refresh_edit = GetDlgItem(hwnd, 2043);
+            let search_rect = rect_of(search_check);
+            let version_rect = rect_of(version_check);
+            assert_eq!(search_rect.top, version_rect.top, "2025 与 2034 同一行");
+            assert!(search_rect.left >= version_rect.right);
+            // Date format controls share one row in the clock section.
+            let date_label_rect = rect_of(date_label);
+            let date_combo_rect = rect_of(date_combo);
+            let seconds_rect = rect_of(seconds_check);
+            assert_eq!(date_label_rect.top, date_combo_rect.top);
+            assert_eq!(date_combo_rect.top, seconds_rect.top);
+            assert!(date_label_rect.right < date_combo_rect.left);
+            assert!(date_combo_rect.right < seconds_rect.left);
+            // Unified monitor columns v2.9.9 (#5196/#5214/#5227):
+            // label x=224 w=44 | capsule x=272 w=120 | 占用 x=404 | 温度 x=504.
+            let content_left = rect_of(cpu_label).left;
+            let content_top = rect_of(cpu_label).top - scale(344, 96);
+            for (label, cap_en, cap_zh, usage, temp) in [
+                (cpu_label, cpu_cap_en, cpu_cap_zh, cpu_usage, Some(cpu_temp)),
+                (mem_label, mem_cap_en, mem_cap_zh, mem_usage, None),
+                (disk_label, disk_cap_en, disk_cap_zh, disk_usage, Some(disk_temp)),
+                (gpu_label, gpu_cap_en, gpu_cap_zh, gpu_usage, Some(gpu_temp)),
+            ] {
+                let label_rect = rect_of(label);
+                let en_rect = rect_of(cap_en);
+                let zh_rect = rect_of(cap_zh);
+                let usage_rect = rect_of(usage);
+                assert_eq!(label_rect.left - content_left, 0);
+                assert_eq!(label_rect.right - label_rect.left, scale(44, 96));
+                assert_eq!(en_rect.left - content_left, scale(48, 96));
+                assert_eq!(en_rect.right - en_rect.left, scale(60, 96));
+                assert_eq!(zh_rect.left, en_rect.right, "capsule halves touch");
+                assert_eq!(zh_rect.right - zh_rect.left, scale(60, 96));
+                assert_eq!(en_rect.top, usage_rect.top);
+                assert_eq!(zh_rect.top, usage_rect.top);
+                assert_eq!(usage_rect.left - content_left, scale(180, 96));
+                assert_eq!(usage_rect.right - usage_rect.left, scale(92, 96));
+                assert_eq!(settings_control_text(usage), "占用");
+                if let Some(temp) = temp {
+                    let temp_rect = rect_of(temp);
+                    assert_eq!(temp_rect.top, usage_rect.top);
+                    assert_eq!(temp_rect.left - content_left, scale(280, 96));
+                    assert_eq!(temp_rect.right - temp_rect.left, scale(92, 96));
+                    assert_eq!(settings_control_text(temp), "温度");
+                }
+            }
+            assert_eq!(settings_control_text(mem_label), "内存");
+            // Network row checkboxes align with the two shared check columns.
+            let net_rect = rect_of(net_check);
+            let up_rect = rect_of(net_up);
+            let down_rect = rect_of(net_down);
+            assert_eq!(up_rect.top, net_rect.top);
+            assert_eq!(down_rect.top, net_rect.top);
+            assert_eq!(up_rect.left - content_left, scale(180, 96));
+            assert_eq!(down_rect.left - content_left, scale(280, 96));
+            assert_eq!(up_rect.right - up_rect.left, scale(92, 96));
+            assert_eq!(down_rect.right - down_rect.left, scale(92, 96));
+            assert!(net_rect.right < up_rect.left);
+            // Pickers: both x=272..876 on their own rows directly below 硬盘/GPU.
+            let disk_combo_rect = rect_of(disk_combo);
+            let gpu_combo_rect = rect_of(gpu_combo);
+            assert!(disk_combo_rect.top > rect_of(disk_temp).bottom);
+            assert_eq!(disk_combo_rect.left - content_left, scale(48, 96));
+            assert_eq!(disk_combo_rect.right - content_left, scale(652, 96));
+            assert_eq!(disk_combo_rect.right - disk_combo_rect.left, scale(604, 96));
+            assert!(gpu_combo_rect.top > rect_of(gpu_temp).bottom);
+            assert_eq!(gpu_combo_rect.left - content_left, scale(48, 96));
+            assert_eq!(gpu_combo_rect.right - content_left, scale(652, 96));
+            assert_eq!(gpu_combo_rect.right - gpu_combo_rect.left, scale(604, 96));
+            assert_eq!(disk_combo_rect.left, gpu_combo_rect.left);
+            assert_eq!(disk_combo_rect.right, gpu_combo_rect.right);
+            // Vertical order: CPU -> 内存 -> 硬盘 -> 显示硬盘 -> GPU -> 显示显卡 -> 刷新.
+            let order = [
+                rect_of(cpu_usage).top,
+                rect_of(mem_usage).top,
+                rect_of(disk_usage).top,
+                disk_combo_rect.top,
+                rect_of(gpu_usage).top,
+                gpu_combo_rect.top,
+                rect_of(refresh_edit).top,
+            ];
+            assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "order {order:?}");
+            assert_eq!(rect_of(refresh_edit).left - content_left, scale(180, 96));
+            assert!(rect_of(refresh_edit).bottom - content_top <= scale(600, 96));
+            // Clicking a capsule half saves that item's own label language
+            // immediately; the two halves derive their selected state from the
+            // saved config. Also verify the date format combo and 显示秒.
+            {
+                let capsule_dir = std::env::temp_dir().join(format!(
+                    "laideskla-settings-capsule-test-{}",
+                    std::process::id()
+                ));
+                let _ = fs::remove_dir_all(&capsule_dir);
+                let _ = fs::create_dir_all(&capsule_dir);
+                let previous_dir = std::env::var_os("LAIDESKLA_CONFIG_DIR");
+                std::env::set_var("LAIDESKLA_CONFIG_DIR", &capsule_dir);
+                let document = ConfigDocument::load_default();
+                match previous_dir {
+                    Some(value) => std::env::set_var("LAIDESKLA_CONFIG_DIR", value),
+                    None => std::env::remove_var("LAIDESKLA_CONFIG_DIR"),
+                }
+                settings_state().config = document;
+                let config_file = settings_state()
+                    .config
+                    .source()
+                    .expect("temp config document must have a source")
+                    .to_path_buf();
+                let saved = |key: &str| -> String {
+                    fs::read_to_string(&config_file)
+                        .ok()
+                        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                        .and_then(|value| value.get(key).cloned())
+                        .and_then(|value| match value {
+                            serde_json::Value::String(text) => Some(text),
+                            other => Some(other.to_string()),
+                        })
+                        .unwrap_or_default()
+                };
+                assert_eq!(settings_state().config.monitor_item_label_lang("cpu"), "en");
+                assert!(settings_capsule_selected(2087) && !settings_capsule_selected(2187));
+                assert!(settings_capsule_selected(2084) && !settings_capsule_selected(2184));
+                assert!(settings_capsule_selected(2088) && !settings_capsule_selected(2188));
+                assert!(settings_capsule_selected(2089) && !settings_capsule_selected(2189));
+                // Click MEM -> 内存 (right half 2184).
+                SendMessageW(
+                    hwnd,
+                    WM_COMMAND,
+                    (BN_CLICKED << 16) | 2184,
+                    mem_cap_zh as LPARAM,
+                );
+                pump_messages(40);
+                assert_eq!(settings_state().config.monitor_item_label_lang("mem"), "zh");
+                assert_eq!(settings_state().config.monitor_item_label_lang("cpu"), "en");
+                assert_eq!(settings_state().config.monitor_item_label_lang("gpu"), "en");
+                assert!(settings_capsule_selected(2184) && !settings_capsule_selected(2084));
+                assert_eq!(saved("memLabel"), "zh");
+                // Click GPU -> 显卡 (right half 2189), DISK -> 硬盘 (2188), CPU -> CPU zh (2187).
+                for (half_id, control, item, key) in [
+                    (2189, gpu_cap_zh, "gpu", "gpuLabel"),
+                    (2188, disk_cap_zh, "disk", "diskLabel"),
+                    (2187, cpu_cap_zh, "cpu", "cpuLabel"),
+                ] {
+                    SendMessageW(
+                        hwnd,
+                        WM_COMMAND,
+                        (BN_CLICKED << 16) | half_id,
+                        control as LPARAM,
+                    );
+                    pump_messages(40);
+                    assert_eq!(settings_state().config.monitor_item_label_lang(item), "zh");
+                    assert_eq!(saved(key), "zh");
+                }
+                // Independent switch back: CPU -> left half 2087 => en only for CPU.
+                SendMessageW(
+                    hwnd,
+                    WM_COMMAND,
+                    (BN_CLICKED << 16) | 2087,
+                    cpu_cap_en as LPARAM,
+                );
+                pump_messages(40);
+                assert_eq!(settings_state().config.monitor_item_label_lang("cpu"), "en");
+                assert_eq!(settings_state().config.monitor_item_label_lang("mem"), "zh");
+                assert_eq!(settings_state().config.monitor_item_label_lang("gpu"), "zh");
+                assert_eq!(settings_state().config.monitor_item_label_lang("disk"), "zh");
+                assert_eq!(saved("cpuLabel"), "en");
+                // Date format combo: select ymd_zh (index 3) and save immediately.
+                SendMessageW(date_combo, CB_SETCURSEL, 3, 0);
+                SendMessageW(
+                    hwnd,
+                    WM_COMMAND,
+                    (CBN_SELCHANGE << 16) | settings_layout::DATE_FORMAT_COMBO,
+                    date_combo as LPARAM,
+                );
+                pump_messages(40);
+                assert_eq!(settings_state().config.date_format(), "ymd_zh");
+                assert_eq!(saved("dateFormat"), "ymd_zh");
+                SendMessageW(date_combo, CB_SETCURSEL, 0, 0);
+                SendMessageW(
+                    hwnd,
+                    WM_COMMAND,
+                    (CBN_SELCHANGE << 16) | settings_layout::DATE_FORMAT_COMBO,
+                    date_combo as LPARAM,
+                );
+                pump_messages(40);
+                assert_eq!(settings_state().config.date_format(), "dot");
+                // 显示秒 checkbox (2028) toggles and saves immediately.
+                assert!(!settings_state().config.show_seconds());
+                SendMessageW(
+                    hwnd,
+                    WM_COMMAND,
+                    (BN_CLICKED << 16) | settings_layout::SHOW_SECONDS_CHECK,
+                    seconds_check as LPARAM,
+                );
+                pump_messages(40);
+                assert!(settings_state().config.show_seconds());
+                assert_eq!(saved("showSeconds"), "true");
+                let _ = fs::remove_dir_all(&capsule_dir);
+            }
             // Apply the largest sizes in memory, rebuild the navigation and every
             // page, and verify each control's text still fits its slot when
             // measured at 150% DPI (the layout itself stays in DIPs and scales
@@ -9675,23 +11086,110 @@ mod settings_window_tests {
                     let (_, size, weight) = settings_text_style(slot.id);
                     let inset_dip = match slot.kind {
                         laideskla::settings_layout::SlotKind::Check => 29,
+                        laideskla::settings_layout::SlotKind::Capsule => 8,
                         laideskla::settings_layout::SlotKind::Button => 12,
                         laideskla::settings_layout::SlotKind::Combo => 10,
                         laideskla::settings_layout::SlotKind::Edit => 8,
                         laideskla::settings_layout::SlotKind::Label => 0,
                     };
-                    let available_px = scale((slot.w - inset_dip).max(1), 144);
+                    // A capsule slot spans both 60 DIP halves; its text is drawn
+                    // inside one half, so measure against the half width.
+                    let slot_w = if slot.kind == laideskla::settings_layout::SlotKind::Capsule {
+                        slot.w / 2
+                    } else {
+                        slot.w
+                    };
+                    let available_px = scale((slot_w - inset_dip).max(1), 144);
                     let used_px = measure_text_px(144, size, weight, &label);
                     assert!(
                         used_px <= available_px,
                         "150% dpi max font: page {page} slot {} text {label:?} needs {used_px}px > {available_px}px",
                         slot.id
                     );
+                    if slot.kind == laideskla::settings_layout::SlotKind::Capsule {
+                        let right_id = slot.id + laideskla::settings_layout::CAPSULE_RIGHT_OFFSET;
+                        let right = GetDlgItem(hwnd, right_id as i32);
+                        assert!(!right.is_null(), "capsule right half {right_id} missing");
+                        let right_label = settings_control_text(right);
+                        let used_right = measure_text_px(144, size, weight, &right_label);
+                        assert!(
+                            used_right <= available_px,
+                            "150% dpi max font: page {page} capsule {right_id} text {right_label:?} needs {used_right}px > {available_px}px"
+                        );
+                    }
                 }
+            }
+            // v2.9.7 (#5142): toggling showSearch calls refresh_topbar_fonts, which
+            // must show/hide the real search EDIT child window. Use a real child
+            // EDIT as the search box and the settings window as the bar handle.
+            let search_edit = CreateWindowExW(
+                0,
+                wide("EDIT").as_ptr(),
+                wide("").as_ptr(),
+                WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
+                0,
+                0,
+                scale(BAR_SEARCH_W, 96),
+                scale(22, 96),
+                hwnd,
+                0usize as *mut c_void,
+                instance,
+                null(),
+            );
+            assert!(!search_edit.is_null(), "test search edit not created");
+            {
+                let mut s = state().lock().unwrap();
+                s.bar_hwnd = hwnd;
+                s.search_hwnd = search_edit;
+                s.config.set_show_search(true);
+            }
+            refresh_topbar_fonts();
+            pump_messages(40);
+            assert!(
+                IsWindowVisible(search_edit) != 0,
+                "showSearch=true must show the search edit"
+            );
+            state().lock().unwrap().config.set_show_search(false);
+            refresh_topbar_fonts();
+            pump_messages(40);
+            assert!(
+                IsWindowVisible(search_edit) == 0,
+                "showSearch=false must hide the search edit"
+            );
+            {
+                let mut s = state().lock().unwrap();
+                s.config.set_show_search(true);
+            }
+            refresh_topbar_fonts();
+            pump_messages(40);
+            assert!(
+                IsWindowVisible(search_edit) != 0,
+                "showSearch=true again must show the search edit"
+            );
+            DestroyWindow(search_edit);
+            {
+                let mut s = state().lock().unwrap();
+                s.search_hwnd = null_mut();
+                s.bar_hwnd = null_mut();
             }
             DestroyWindow(hwnd);
             pump_messages(100);
             assert!(settings_state().settings_hwnd.is_null());
+            // v2.9.6 disk details popup: opens below the bar, paints its empty
+            // state (no snapshot yet) and closes through destroy_disk_popup.
+            let _ = register_class(instance, CLASS_DISK, Some(disk_popup_proc));
+            show_disk_popup(scale(400, 96));
+            pump_messages(80);
+            let disk_popup = state().lock().unwrap().disk_popup_hwnd;
+            assert!(!disk_popup.is_null(), "disk popup handle was not stored");
+            UpdateWindow(disk_popup);
+            pump_messages(40);
+            destroy_disk_popup(disk_popup);
+            pump_messages(80);
+            assert!(
+                state().lock().unwrap().disk_popup_hwnd.is_null(),
+                "disk popup handle must clear on destroy"
+            );
         }
     }
 
@@ -9716,6 +11214,17 @@ mod settings_window_tests {
     }
 
     #[test]
+    fn disk_popup_height_covers_header_rates_and_every_volume() {
+        assert_eq!(disk_popup_height_dip(0), 212);
+        assert_eq!(disk_popup_height_dip(1), 212);
+        assert_eq!(disk_popup_height_dip(2), 258);
+        assert_eq!(disk_popup_height_dip(3), 304);
+        assert!(disk_popup_height_dip(3) > disk_popup_height_dip(1));
+        // Same 46 DIP row stride as the detailed-traffic and GPU popups.
+        assert_eq!(disk_popup_height_dip(2) - disk_popup_height_dip(1), 46);
+    }
+
+    #[test]
     fn topbar_review_button_removed_and_monitor_band_follows_partitions() {
         // The monitor band starts 8 DIP right of the last partition button and
         // ends 8 DIP before the font-scaled version slot.
@@ -9728,31 +11237,145 @@ mod settings_window_tests {
             assert_eq!(bar_monitor_left(1920, 96, base), expected);
             assert!(bar_monitor_left(1920, 96, base) > BAR_PARTITIONS_RIGHT_DIP);
         }
+        // v2.9.9 (#5273/#5276/#5284): year formats and seconds widen the clock
+        // slot and push the whole right cluster / monitor band left together.
+        for base in TOPBAR_FONT_MIN..=TOPBAR_FONT_MAX {
+            let dot = monitor_bar::topbar_clock_width(base, false, monitor_bar::DateFormat::Dot, false);
+            let ymd = monitor_bar::topbar_clock_width(base, false, monitor_bar::DateFormat::YmdZh, false);
+            let secs = monitor_bar::topbar_clock_width(base, false, monitor_bar::DateFormat::Dot, true);
+            let all = monitor_bar::topbar_clock_width(base, true, monitor_bar::DateFormat::YmdZh, true);
+            assert_eq!(ymd - dot, (48 * base + 6) / 13, "year format width at base {base}");
+            assert_eq!(secs - dot, (28 * base + 6) / 13, "seconds width at base {base}");
+            assert!(ymd > dot && secs > dot);
+            if base == 13 {
+                assert!(ymd - dot >= 40 && secs - dot >= 28);
+            }
+            assert!(all > ymd && all > secs);
+            let right_dot = bar_monitor_right(1920, 96, base, false, monitor_bar::DateFormat::Dot, false, true);
+            let right_all = bar_monitor_right(1920, 96, base, true, monitor_bar::DateFormat::YmdZh, true, true);
+            assert_eq!(right_dot - right_all, all - dot);
+            let left = bar_monitor_left(1920, 96, base);
+            assert!(right_all > left, "clock must never overlap the monitor band");
+        }
         // 100% and 150% DPI: the monitor band fits between partition buttons
-        // and version slot at both 24h and 12h formats, and the fixed-width
-        // line is centred in it (gaps left/right differ by at most 1 px).
+        // and version slot for every clock style, with the search box shown or
+        // hidden, and the fixed-width line is centred in it.
+        let formats = [
+            monitor_bar::DateFormat::Dot,
+            monitor_bar::DateFormat::YmdZh,
+        ];
         for (width, dpi) in [(1920, 96), (2560, 144)] {
             for base in [TOPBAR_FONT_MIN, 13, TOPBAR_FONT_MAX] {
-                for twelve_hour in [false, true] {
-                    let left = bar_monitor_left(width, dpi, base);
-                    let right = bar_monitor_right(width, dpi, base, twelve_hour);
-                    assert!(
-                        right > left + 200,
-                        "width={width} dpi={dpi} base={base} twelve_hour={twelve_hour}: right={right} left={left}"
-                    );
-                    let band_left_px = scale(left, dpi);
-                    let band_right_px = scale(right, dpi);
-                    // A sample constant tier width (traffic + CPU + MEM).
-                    let total_px = scale(360, dpi);
-                    let start = monitor_bar::centered_offset(band_left_px, band_right_px, total_px);
-                    let left_gap = start - band_left_px;
-                    let right_gap = band_right_px - (start + total_px);
-                    assert!(start >= band_left_px);
-                    assert!(start + total_px <= band_right_px);
-                    assert!(
-                        (left_gap - right_gap).abs() <= 1,
-                        "not centred: width={width} dpi={dpi} base={base} twelve_hour={twelve_hour} left_gap={left_gap} right_gap={right_gap}"
-                    );
+                for date_format in formats {
+                    for show_seconds in [false, true] {
+                        for twelve_hour in [false, true] {
+                            let left = bar_monitor_left(width, dpi, base);
+                            for show_search in [true, false] {
+                                let right = bar_monitor_right(
+                                    width,
+                                    dpi,
+                                    base,
+                                    twelve_hour,
+                                    date_format,
+                                    show_seconds,
+                                    show_search,
+                                );
+                                assert!(
+                                    right > left + 200,
+                                    "width={width} dpi={dpi} base={base} twelve_hour={twelve_hour} date={date_format:?} seconds={show_seconds} show_search={show_search}: right={right} left={left}"
+                                );
+                                let band_left_px = scale(left, dpi);
+                                let band_right_px = scale(right, dpi);
+                                let total_px = scale(360, dpi);
+                                let start = monitor_bar::centered_offset(
+                                    band_left_px,
+                                    band_right_px,
+                                    total_px,
+                                );
+                                let left_gap = start - band_left_px;
+                                let right_gap = band_right_px - (start + total_px);
+                                assert!(start >= band_left_px);
+                                assert!(start + total_px <= band_right_px);
+                                assert!(
+                                    (left_gap - right_gap).abs() <= 1,
+                                    "not centred: width={width} dpi={dpi} base={base} twelve_hour={twelve_hour} date={date_format:?} seconds={show_seconds} show_search={show_search} left_gap={left_gap} right_gap={right_gap}"
+                                );
+                            }
+                            // Hiding the search box releases its BAR_SEARCH_W band
+                            // plus the 8 DIP gap before 工作分区 to the monitor line.
+                            let with_search = bar_monitor_right(
+                                width,
+                                dpi,
+                                base,
+                                twelve_hour,
+                                date_format,
+                                show_seconds,
+                                true,
+                            );
+                            let without_search = bar_monitor_right(
+                                width,
+                                dpi,
+                                base,
+                                twelve_hour,
+                                date_format,
+                                show_seconds,
+                                false,
+                            );
+                            assert_eq!(without_search - with_search, BAR_SEARCH_W + 8);
+                            let work_x = bar_work_x(
+                                width,
+                                dpi,
+                                base,
+                                twelve_hour,
+                                date_format,
+                                show_seconds,
+                            );
+                            assert_eq!(
+                                without_search,
+                                bar_version_x(
+                                    width,
+                                    dpi,
+                                    base,
+                                    twelve_hour,
+                                    date_format,
+                                    show_seconds,
+                                    false,
+                                ) - BAR_MONITOR_GAP_DIP
+                            );
+                            assert!(without_search < work_x - BAR_MONITOR_GAP_DIP);
+                            assert_eq!(
+                                bar_version_x(
+                                    width,
+                                    dpi,
+                                    base,
+                                    twelve_hour,
+                                    date_format,
+                                    show_seconds,
+                                    false,
+                                ),
+                                work_x - monitor_bar::topbar_version_slot(base)
+                            );
+                            assert_eq!(
+                                bar_version_x(
+                                    width,
+                                    dpi,
+                                    base,
+                                    twelve_hour,
+                                    date_format,
+                                    show_seconds,
+                                    true,
+                                ),
+                                bar_search_x(
+                                    width,
+                                    dpi,
+                                    base,
+                                    twelve_hour,
+                                    date_format,
+                                    show_seconds,
+                                ) - monitor_bar::topbar_version_slot(base)
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -9761,6 +11384,30 @@ mod settings_window_tests {
         let label_limit = BAR_BTN_X - 8;
         assert!(label_limit < BAR_BTN_X);
         assert!(expected > label_limit);
+    }
+
+    #[test]
+    fn partition_buttons_fit_number_badge_and_four_cjk_glyphs_at_max_font() {
+        // v2.9.9 (#5240/#5249/#5257): badge 15 DIP at 5 DIP from the left edge,
+        // 4 DIP gap, then the title. Both the 2/3/4 buttons and 工作分区 (5) must
+        // fit four CJK glyphs at the 16 DIP maximum top-bar font.
+        assert_eq!(BAR_BADGE_SIZE_DIP, 15);
+        assert_eq!(BAR_BADGE_LEFT_DIP, 5);
+        assert_eq!(BAR_BADGE_GAP_DIP, 4);
+        let text_left = BAR_BADGE_LEFT_DIP + BAR_BADGE_SIZE_DIP + BAR_BADGE_GAP_DIP;
+        let cjk_worst = 4 * TOPBAR_FONT_MAX;
+        for (name, width) in [("partition", BAR_BTN_W), ("work", BAR_WORK_W)] {
+            let available = width - text_left;
+            assert!(
+                available >= cjk_worst,
+                "{name} button leaves {available} DIP after the badge but 4 CJK glyphs need {cjk_worst}"
+            );
+        }
+        // 2 DIP gap between neighbouring partition buttons, like before.
+        assert!(BAR_BTN_STEP > BAR_BTN_W);
+        assert!(BAR_BTN_STEP - BAR_BTN_W >= 2);
+        // Work button also fits the lock glyph at the 16 DIP maximum font.
+        assert!(BAR_WORK_W - text_left >= cjk_worst + 4 + 18);
     }
 
     #[test]

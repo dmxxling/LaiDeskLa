@@ -10,6 +10,10 @@
 //! with error 5, and the whole item is skipped with one note); USB enclosures and RAID
 //! cards usually do not report temperatures; only reads, no SMART commands, no writes.
 //!
+//! v2.9.6 also reads each volume's friendly name: the physical disk vendor/model
+//! from `IOCTL_STORAGE_QUERY_PROPERTY` with `StorageDeviceProperty`
+//! (`STORAGE_DEVICE_DESCRIPTOR`), falling back to the volume label.
+//!
 //! Parsing is done by byte offset on little-endian fields: the output buffer is only
 //! 8-byte aligned, so casting it to the struct would be UB.
 
@@ -60,6 +64,52 @@ pub fn normalize_temp(raw: i32) -> Option<i32> {
     }
 }
 
+/// Model name from a `STORAGE_DEVICE_DESCRIPTOR` (`StorageDeviceProperty`).
+/// Offsets 12 and 16 are `VendorIdOffset` and `ProductIdOffset`, each pointing
+/// at a NUL-terminated string inside the buffer. Empty/missing strings are
+/// skipped; whitespace is collapsed and the result is capped at 64 characters
+/// so the popup title stays on one line.
+pub fn parse_device_name(buffer: &[u8]) -> Option<String> {
+    if buffer.len() < 36 {
+        return None;
+    }
+    let size = u32_at(buffer, 4)? as usize;
+    if size < 36 {
+        return None;
+    }
+    let limit = size.min(buffer.len());
+    let read_cstr = |offset: usize| -> Option<String> {
+        if offset == 0 || offset >= limit {
+            return None;
+        }
+        let tail = &buffer[offset..limit];
+        let end = tail.iter().position(|&byte| byte == 0).unwrap_or(tail.len());
+        let text = String::from_utf8_lossy(&tail[..end]);
+        let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!collapsed.is_empty()).then_some(collapsed)
+    };
+    let vendor = read_cstr(u32_at(buffer, 12)? as usize);
+    let product = read_cstr(u32_at(buffer, 16)? as usize);
+    let mut name = String::new();
+    if let Some(vendor) = vendor {
+        name.push_str(&vendor);
+    }
+    if let Some(product) = product {
+        let duplicate = name.eq_ignore_ascii_case(&product);
+        if !name.is_empty() && !duplicate {
+            name.push(' ');
+        }
+        if !duplicate {
+            name.push_str(&product);
+        }
+    }
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some(name.chars().take(64).collect::<String>().trim().to_owned())
+}
+
 /// Parse a `STORAGE_TEMPERATURE_DATA_DESCRIPTOR`. The error is a short ASCII reason code.
 pub fn parse_descriptor(buffer: &[u8]) -> Result<TempDescriptor, &'static str> {
     if buffer.len() < DESCRIPTOR_HEADER {
@@ -97,7 +147,7 @@ pub fn parse_descriptor(buffer: &[u8]) -> Result<TempDescriptor, &'static str> {
 
 #[cfg(windows)]
 mod win {
-    use super::parse_descriptor;
+    use super::{parse_descriptor, parse_device_name};
     use crate::monitor::model::{DiskTemp, Volume};
 
     use std::ffi::c_void;
@@ -109,11 +159,12 @@ mod win {
         GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        CreateFileW, GetVolumeInformationW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Ioctl::{
-        PropertyStandardQuery, StorageDeviceTemperatureProperty, IOCTL_STORAGE_GET_DEVICE_NUMBER,
-        IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_DEVICE_NUMBER, STORAGE_PROPERTY_QUERY,
+        PropertyStandardQuery, StorageDeviceProperty, StorageDeviceTemperatureProperty,
+        IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_DEVICE_NUMBER,
+        STORAGE_PROPERTY_QUERY,
     };
     use windows_sys::Win32::System::IO::DeviceIoControl;
 
@@ -129,11 +180,15 @@ mod win {
     }
 
     fn open_device(path: &str) -> Result<HANDLE, OpenError> {
+        open_device_with_access(path, GENERIC_READ)
+    }
+
+    fn open_device_with_access(path: &str, access: u32) -> Result<HANDLE, OpenError> {
         let wide_path = wide(path);
         let handle = unsafe {
             CreateFileW(
                 wide_path.as_ptr(),
-                GENERIC_READ,
+                access,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 std::ptr::null(),
                 OPEN_EXISTING,
@@ -291,10 +346,84 @@ mod win {
             }
         }
     }
+
+    /// Physical disk vendor/product model behind a volume root (`C:\\`), from
+    /// `IOCTL_STORAGE_QUERY_PROPERTY` with `StorageDeviceProperty`. Opens the
+    /// volume with zero desired access so no administrator rights are needed.
+    pub fn query_storage_name(root: &str) -> Option<String> {
+        let cleaned = root.trim_end_matches(['\\', '/']);
+        // Only local drive roots (`C:`) are queried here, not UNC shares.
+        if cleaned.len() != 2 {
+            return None;
+        }
+        let handle = open_device_with_access(&format!("\\\\.\\{cleaned}"), 0).ok()?;
+        let query = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        let mut buffer = vec![0u64; QUERY_BUF_BYTES / 8];
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                &query as *const STORAGE_PROPERTY_QUERY as *const c_void,
+                std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+                buffer.as_mut_ptr() as *mut c_void,
+                QUERY_BUF_BYTES as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        unsafe { CloseHandle(handle) };
+        if ok == 0 || returned == 0 {
+            return None;
+        }
+        let length = (returned as usize).min(QUERY_BUF_BYTES);
+        let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr() as *const u8, length) };
+        parse_device_name(bytes)
+    }
+
+    /// Volume label (`GetVolumeInformationW`), used when the physical disk does
+    /// not report a model name. Empty labels are treated as missing.
+    pub fn volume_label(root: &str) -> Option<String> {
+        let wide_root = wide(root);
+        let mut label = vec![0u16; 261];
+        let mut serial: u32 = 0;
+        let mut max_component: u32 = 0;
+        let mut flags: u32 = 0;
+        let ok = unsafe {
+            GetVolumeInformationW(
+                wide_root.as_ptr(),
+                label.as_mut_ptr(),
+                label.len() as u32,
+                &mut serial,
+                &mut max_component,
+                &mut flags,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let text = crate::monitor::sysinfo::wide_to_string(label.as_ptr());
+        let trimmed = text.trim().to_owned();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
+
+    /// Friendly name for a volume root: physical disk model first, then the
+    /// volume label, else an empty string (the UI falls back to `本地磁盘`).
+    pub fn volume_name(root: &str) -> String {
+        query_storage_name(root)
+            .or_else(|| volume_label(root))
+            .unwrap_or_default()
+    }
 }
 
 #[cfg(windows)]
-pub use win::{attach_to_volumes, probe};
+pub use win::{attach_to_volumes, probe, query_storage_name, volume_label, volume_name};
 
 #[cfg(test)]
 mod tests {
@@ -377,5 +506,68 @@ mod tests {
         assert_eq!(normalize_temp(TEMP_NOT_REPORTED), None);
         assert_eq!(normalize_temp(200), None);
         assert_eq!(normalize_temp(-100), None);
+    }
+
+    /// Build a `STORAGE_DEVICE_DESCRIPTOR` with vendor/product strings.
+    fn device_descriptor(vendor: &str, product: &str) -> Vec<u8> {
+        let mut buffer = vec![0u8; 36];
+        buffer[0..4].copy_from_slice(&1u32.to_le_bytes()); // Version
+        let vendor_offset = buffer.len() as u32;
+        buffer.extend_from_slice(vendor.as_bytes());
+        buffer.push(0);
+        let product_offset = buffer.len() as u32;
+        buffer.extend_from_slice(product.as_bytes());
+        buffer.push(0);
+        buffer[12..16].copy_from_slice(&vendor_offset.to_le_bytes());
+        buffer[16..20].copy_from_slice(&product_offset.to_le_bytes());
+        let size = buffer.len() as u32;
+        buffer[4..8].copy_from_slice(&size.to_le_bytes());
+        buffer
+    }
+
+    #[test]
+    fn parses_vendor_and_product_from_a_device_descriptor() {
+        assert_eq!(
+            parse_device_name(&device_descriptor("NVMe", "Samsung SSD 980 PRO 1TB")),
+            Some("NVMe Samsung SSD 980 PRO 1TB".to_owned())
+        );
+        assert_eq!(
+            parse_device_name(&device_descriptor("ATA     ", "  WDC WD10EZEX  ")),
+            Some("ATA WDC WD10EZEX".to_owned())
+        );
+        // A product that repeats the vendor is not doubled.
+        assert_eq!(
+            parse_device_name(&device_descriptor("TOSHIBA", "TOSHIBA")),
+            Some("TOSHIBA".to_owned())
+        );
+        // Only a product (or only a vendor) still names the disk.
+        assert_eq!(
+            parse_device_name(&device_descriptor("", "Micron 3400 NVMe")),
+            Some("Micron 3400 NVMe".to_owned())
+        );
+        assert_eq!(
+            parse_device_name(&device_descriptor("Kingston", "")),
+            Some("Kingston".to_owned())
+        );
+    }
+
+    #[test]
+    fn empty_or_truncated_device_descriptors_return_none() {
+        assert_eq!(parse_device_name(&[]), None);
+        assert_eq!(parse_device_name(&[0u8; 20]), None);
+        assert_eq!(parse_device_name(&device_descriptor("", "")), None);
+        // Offsets past the buffer are ignored instead of panicking.
+        let mut buffer = device_descriptor("", "");
+        buffer[12..16].copy_from_slice(&9999u32.to_le_bytes());
+        buffer[16..20].copy_from_slice(&9998u32.to_le_bytes());
+        assert_eq!(parse_device_name(&buffer), None);
+        // A dirty Size larger than the received buffer is clamped to what arrived.
+        let mut buffer = device_descriptor("NVMe", "Test Disk");
+        buffer[4..8].copy_from_slice(&100_000u32.to_le_bytes());
+        assert_eq!(parse_device_name(&buffer), Some("NVMe Test Disk".to_owned()));
+        // Very long model names are capped at 64 characters.
+        let long = "X".repeat(120);
+        let parsed = parse_device_name(&device_descriptor("V", &long)).unwrap();
+        assert_eq!(parsed.chars().count(), 64);
     }
 }

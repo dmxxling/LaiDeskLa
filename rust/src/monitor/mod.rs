@@ -56,6 +56,11 @@ fn gpu_preference_cell() -> &'static Mutex<String> {
     PREFERENCE.get_or_init(|| Mutex::new("auto".to_owned()))
 }
 
+fn disk_preference_cell() -> &'static Mutex<String> {
+    static PREFERENCE: OnceLock<Mutex<String>> = OnceLock::new();
+    PREFERENCE.get_or_init(|| Mutex::new("auto".to_owned()))
+}
+
 /// `gpuAdapter` value the sampling thread should follow (v2.9.4). Defaults to
 /// `auto`; the UI calls [`set_gpu_adapter_preference`] at monitor start and
 /// whenever the settings dropdown changes.
@@ -70,6 +75,24 @@ pub fn gpu_adapter_preference() -> String {
 pub fn set_gpu_adapter_preference(value: &str) {
     let normalized = aggregate::normalize_gpu_adapter(value);
     let mut current = gpu_preference_cell()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *current = normalized;
+}
+
+/// `diskDrive` value the sampling thread should follow (v2.9.6): `"auto"`
+/// (default, system drive first) or a drive letter such as `"C:"` / `"D:"`.
+pub fn disk_drive_preference() -> String {
+    disk_preference_cell()
+        .lock()
+        .map(|value| value.clone())
+        .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+}
+
+/// Store the normalized `diskDrive` preference for the next sample.
+pub fn set_disk_drive_preference(value: &str) {
+    let normalized = model::normalize_disk_drive(value);
+    let mut current = disk_preference_cell()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *current = normalized;
@@ -113,5 +136,18 @@ mod tests {
         super::set_gpu_adapter_preference("bogus");
         assert_eq!(super::gpu_adapter_preference(), "auto");
         super::set_gpu_adapter_preference("auto");
+    }
+
+    #[test]
+    fn disk_drive_preference_normalizes_and_round_trips() {
+        super::set_disk_drive_preference("d:/");
+        assert_eq!(super::disk_drive_preference(), "D:");
+        super::set_disk_drive_preference("c:");
+        assert_eq!(super::disk_drive_preference(), "C:");
+        super::set_disk_drive_preference("auto");
+        assert_eq!(super::disk_drive_preference(), "auto");
+        super::set_disk_drive_preference("bogus");
+        assert_eq!(super::disk_drive_preference(), "auto");
+        super::set_disk_drive_preference("auto");
     }
 }
