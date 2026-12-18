@@ -235,6 +235,7 @@ const CLASS_SETTINGS: &str = "LaiDeskLaRustSettingsV25";
 const CLASS_SEARCH: &str = "LaiDeskLaRustSearchV26";
 const CLASS_OVERFLOW: &str = "LaiDeskLaRustOverflowV27";
 const CLASS_TRAFFIC: &str = "LaiDeskLaRustTrafficV294";
+const CLASS_GPU: &str = "LaiDeskLaRustGpuV294";
 const GLOBAL_SEARCH_HOTKEY_ID: i32 = 0x7f26;
 const SEARCH_EDIT_ID: usize = 3001;
 const SEARCH_LIST_ID: usize = 3002;
@@ -388,6 +389,8 @@ struct AppState {
     overflow_items: Vec<PathBuf>,
     /// Detailed-traffic popup (left click on the top-bar traffic readout, v2.9.4).
     traffic_popup_hwnd: HWND,
+    /// GPU details popup (left click on the top-bar GPU field, v2.9.4).
+    gpu_popup_hwnd: HWND,
     settings_hwnd: HWND,
     /// Background sampling thread; `None` when the monitor line is switched off.
     monitor: Option<laideskla::monitor::MonitorThread>,
@@ -609,6 +612,7 @@ pub fn run(
             overflow_list_hwnd: null_mut(),
             overflow_items: Vec::new(),
             traffic_popup_hwnd: null_mut(),
+            gpu_popup_hwnd: null_mut(),
             settings_hwnd: null_mut(),
             monitor: None,
             tray_registered: false,
@@ -868,6 +872,7 @@ unsafe fn message_loop(startup_origin: Instant) -> Result<(), String> {
     register_class(instance, CLASS_SEARCH, Some(search_popup_proc))?;
     register_class(instance, CLASS_OVERFLOW, Some(overflow_popup_proc))?;
     register_class(instance, CLASS_TRAFFIC, Some(traffic_popup_proc))?;
+    register_class(instance, CLASS_GPU, Some(gpu_popup_proc))?;
     let bar = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
         wide(CLASS_BAR).as_ptr(),
@@ -2281,8 +2286,12 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_LBUTTONUP => {
             let x = (lp as u32 & 0xffff) as i16 as i32;
             // v2.9.4: a left click on the traffic readout opens the detailed
-            // traffic popup; every other click goes to the partition buttons.
+            // traffic popup, a left click on the GPU field opens the GPU details
+            // popup; every other click goes to the partition buttons.
             if open_traffic_from_bar(hwnd, x) {
+                return 0;
+            }
+            if open_gpu_from_bar(hwnd, x) {
                 return 0;
             }
             // v2.9.3: no separate shortcut-review button on the bar; every
@@ -2397,17 +2406,20 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         // The sampler only says "a new snapshot is ready"; the paint reads it.
         WM_MONITOR_UPDATE => {
-            let popup = {
+            let (popup, gpu_popup) = {
                 let s = state().lock().unwrap();
                 if s.shutting_down {
                     return 0;
                 }
-                s.traffic_popup_hwnd
+                (s.traffic_popup_hwnd, s.gpu_popup_hwnd)
             };
             InvalidateRect(hwnd, null(), 0);
-            // An open detailed-traffic popup repaints live every second.
+            // Open detailed-traffic / GPU details popups repaint live every second.
             if !popup.is_null() && IsWindow(popup) != 0 {
                 InvalidateRect(popup, null(), 0);
+            }
+            if !gpu_popup.is_null() && IsWindow(gpu_popup) != 0 {
+                InvalidateRect(gpu_popup, null(), 0);
             }
             0
         }
@@ -2481,6 +2493,8 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 monitor,
                 settings,
                 search_popup,
+                traffic_popup,
+                gpu_popup,
             ) = {
                 let mut s = state().lock().unwrap();
                 s.shutting_down = true;
@@ -2491,6 +2505,10 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 s.settings_hwnd = null_mut();
                 let search_popup = s.search_popup_hwnd;
                 s.search_popup_hwnd = null_mut();
+                let traffic_popup = s.traffic_popup_hwnd;
+                s.traffic_popup_hwnd = null_mut();
+                let gpu_popup = s.gpu_popup_hwnd;
+                s.gpu_popup_hwnd = null_mut();
                 let watcher = s.watcher.take();
                 let session_notifications = s.session_notifications;
                 s.session_notifications = false;
@@ -2508,6 +2526,8 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     monitor,
                     settings,
                     search_popup,
+                    traffic_popup,
+                    gpu_popup,
                 )
             };
             // Joins the sampling thread: PDH query and nvmlShutdown before process exit.
@@ -2525,6 +2545,12 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             if !search_popup.is_null() {
                 DestroyWindow(search_popup);
+            }
+            if !traffic_popup.is_null() {
+                DestroyWindow(traffic_popup);
+            }
+            if !gpu_popup.is_null() {
+                DestroyWindow(gpu_popup);
             }
             for child in children {
                 if !child.is_null() {
@@ -4177,7 +4203,7 @@ unsafe fn paint_topbar(hwnd: HWND) {
             let width = monitor_bar::piece_width(piece, &clock_measure);
             if let Some(run) = &piece.run {
                 let align = match piece.slot {
-                    monitor_bar::Slot::Digits2 | monitor_bar::Slot::Digits3 => DT_RIGHT,
+                    monitor_bar::Slot::Digits2 | monitor_bar::Slot::Rate => DT_RIGHT,
                     _ => DT_LEFT,
                 };
                 text(
@@ -4229,16 +4255,21 @@ struct MonitorLine {
     total_px: i32,
     /// Width of the leading traffic pieces (↑/↓ rates); 0 when hidden.
     traffic_px: i32,
+    /// Hit span of the `GPU …% …C` field relative to `start_px`:
+    /// `gpu_px = gpu_offset_px..gpu_offset_px + gpu_width_px`; `None` when the
+    /// GPU field is switched off or dropped by the width tier.
+    gpu_px: Option<(i32, i32)>,
 }
 
 /// Lay out the monitor readout: fit the widest tier into the band between the
 /// partition buttons and the version slot, measure each fixed-width slot, then
 /// centre the line horizontally in that band ([`monitor_bar::centered_offset`]).
-/// Every field occupies a fixed-width slot (numbers right-aligned in a
-/// three-digit slot, units in their own fixed slots), so `total_px` and
-/// `start_px` never depend on the values: changing values only repaints digits
-/// and labels/neighbouring fields never move. All widths are measured with
-/// their actual fonts so the level of detail drops exactly where space runs out.
+/// Every field occupies a fixed-width slot (percentages/temperatures
+/// right-aligned in a two-digit slot, network rates in a `"888.8"` slot, units
+/// in their own fixed slots), so `total_px` and `start_px` never depend on the
+/// values: changing values only repaints digits and labels/neighbouring fields
+/// never move. All widths are measured with their actual fonts so the level of
+/// detail drops exactly where space runs out.
 unsafe fn layout_monitor_line(
     dc: HDC,
     dpi: u32,
@@ -4301,6 +4332,8 @@ unsafe fn layout_monitor_line(
         .collect();
     let total_px: i32 = widths.iter().sum();
     let traffic_px: i32 = widths.iter().take(traffic_pieces).sum();
+    let gpu_px = monitor_bar::metric_span(&pieces, "GPU ", &measure)
+        .map(|(offset, width)| (offset, offset + width));
     let start_px = monitor_bar::centered_offset(band_left, band_right, total_px);
     Some(MonitorLine {
         pieces,
@@ -4308,6 +4341,7 @@ unsafe fn layout_monitor_line(
         start_px,
         total_px,
         traffic_px,
+        gpu_px,
     })
 }
 
@@ -4359,6 +4393,32 @@ unsafe fn traffic_hit_bounds(
     (line.traffic_px > 0).then_some((line.start_px, line.start_px + line.traffic_px))
 }
 
+/// Left-click hit span (physical pixels) of the `GPU …% …C` field,
+/// `gpu_px = gpu_offset_px..gpu_offset_px + gpu_width_px` shifted by the
+/// centred line start. `None` when the GPU field is switched off, dropped by
+/// the width tier, or the monitor line is not drawn.
+unsafe fn gpu_hit_bounds(
+    hwnd: HWND,
+    dpi: u32,
+    screen_width: i32,
+    items: &BTreeMap<String, bool>,
+    fonts: monitor_bar::TopbarFonts,
+    twelve_hour: bool,
+) -> Option<(i32, i32)> {
+    let dc = GetDC(hwnd);
+    if dc.is_null() {
+        return None;
+    }
+    let line = layout_monitor_line(dc, dpi, screen_width, true, items, fonts, twelve_hour);
+    ReleaseDC(hwnd, dc);
+    let line = line?;
+    let (gpu_offset_px, gpu_end_px) = line.gpu_px?;
+    Some((
+        line.start_px + gpu_offset_px,
+        line.start_px + gpu_end_px,
+    ))
+}
+
 /// Draw the single monitor line centred in the middle band between the
 /// partition buttons and the version slot.
 ///
@@ -4389,7 +4449,7 @@ unsafe fn paint_monitor(
                 draw_net_arrow(dc, x, width, bar_height, run.text == "↑", color, dpi);
             } else {
                 let align = match piece.slot {
-                    monitor_bar::Slot::Digits2 | monitor_bar::Slot::Digits3 => DT_RIGHT,
+                    monitor_bar::Slot::Digits2 | monitor_bar::Slot::Rate => DT_RIGHT,
                     _ => DT_LEFT,
                 };
                 text(
@@ -4550,11 +4610,16 @@ unsafe fn open_traffic_from_bar(hwnd: HWND, x: i32) -> bool {
     if x < left || x >= right {
         return false;
     }
-    let existing = state().lock().unwrap().traffic_popup_hwnd;
+    let (existing, gpu_existing) = {
+        let s = state().lock().unwrap();
+        (s.traffic_popup_hwnd, s.gpu_popup_hwnd)
+    };
     if !existing.is_null() && IsWindow(existing) != 0 {
         destroy_traffic_popup(existing);
         return true;
     }
+    // Only one monitor popup at a time: opening traffic closes GPU details.
+    destroy_gpu_popup(gpu_existing);
     show_traffic_popup((left + right) / 2);
     true
 }
@@ -4799,6 +4864,298 @@ unsafe fn paint_traffic_popup(hwnd: HWND) {
         dc,
         line_rect(footer_y, 20),
         &format!("已过滤虚拟/过滤接口：{filtered} 个"),
+        palette.menu_muted,
+        dpi,
+        12,
+        FONT_NORMAL,
+        DT_LEFT,
+    );
+    EndPaint(hwnd, &paint);
+}
+
+/// Height in DIP of the GPU details popup for `gpu_count` detected adapters.
+fn gpu_popup_height_dip(gpu_count: usize) -> i32 {
+    136 + gpu_count.max(1) as i32 * 46
+}
+
+const GPU_POPUP_WIDTH_DIP: i32 = 420;
+
+unsafe fn destroy_gpu_popup(hwnd: HWND) {
+    if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+        DestroyWindow(hwnd);
+    }
+}
+
+/// Toggle the GPU details popup when a top-bar left click landed on the GPU
+/// field `gpu_px` (`x` in physical pixels). Returns true when it handled the
+/// click.
+unsafe fn open_gpu_from_bar(hwnd: HWND, x: i32) -> bool {
+    let (dpi, screen_width, monitor_shown, font_base, twelve_hour, items) = {
+        let s = state().lock().unwrap();
+        (
+            s.dpi,
+            s.screen_width,
+            s.config.show_monitor(),
+            s.config.topbar_font_size(),
+            s.config.clock_format() == "12h",
+            s.config.monitor_items(),
+        )
+    };
+    if !monitor_shown {
+        return false;
+    }
+    let Some((left, right)) = gpu_hit_bounds(
+        hwnd,
+        dpi,
+        screen_width,
+        &items,
+        monitor_bar::topbar_fonts(font_base),
+        twelve_hour,
+    ) else {
+        return false;
+    };
+    if x < left || x >= right {
+        return false;
+    }
+    let (existing, traffic_existing) = {
+        let s = state().lock().unwrap();
+        (s.gpu_popup_hwnd, s.traffic_popup_hwnd)
+    };
+    if !existing.is_null() && IsWindow(existing) != 0 {
+        destroy_gpu_popup(existing);
+        return true;
+    }
+    // Only one monitor popup at a time: opening GPU details closes traffic.
+    destroy_traffic_popup(traffic_existing);
+    show_gpu_popup((left + right) / 2);
+    true
+}
+
+/// Open (or refresh) the GPU details popup just below the top bar, horizontally
+/// centred on `anchor_x` and clamped to the screen.
+unsafe fn show_gpu_popup(anchor_x: i32) {
+    let (dpi, bar_height, screen_width) = {
+        let s = state().lock().unwrap();
+        (s.dpi, s.bar_height, s.screen_width)
+    };
+    let gpu_count = laideskla::monitor::latest()
+        .map(|snapshot| snapshot.gpu_details.len())
+        .unwrap_or(0);
+    let width = scale(GPU_POPUP_WIDTH_DIP, dpi);
+    let height = scale(gpu_popup_height_dip(gpu_count), dpi);
+    let margin = scale(8, dpi);
+    let max_x = (screen_width - width - margin).max(margin);
+    let x = (anchor_x - width / 2).clamp(margin, max_x);
+    let y = bar_height + scale(4, dpi);
+    let existing = state().lock().unwrap().gpu_popup_hwnd;
+    if !existing.is_null() && IsWindow(existing) != 0 {
+        SetWindowPos(
+            existing,
+            null_mut(),
+            x,
+            y,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        InvalidateRect(existing, null(), 1);
+        return;
+    }
+    let instance = GetModuleHandleW(null());
+    let popup = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        wide(CLASS_GPU).as_ptr(),
+        wide("LaiDeskLa 显卡详情").as_ptr(),
+        WS_POPUP,
+        x,
+        y,
+        width,
+        height,
+        null_mut_hwnd(),
+        null_mut(),
+        instance,
+        null(),
+    );
+    if popup.is_null() {
+        log_error("gpu popup: CreateWindowExW failed");
+        return;
+    }
+    state().lock().unwrap().gpu_popup_hwnd = popup;
+    ShowWindow(popup, SW_SHOWNORMAL);
+    SetForegroundWindow(popup);
+    SetFocus(popup);
+}
+
+unsafe extern "system" fn gpu_popup_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            paint_gpu_popup(hwnd);
+            0
+        }
+        WM_KEYDOWN if wp as u16 == VK_ESCAPE => {
+            destroy_gpu_popup(hwnd);
+            0
+        }
+        // Clicking anywhere outside activates another window and dismisses it.
+        WM_ACTIVATE if (wp as u32 & 0xffff) == 0 => {
+            destroy_gpu_popup(hwnd);
+            0
+        }
+        WM_CLOSE => {
+            destroy_gpu_popup(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            let mut s = state().lock().unwrap();
+            if s.gpu_popup_hwnd == hwnd {
+                s.gpu_popup_hwnd = null_mut();
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// Draw the GPU details surface with the active theme palette: every detected
+/// physical adapter (`GPU 1: <name>` …), `[顶栏显示]` on the card the top-bar
+/// field follows, and its live utilisation and temperature (`--` when
+/// unsupported).
+unsafe fn paint_gpu_popup(hwnd: HWND) {
+    let mut paint: PAINTSTRUCT = zeroed();
+    let dc = BeginPaint(hwnd, &mut paint);
+    let mut client: RECT = zeroed();
+    GetClientRect(hwnd, &mut client);
+    let dpi = GetDpiForWindow(hwnd).max(96);
+    let palette = pal();
+    fill(dc, client, palette.menu_border);
+    let border = scale(1, dpi).max(1);
+    let inner = RECT {
+        left: client.left + border,
+        top: client.top + border,
+        right: client.right - border,
+        bottom: client.bottom - border,
+    };
+    fill(dc, inner, palette.menu_bg);
+    let left = inner.left + scale(14, dpi);
+    let right = inner.right - scale(14, dpi);
+    let top = inner.top;
+    let line_rect = |y_dip: i32, h_dip: i32| RECT {
+        left,
+        top: top + scale(y_dip, dpi),
+        right,
+        bottom: top + scale(y_dip + h_dip, dpi),
+    };
+    text(
+        dc,
+        line_rect(12, 22),
+        "显卡详情",
+        palette.menu_text,
+        dpi,
+        15,
+        FONT_SEMIBOLD,
+        DT_LEFT,
+    );
+    let snapshot = laideskla::monitor::latest();
+    let details: &[laideskla::monitor::model::GpuDetail] = snapshot
+        .as_ref()
+        .map(|frame| frame.gpu_details.as_slice())
+        .unwrap_or(&[]);
+    let selected = details.iter().find(|detail| detail.is_selected);
+    let summary = match (details.len(), selected) {
+        (0, _) => "未检测到物理显卡".to_owned(),
+        (count, Some(detail)) => format!(
+            "共检测到 {count} 张物理显卡 · 顶栏显示 GPU {}",
+            detail.index + 1
+        ),
+        (count, None) => format!("共检测到 {count} 张物理显卡"),
+    };
+    text(
+        dc,
+        line_rect(40, 22),
+        &summary,
+        palette.menu_text,
+        dpi,
+        13,
+        FONT_NORMAL,
+        DT_LEFT,
+    );
+    let sep_top = top + scale(70, dpi);
+    fill(
+        dc,
+        RECT {
+            left,
+            top: sep_top,
+            right,
+            bottom: sep_top + scale(1, dpi).max(1),
+        },
+        palette.menu_separator,
+    );
+    text(
+        dc,
+        line_rect(78, 20),
+        &format!("物理显卡（{}）", details.len()),
+        palette.menu_muted,
+        dpi,
+        12,
+        FONT_SEMIBOLD,
+        DT_LEFT,
+    );
+    let stride = 46;
+    if details.is_empty() {
+        text(
+            dc,
+            line_rect(102, 20),
+            "（未检测到物理显卡）",
+            palette.menu_muted,
+            dpi,
+            12,
+            FONT_NORMAL,
+            DT_LEFT,
+        );
+    }
+    for (row, detail) in details.iter().enumerate() {
+        let y = 102 + row as i32 * stride;
+        let (title, values) = monitor_bar::gpu_detail_text(detail);
+        text(
+            dc,
+            line_rect(y, 20),
+            &title,
+            if detail.is_selected {
+                palette.accent
+            } else {
+                palette.menu_text
+            },
+            dpi,
+            13,
+            if detail.is_selected {
+                FONT_SEMIBOLD
+            } else {
+                FONT_NORMAL
+            },
+            DT_LEFT,
+        );
+        text(
+            dc,
+            line_rect(y + 20, 18),
+            &values,
+            palette.menu_muted,
+            dpi,
+            12,
+            FONT_NORMAL,
+            DT_LEFT,
+        );
+    }
+    let footer_y = 104 + details.len().max(1) as i32 * stride;
+    text(
+        dc,
+        line_rect(footer_y, 20),
+        "占用为该卡最忙引擎实时读数；温度不支持时显示 --",
         palette.menu_muted,
         dpi,
         12,
@@ -6352,13 +6709,14 @@ unsafe fn apply_theme_runtime(dark: bool) {
         retheme_settings_controls(settings_hwnd);
         InvalidateRect(settings_hwnd, null(), 1);
     }
-    let (bar, edit, popup, traffic) = {
+    let (bar, edit, popup, traffic, gpu) = {
         let s = state().lock().unwrap();
         (
             s.bar_hwnd,
             s.search_hwnd,
             s.search_popup_hwnd,
             s.traffic_popup_hwnd,
+            s.gpu_popup_hwnd,
         )
     };
     if !bar.is_null() {
@@ -6378,6 +6736,9 @@ unsafe fn apply_theme_runtime(dark: bool) {
     }
     if !traffic.is_null() && IsWindow(traffic) != 0 {
         InvalidateRect(traffic, null(), 1);
+    }
+    if !gpu.is_null() && IsWindow(gpu) != 0 {
+        InvalidateRect(gpu, null(), 1);
     }
     invalidate_boxes();
     log_error(&format!(
@@ -9171,6 +9532,7 @@ mod settings_window_tests {
                 overflow_list_hwnd: null_mut(),
                 overflow_items: Vec::new(),
                 traffic_popup_hwnd: null_mut(),
+                gpu_popup_hwnd: null_mut(),
                 settings_hwnd: null_mut(),
                 monitor: None,
                 tray_registered: false,
@@ -9339,6 +9701,18 @@ mod settings_window_tests {
         assert_eq!(traffic_popup_height_dip(1), 212);
         assert_eq!(traffic_popup_height_dip(3), 304);
         assert!(traffic_popup_height_dip(3) > traffic_popup_height_dip(1));
+    }
+
+    #[test]
+    fn gpu_popup_height_covers_header_and_every_adapter() {
+        assert_eq!(gpu_popup_height_dip(0), 182);
+        assert_eq!(gpu_popup_height_dip(1), 182);
+        assert_eq!(gpu_popup_height_dip(2), 228);
+        assert_eq!(gpu_popup_height_dip(3), 274);
+        assert!(gpu_popup_height_dip(3) > gpu_popup_height_dip(1));
+        // Same 46 DIP row stride as the detailed-traffic popup.
+        assert_eq!(traffic_popup_height_dip(2) - traffic_popup_height_dip(1), 46);
+        assert_eq!(gpu_popup_height_dip(2) - gpu_popup_height_dip(1), 46);
     }
 
     #[test]

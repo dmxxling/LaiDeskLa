@@ -18,6 +18,9 @@ pub struct Snapshot {
     pub gpu: Gpu,
     /// Physical GPU adapters enumerated at collector start (DXGI order).
     pub gpu_adapters: Vec<GpuAdapterInfo>,
+    /// Per-adapter live readings for the top-bar GPU details popup (v2.9.4):
+    /// one entry per enumerated physical adapter, in `gpu_adapters` order.
+    pub gpu_details: Vec<GpuDetail>,
     /// Per-physical-disk temperatures (`\\.\PhysicalDriveN`).
     pub disk_temps: Vec<DiskTemp>,
     /// Degradation notes fixed at collector start (PDH unavailable, no admin for disk
@@ -74,6 +77,22 @@ pub struct GpuAdapterInfo {
     pub luid: String,
     pub vendor_id: u32,
     pub is_nvidia: bool,
+}
+
+/// One physical GPU's live reading for the top-bar GPU details popup.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GpuDetail {
+    /// 0-based ordinal among physical adapters (`GPU 1:` is index 0).
+    pub index: u32,
+    pub name: String,
+    /// Busiest engine utilisation on this adapter (0–100); `None` without a
+    /// PDH/NVML reading.
+    pub util_percent: Option<f64>,
+    /// Temperature of this adapter when its sensor is supported (NVIDIA NVML),
+    /// otherwise `None` and the popup shows `--`.
+    pub temp_c: Option<u32>,
+    /// True for the adapter the single top-bar GPU field is following.
+    pub is_selected: bool,
 }
 
 /// One local volume. `temp_c` is the temperature of the physical disk behind it.

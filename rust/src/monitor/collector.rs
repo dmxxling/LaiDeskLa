@@ -16,7 +16,7 @@ use crate::monitor::acpi_temp::Probe as AcpiTempProbe;
 use crate::monitor::aggregate;
 use crate::monitor::disk_temp;
 use crate::monitor::dxgi;
-use crate::monitor::model::{DiskIo, DiskTemp, Gpu, GpuAdapterInfo, Snapshot};
+use crate::monitor::model::{DiskIo, DiskTemp, Gpu, GpuAdapterInfo, GpuDetail, Snapshot};
 use crate::monitor::net::{self, Counters, SessionTraffic};
 use crate::monitor::nvml::{DeviceReading, Nvml};
 use crate::monitor::pdh::{self, Counter, Query};
@@ -222,8 +222,12 @@ impl Collector {
         snapshot.gpu.engine_instances = choice.instances;
         snapshot.gpu_adapters = self.adapters.clone();
 
-        if let Some(nvml) = &self.nvml {
-            let devices = nvml.read();
+        let devices: Vec<DeviceReading> = self
+            .nvml
+            .as_ref()
+            .map(Nvml::read)
+            .unwrap_or_default();
+        if self.nvml.is_some() {
             let selected = choice
                 .adapter_index
                 .and_then(|index| self.adapters.get(index));
@@ -247,6 +251,40 @@ impl Collector {
                 }
             }
         }
+        // v2.9.4 GPU details popup: every enumerated physical adapter's own
+        // live reading. Utilisation is that adapter's busiest engine from the
+        // per-LUID fold (falling back to NVML for an NVIDIA card when PDH has
+        // no reading); temperature is read from NVML only for NVIDIA adapters,
+        // so Intel/AMD cards stay `--` instead of borrowing another sensor's
+        // value. `is_selected` marks the card the top-bar GPU field follows.
+        snapshot.gpu_details = self
+            .adapters
+            .iter()
+            .enumerate()
+            .map(|(position, adapter)| {
+                let device = if adapter.is_nvidia {
+                    nvml_device_for(adapter, &self.adapters, &devices)
+                } else {
+                    None
+                };
+                let mut util_percent = gpu_readings
+                    .by_luid
+                    .get(&adapter.luid)
+                    .and_then(|entry| entry.util_percent);
+                if util_percent.is_none() {
+                    util_percent = device.and_then(|device| device.util_percent.map(f64::from));
+                }
+                GpuDetail {
+                    index: adapter.index,
+                    name: adapter.name.clone(),
+                    util_percent,
+                    temp_c: device.and_then(|device| device.temp_c),
+                    is_selected: choice.adapter_index == Some(position)
+                        || (choice.adapter_index.is_none()
+                            && choice.luid.as_deref() == Some(adapter.luid.as_str())),
+                }
+            })
+            .collect();
         snapshot.gpu = Gpu {
             source: self.gpu_source,
             ..snapshot.gpu

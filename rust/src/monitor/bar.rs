@@ -1,10 +1,13 @@
 //! The single monitor line for the 28 DIP top bar, and its width-based degradation.
 //!
 //! Every field is laid out in fixed-width slots so a value change only redraws the
-//! digits: numeric values live in a slot as wide as three digits (`"888"`) and are
-//! right-aligned inside it, units sit in their own fixed slots (`K`/`M`/`G`/`T`,
-//! `%`, `C`), and labels never move. Because a tier's total width is constant
-//! regardless of the values, the same tier stays selected from frame to frame.
+//! digits: percentages and temperatures live in a slot as wide as two digits
+//! (`"88"`) and are right-aligned inside it (display capped at 99 so `DrawTextW`
+//! never truncates `100`), network rates live in a slot as wide as `"888.8"`
+//! (always one decimal place, right-aligned, no zero padding), units sit in their
+//! own fixed slots (`K`/`M`/`G`/`T`, `%`, `C`), and labels never move. Because a
+//! tier's total width is constant regardless of the values, the same tier stays
+//! selected from frame to frame.
 //!
 //! Full width (`↑1.2M ↓8.0M  CPU 12%  CPU温度 54C  MEM 58%  C:63% 45C  GPU 23% 56C`),
 //! then narrower screens drop the drive first, then GPU/temperature detail, and finally
@@ -12,7 +15,7 @@
 //! the caller (GDI in the app, an estimate in tests), so this file stays pure.
 
 use crate::config::{TOPBAR_FONT_MAX, TOPBAR_FONT_MIN};
-use crate::monitor::model::Snapshot;
+use crate::monitor::model::{GpuDetail, Snapshot};
 
 /// Text colour class; the caller maps it to a bar colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,10 +48,12 @@ impl Run {
 pub enum Slot {
     /// Natural width of the run's own text (constant labels and separators).
     Natural,
-    /// Fixed width of two digits (`"88"`), right-aligned (date/time fields).
+    /// Fixed width of two digits (`"88"`), right-aligned (monitor percentages,
+    /// temperatures and date/time fields; displayed values are capped at 99).
     Digits2,
-    /// Fixed width of three digits (`"888"`), right-aligned (all monitor values).
-    Digits3,
+    /// Fixed width of the widest rate number (`"888.8"`), right-aligned (all
+    /// network rates, always one decimal place; leading zeros are not shown).
+    Rate,
     /// Fixed width of the widest candidate string, left-aligned (units whose
     /// glyph changes with the value: `K`/`M`/`G`/`T`, `AM`/`PM`, or a unit that
     /// must reserve space even when the value is missing: `%`, `C`).
@@ -76,19 +81,29 @@ impl Piece {
         }
     }
 
-    /// Numeric monitor value, right-aligned in a fixed three-digit slot.
+    /// Numeric monitor value (percentage or temperature, displayed at most 99),
+    /// right-aligned in a fixed two-digit slot.
     pub fn number(text: impl Into<String>, tone: Tone) -> Self {
         Self {
             run: Some(Run::new(text, tone)),
-            slot: Slot::Digits3,
+            slot: Slot::Digits2,
         }
     }
 
-    /// Empty three-digit slot (missing optional value).
+    /// Empty two-digit slot (missing optional value).
     pub fn blank_number() -> Self {
         Self {
             run: None,
-            slot: Slot::Digits3,
+            slot: Slot::Digits2,
+        }
+    }
+
+    /// Network rate number, right-aligned in a fixed slot as wide as `"888.8"`
+    /// (always one decimal place; no leading zeros are drawn, only reserved).
+    pub fn rate(text: impl Into<String>, tone: Tone) -> Self {
+        Self {
+            run: Some(Run::new(text, tone)),
+            slot: Slot::Rate,
         }
     }
 
@@ -134,7 +149,7 @@ pub fn piece_width(piece: &Piece, measure: &dyn Fn(&str) -> i32) -> i32 {
             .map(|run| measure(&run.text))
             .unwrap_or(0),
         Slot::Digits2 => measure("88"),
-        Slot::Digits3 => measure("888"),
+        Slot::Rate => measure("888.8"),
         Slot::Widest(candidates) => candidates
             .iter()
             .map(|text| measure(text))
@@ -160,6 +175,71 @@ pub fn pieces_width(pieces: &[Piece], measure: &dyn Fn(&str) -> i32) -> i32 {
 pub fn centered_offset(left: i32, right: i32, total_width: i32) -> i32 {
     let available = (right - left).max(0);
     left + (available - total_width.max(0)).max(0) / 2
+}
+
+/// Pixel span `(offset, width)` of the metric whose leading label starts with
+/// `prefix` (`"GPU "`, `"CPU "`, …) inside a flattened, fitted piece list,
+/// measured with `measure`. `None` when the metric is not shown (switched off
+/// or dropped by the width tier). The span excludes the separator that follows
+/// the metric, so it is exactly the clickable top-bar field.
+pub fn metric_span(
+    pieces: &[Piece],
+    prefix: &str,
+    measure: &dyn Fn(&str) -> i32,
+) -> Option<(i32, i32)> {
+    let mut x = 0;
+    let mut start: Option<i32> = None;
+    for piece in pieces {
+        let width = piece_width(piece, measure);
+        let text = piece
+            .run
+            .as_ref()
+            .map(|run| run.text.as_str())
+            .unwrap_or("");
+        let separator = piece.slot == Slot::Natural && text == SEPARATOR;
+        if separator {
+            if let Some(left) = start {
+                return Some((left, x - left));
+            }
+        } else if start.is_none() && text.starts_with(prefix) {
+            start = Some(x);
+        }
+        x += width;
+    }
+    start.map(|left| (left, x - left))
+}
+
+/// Title and values lines for one row of the GPU details popup: `GPU 1:
+/// <name>` with `[顶栏显示]` on the adapter the top-bar field follows, then the
+/// card's live utilisation and temperature (`--` when unsupported).
+pub fn gpu_detail_text(detail: &GpuDetail) -> (String, String) {
+    let name = detail.name.trim();
+    let name = if name.is_empty() {
+        "未知显卡"
+    } else {
+        name
+    };
+    let title = format!(
+        "GPU {}: {}{}",
+        detail.index + 1,
+        name,
+        if detail.is_selected {
+            "  [顶栏显示]"
+        } else {
+            ""
+        }
+    );
+    let util = match detail.util_percent {
+        Some(percent) if percent.is_finite() => {
+            format!("{}%", percent.round().clamp(0.0, 100.0) as i32)
+        }
+        _ => "--".to_owned(),
+    };
+    let temp = match detail.temp_c {
+        Some(celsius) => format!("{celsius}°C"),
+        None => "--".to_owned(),
+    };
+    (title, format!("占用 {util}    温度 {temp}"))
 }
 
 /// One metric of the line and the narrowest tier that still shows it.
@@ -197,27 +277,24 @@ const AM_PM_GLYPHS: &[&str] = &["AM", "PM"];
 
 /// Compact network rate split into a numeric string and its unit.
 ///
-/// The numeric part is never wider than three characters so it fits the fixed
-/// three-digit slot: `0.0`–`9.9` keep one decimal (`2.2K`, `8.0M`), `10`–`999`
-/// are integers (`13K`, `146K`, `999K`). Values at or above 999.5 promote to
-/// the next unit (so `1024K` becomes `1.0M`) and the scaled value is always
-/// below 999.5, keeping the integer form within three digits.
+/// Every value is formatted with exactly one decimal place (`0.0`, `2.2`,
+/// `13.6`, `146.5`, `999.9`), so the number always fits the fixed `"888.8"`
+/// slot. Values at or above 999.95 promote to the next unit (so `999.9K` is
+/// the largest `K` reading and the next step is `1.0M`), keeping the scaled
+/// value below 999.95 and the text within `"888.8"` (at most three integer
+/// digits, a decimal point and one decimal digit).
 pub fn fmt_rate_parts(value: f64) -> (String, &'static str) {
     let mut scaled = value.abs() / 1024.0;
     let mut unit = 0;
-    while scaled >= 999.5 && unit < RATE_UNITS.len() - 1 {
+    while scaled >= 999.95 && unit < RATE_UNITS.len() - 1 {
         scaled /= 1024.0;
         unit += 1;
     }
-    let number = if scaled < 9.95 {
-        format!("{scaled:.1}")
-    } else {
-        format!("{scaled:.0}")
-    };
+    let number = format!("{scaled:.1}");
     (number, RATE_UNITS[unit])
 }
 
-/// Compact network rate for the bar (`2.2K`, `13K`, `8.0M`).
+/// Compact network rate for the bar (`2.2K`, `13.6K`, `146.5K`, `8.0M`).
 pub fn fmt_rate_compact(value: f64) -> String {
     let (number, unit) = fmt_rate_parts(value);
     format!("{number}{unit}")
@@ -248,21 +325,23 @@ pub fn fmt_bytes(bytes: u64) -> String {
     }
 }
 
-/// Percentage number text (`0`–`100`) or `--` when unavailable.
+/// Percentage number text (`0`–`99`, capped for the two-digit slot) or `--`
+/// when unavailable. The alert tone still uses the raw value.
 fn pct_number(value: Option<f64>) -> String {
     match value {
         Some(number) if number.is_finite() => {
-            format!("{}", number.round().clamp(0.0, 100.0) as i32)
+            format!("{}", number.round().clamp(0.0, 99.0) as i32)
         }
         Some(_) => "--".to_owned(),
         None => "--".to_owned(),
     }
 }
 
-/// Temperature number text (up to three digits) or `--` when unavailable.
+/// Temperature number text (`0`–`99`, capped for the two-digit slot) or `--`
+/// when unavailable. The alert tone still uses the raw value.
 fn temp_number(value: Option<i32>) -> String {
     match value {
-        Some(number) => format!("{}", number.clamp(-99, 999)),
+        Some(number) => format!("{}", number.clamp(0, 99)),
         None => "--".to_owned(),
     }
 }
@@ -344,11 +423,11 @@ pub fn parts_with_network_directions(
             match snapshot.net.as_ref() {
                 Some(net) => {
                     let (number, unit) = fmt_rate_parts(net.tx_bps);
-                    net_pieces.push(Piece::number(number, Tone::Value));
+                    net_pieces.push(Piece::rate(number, Tone::Value));
                     net_pieces.push(Piece::unit(unit, Tone::Value, RATE_UNITS));
                 }
                 None => {
-                    net_pieces.push(Piece::number("--", Tone::Value));
+                    net_pieces.push(Piece::rate("--", Tone::Value));
                     net_pieces.push(Piece::blank_unit(RATE_UNITS));
                 }
             }
@@ -362,11 +441,11 @@ pub fn parts_with_network_directions(
             match snapshot.net.as_ref() {
                 Some(net) => {
                     let (number, unit) = fmt_rate_parts(net.rx_bps);
-                    net_pieces.push(Piece::number(number, Tone::Value));
+                    net_pieces.push(Piece::rate(number, Tone::Value));
                     net_pieces.push(Piece::unit(unit, Tone::Value, RATE_UNITS));
                 }
                 None => {
-                    net_pieces.push(Piece::number("--", Tone::Value));
+                    net_pieces.push(Piece::rate("--", Tone::Value));
                     net_pieces.push(Piece::blank_unit(RATE_UNITS));
                 }
             }
@@ -424,7 +503,10 @@ pub fn parts_with_network_directions(
     let mut gpu_pieces = vec![Piece::label("GPU ", Tone::Muted)];
     gpu_pieces.extend(percent_pieces(gpu_percent, gpu_tone));
     gpu_pieces.extend(temperature_pieces(
-        snapshot.gpu.temp_c.map(|temp| temp.min(999) as i32),
+        snapshot
+            .gpu
+            .temp_c
+            .map(|temp| temp.min(i32::MAX as u32) as i32),
     ));
     parts.push(Part {
         tier: TIER_MEDIUM,
@@ -810,6 +892,16 @@ mod tests {
         -1
     }
 
+    fn starts_x(pieces: &[Piece]) -> Vec<i32> {
+        let mut x = 0;
+        let mut out = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            out.push(x);
+            x += piece_width(piece, &measure);
+        }
+        out
+    }
+
     #[test]
     fn high_values_switch_to_the_alert_tone() {
         let mut snapshot = full_snapshot();
@@ -887,20 +979,27 @@ mod tests {
     }
 
     #[test]
-    fn compact_rates_use_k_minimum_and_at_most_three_numeric_characters() {
+    fn compact_rates_use_one_decimal_and_fit_the_888_8_slot() {
         assert_eq!(fmt_rate_compact(2_284.0), "2.2K");
-        assert_eq!(fmt_rate_compact(13_619.2), "13K");
+        assert_eq!(fmt_rate_compact(13_619.2), "13.3K");
         assert_eq!(fmt_rate_compact(8_410_000.0), "8.0M");
         assert_eq!(fmt_rate_compact(0.0), "0.0K");
-        assert_eq!(fmt_rate_compact(150_000.0), "146K");
+        assert_eq!(fmt_rate_compact(150_000.0), "146.5K");
         assert_eq!(fmt_rate_compact(5_000_000_000.0), "4.7G");
-        assert_eq!(fmt_rate_compact(1024.0 * 999.0), "999K");
+        assert_eq!(fmt_rate_compact(1024.0 * 999.0), "999.0K");
         assert_eq!(fmt_rate_compact(1024.0 * 999.0 * 1.5), "1.5M");
         assert_eq!(fmt_rate_compact(1024.0 * 9.94), "9.9K");
-        assert_eq!(fmt_rate_compact(1024.0 * 9.96), "10K");
-        // Every numeric part is at most three characters and never wider than
-        // the three-digit slot ("888").
-        let slot = measure("888");
+        assert_eq!(fmt_rate_compact(1024.0 * 9.96), "10.0K");
+        // Carry threshold: 999.94 K stays in K as 999.9, 999.95 K promotes.
+        assert_eq!(fmt_rate_compact(1024.0 * 999.94), "999.9K");
+        assert_eq!(fmt_rate_compact(1024.0 * 999.95), "1.0M");
+        // No leading zeros: the number is not padded to 888.8 width, it is
+        // only right-aligned inside the fixed slot.
+        let (number, unit) = fmt_rate_parts(0.0);
+        assert_eq!((number.as_str(), unit), ("0.0", "K"));
+        // Every numeric part keeps exactly one decimal place and never exceeds
+        // the fixed "888.8" slot.
+        let slot = measure("888.8");
         for value in [
             0.0,
             1.0,
@@ -916,10 +1015,15 @@ mod tests {
             9_999_999_999.0,
         ] {
             let (number, unit) = fmt_rate_parts(value);
-            assert!(number.chars().count() <= 3, "{value} -> {number}{unit}");
+            assert!(number.chars().count() <= 5, "{value} -> {number}{unit}");
+            assert_eq!(
+                number.split('.').nth(1).map(str::len),
+                Some(1),
+                "{value} -> {number}{unit} must keep one decimal place"
+            );
             assert!(
                 measure(&number) <= slot,
-                "{value} -> {number}{unit} wider than 3 digits"
+                "{value} -> {number}{unit} wider than 888.8"
             );
             assert!(["K", "M", "G", "T"].contains(&unit));
         }
@@ -958,7 +1062,7 @@ mod tests {
             assert_eq!(a.slot, b.slot);
             match (&a.run, &b.run) {
                 (Some(left), Some(right)) => match a.slot {
-                    Slot::Digits2 | Slot::Digits3 => {
+                    Slot::Digits2 | Slot::Rate => {
                         assert!(left.text != right.text, "expected changing value");
                     }
                     Slot::Natural | Slot::Arrow => {
@@ -973,13 +1077,169 @@ mod tests {
                 other => panic!("optional slot presence changed: {other:?}"),
             }
         }
-        // Every numeric slot is exactly as wide as three digits.
-        let digit_slot = measure("888");
+        // Every numeric slot is exactly as wide as its template: two digits
+        // ("88") for percentages/temperatures, "888.8" for network rates.
+        let digit_slot = measure("88");
+        let rate_slot = measure("888.8");
         for piece in &low_pieces {
-            if piece.slot == Slot::Digits3 {
-                assert_eq!(piece_width(piece, &measure), digit_slot);
+            match piece.slot {
+                Slot::Digits2 => assert_eq!(piece_width(piece, &measure), digit_slot),
+                Slot::Rate => assert_eq!(piece_width(piece, &measure), rate_slot),
+                _ => {}
             }
         }
+    }
+
+    #[test]
+    fn rate_slot_keeps_labels_and_units_fixed_from_zero_to_999_9() {
+        // Values whose numeric text spans 0.0, 2.2, 13.6, 146.5 and 999.9: all
+        // labels, units and neighbours keep the same start pixel.
+        let values = [0.0, 2.2, 13.6, 146.5, 999.9];
+        let mut reference: Option<(Vec<i32>, Vec<i32>)> = None;
+        for value in values {
+            let mut snapshot = full_snapshot();
+            snapshot.net.as_mut().unwrap().tx_bps = value * 1024.0;
+            snapshot.net.as_mut().unwrap().rx_bps = value * 1024.0;
+            let pieces = flatten(&parts(&snapshot), TIER_FULL);
+            let line = line_text(&pieces);
+            assert!(
+                line.contains(&format!("↑{value:.1}K ↓{value:.1}K")),
+                "got {line}"
+            );
+            let starts = starts_x(&pieces);
+            let slot_widths = widths(&pieces);
+            match &reference {
+                None => reference = Some((starts, slot_widths)),
+                Some((reference_starts, reference_widths)) => {
+                    assert_eq!(&starts, reference_starts, "a piece moved at {value}");
+                    assert_eq!(&slot_widths, reference_widths);
+                }
+            }
+        }
+        // The rate slots are fixed "888.8" width.
+        let snapshot = full_snapshot();
+        let pieces = flatten(&parts(&snapshot), TIER_FULL);
+        let rate_slots: Vec<&Piece> = pieces.iter().filter(|p| p.slot == Slot::Rate).collect();
+        assert_eq!(rate_slots.len(), 2);
+        for piece in rate_slots {
+            assert_eq!(piece_width(piece, &measure), measure("888.8"));
+        }
+    }
+
+    #[test]
+    fn percentages_and_temperatures_cap_at_two_digits_and_keep_alert_tone() {
+        let mut snapshot = full_snapshot();
+        snapshot.cpu_percent = Some(100.0);
+        snapshot.cpu_temp_c = Some(100);
+        snapshot.mem.as_mut().unwrap().percent = 99.6;
+        snapshot.disks[0].used_percent = 100.0;
+        snapshot.disks[0].temp_c = Some(123);
+        snapshot.gpu.util_percent = Some(100.0);
+        snapshot.gpu.temp_c = Some(105);
+        let pieces = flatten(&parts(&snapshot), TIER_FULL);
+        let line = line_text(&pieces);
+        assert!(line.contains("CPU 99%"), "got {line}");
+        assert!(line.contains("CPU温度 99C"), "got {line}");
+        assert!(line.contains("MEM 99%"), "got {line}");
+        assert!(line.contains("C:99% 99C"), "got {line}");
+        assert!(line.contains("GPU 99% 99C"), "got {line}");
+        assert!(!line.contains("100"), "three-digit value leaked: {line}");
+        // High-load alert tone still comes from the raw snapshot values
+        // (CPU 100, TEMP 100, MEM 99.6, C: 100/123, GPU 100/105).
+        let alert: Vec<&str> = pieces
+            .iter()
+            .filter_map(|piece| piece.run.as_ref())
+            .filter(|run| run.tone == Tone::Alert)
+            .map(|run| run.text.as_str())
+            .collect();
+        assert_eq!(
+            alert,
+            vec!["99", "%", "99", "C", "99", "%", "99", "%", "99", "C", "99", "%", "99", "C"]
+        );
+        // Direct cap boundaries: percentages round then clamp to 99, and
+        // temperatures clamp to 0..=99 for the two-digit slot.
+        assert_eq!(pct_number(Some(0.0)), "0");
+        assert_eq!(pct_number(Some(98.6)), "99");
+        assert_eq!(pct_number(Some(150.0)), "99");
+        assert_eq!(temp_number(Some(-5)), "0");
+        assert_eq!(temp_number(Some(0)), "0");
+        assert_eq!(temp_number(Some(99)), "99");
+        assert_eq!(temp_number(Some(120)), "99");
+    }
+
+    #[test]
+    fn gpu_metric_span_matches_the_drawn_gpu_field() {
+        let pieces = fit(&parts(&full_snapshot()), 1000, &measure);
+        let (offset, width) =
+            metric_span(&pieces, "GPU ", &measure).expect("GPU field is shown at full width");
+        assert_eq!(offset, start_x_of(&pieces, "GPU "));
+        assert_eq!(offset + width, pieces_width(&pieces, &measure));
+        assert_eq!(
+            width,
+            measure("GPU ")
+                + measure("88")
+                + measure("%")
+                + measure(" ")
+                + measure("88")
+                + measure("C")
+        );
+        // A narrow tier (network + CPU + MEM) drops the GPU field: no hit span.
+        let narrow = fit(&parts(&full_snapshot()), 350, &measure);
+        assert!(!line_text(&narrow).contains("GPU"));
+        assert_eq!(metric_span(&narrow, "GPU ", &measure), None);
+        // Switched off in the per-item menu: also no hit span.
+        let mut items = std::collections::BTreeMap::new();
+        items.insert("gpu".to_owned(), false);
+        let filtered = fit(
+            &apply_item_switches(parts(&full_snapshot()), &items),
+            1000,
+            &measure,
+        );
+        assert_eq!(metric_span(&filtered, "GPU ", &measure), None);
+    }
+
+    #[test]
+    fn gpu_detail_text_marks_selected_card_and_missing_readings() {
+        let intel = GpuDetail {
+            index: 0,
+            name: "Intel(R) UHD Graphics 770".to_owned(),
+            util_percent: Some(70.0),
+            temp_c: None,
+            is_selected: false,
+        };
+        let nvidia = GpuDetail {
+            index: 1,
+            name: "NVIDIA GeForce RTX 4070".to_owned(),
+            util_percent: Some(5.0),
+            temp_c: Some(52),
+            is_selected: true,
+        };
+        assert_eq!(
+            gpu_detail_text(&intel),
+            (
+                "GPU 1: Intel(R) UHD Graphics 770".to_owned(),
+                "占用 70%    温度 --".to_owned()
+            )
+        );
+        assert_eq!(
+            gpu_detail_text(&nvidia),
+            (
+                "GPU 2: NVIDIA GeForce RTX 4070  [顶栏显示]".to_owned(),
+                "占用 5%    温度 52°C".to_owned()
+            )
+        );
+        // Missing utilisation and an unnamed adapter still render cleanly.
+        let unknown = GpuDetail {
+            index: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            gpu_detail_text(&unknown),
+            (
+                "GPU 3: 未知显卡".to_owned(),
+                "占用 --    温度 --".to_owned()
+            )
+        );
     }
 
     #[test]
@@ -1256,7 +1516,7 @@ mod tests {
                         assert_eq!(left.text, right.text, "fixed label changed");
                     }
                 }
-                Slot::Digits3 => unreachable!("clock has no three-digit slot"),
+                Slot::Rate => unreachable!("clock has no rate slot"),
                 Slot::Arrow => unreachable!("clock has no arrow slot"),
             }
         }
@@ -1362,6 +1622,9 @@ mod tests {
     #[test]
     fn detailed_traffic_formats_rates_and_cumulative_bytes() {
         assert_eq!(fmt_rate_detail(1_240_000.0), "1.2M/s");
+        assert_eq!(fmt_rate_detail(13_619.2), "13.3K/s");
+        assert_eq!(fmt_rate_detail(150_000.0), "146.5K/s");
+        assert_eq!(fmt_rate_detail(8_410_000.0), "8.0M/s");
         assert_eq!(fmt_rate_detail(0.0), "0.0K/s");
         assert_eq!(fmt_rate_detail(-5.0), "0.0K/s");
         assert_eq!(fmt_bytes(0), "0 B");
