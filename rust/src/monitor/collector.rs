@@ -13,10 +13,12 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::monitor::acpi_temp::Probe as AcpiTempProbe;
+use crate::monitor::aggregate;
 use crate::monitor::disk_temp;
-use crate::monitor::model::{DiskIo, DiskTemp, Gpu, Snapshot};
-use crate::monitor::net::{self, Counters};
-use crate::monitor::nvml::Nvml;
+use crate::monitor::dxgi;
+use crate::monitor::model::{DiskIo, DiskTemp, Gpu, GpuAdapterInfo, Snapshot};
+use crate::monitor::net::{self, Counters, SessionTraffic};
+use crate::monitor::nvml::{DeviceReading, Nvml};
 use crate::monitor::pdh::{self, Counter, Query};
 use crate::monitor::sysinfo::{self, CpuTimes};
 use crate::monitor::{publish, WM_MONITOR_UPDATE};
@@ -38,6 +40,10 @@ struct Collector {
     disk_idle: Option<Counter>,
     gpu: Option<Counter>,
     nvml: Option<Nvml>,
+    /// Physical GPU adapters enumerated once at start via DXGI (v2.9.4).
+    adapters: Vec<GpuAdapterInfo>,
+    /// Session upload/download byte totals for the detailed-traffic popup.
+    session: SessionTraffic,
     /// Temperatures attached to volumes, refreshed every [`TEMP_REFRESH`].
     volume_temps: Vec<DiskTemp>,
     cpu_temp: Option<AcpiTempProbe>,
@@ -72,7 +78,19 @@ impl Collector {
         let disk_write = add(pdh::PATH_DISK_WRITE, &mut notes);
         let disk_time = add(pdh::PATH_DISK_TIME, &mut notes);
         let disk_idle = add(pdh::PATH_DISK_IDLE, &mut notes);
-        let gpu = add(pdh::PATH_GPU_3D, &mut notes);
+        let gpu = add(pdh::PATH_GPU_ENGINE, &mut notes);
+        let adapters = dxgi::enumerate();
+        if adapters.is_empty() {
+            notes.push("DXGI adapter enumeration returned no physical GPU".to_owned());
+        } else {
+            let names: Vec<String> = adapters
+                .iter()
+                .map(|adapter| {
+                    format!("GPU {}: {} ({})", adapter.index + 1, adapter.name, adapter.luid)
+                })
+                .collect();
+            notes.push(format!("DXGI GPU adapters: {}", names.join("; ")));
+        }
 
         let nvml = match Nvml::load() {
             Ok(nvml) => Some(nvml),
@@ -109,6 +127,8 @@ impl Collector {
             disk_idle,
             gpu,
             nvml,
+            adapters,
+            session: SessionTraffic::default(),
             volume_temps,
             cpu_temp,
             disk_temps_at: Instant::now(),
@@ -145,7 +165,9 @@ impl Collector {
         match net::read_counters() {
             Ok(current) => {
                 if let Some((at, prev)) = &self.prev_net {
-                    snapshot.net = Some(current.rates(prev, at.elapsed().as_secs_f64()));
+                    let mut net = current.rates(prev, at.elapsed().as_secs_f64());
+                    self.session.accumulate(&mut net);
+                    snapshot.net = Some(net);
                 }
                 self.prev_net = Some((Instant::now(), current));
             }
@@ -165,6 +187,7 @@ impl Collector {
         disk_temp::attach_to_volumes(&mut snapshot.disks, &self.volume_temps);
         snapshot.disk_temps = self.volume_temps.clone();
 
+        let mut gpu_readings = aggregate::GpuReadings::default();
         if let Some(query) = &self.query {
             match query.collect() {
                 Ok(()) => {
@@ -179,10 +202,9 @@ impl Collector {
                             .map(|idle| (100.0 - idle).clamp(0.0, 100.0)),
                     };
                     if let Some(counter) = &self.gpu {
-                        match pdh::read_gpu_util(counter) {
-                            Ok((util, instances)) => {
-                                snapshot.gpu.util_percent = util;
-                                snapshot.gpu.engine_instances = instances;
+                        match pdh::read_array(counter) {
+                            Ok(instances) => {
+                                gpu_readings = aggregate::summarize_gpu(&instances);
                             }
                             Err(error) => snapshot.notes.push(error),
                         }
@@ -192,14 +214,37 @@ impl Collector {
             }
         }
 
+        // v2.9.4 multi-GPU: fold all GPU engines per adapter LUID and show the
+        // one card chosen by `gpuAdapter` (auto = discrete/busiest preferred).
+        let preference = crate::monitor::gpu_adapter_preference();
+        let choice = aggregate::select_gpu(&preference, &self.adapters, &gpu_readings);
+        snapshot.gpu.util_percent = choice.util_percent;
+        snapshot.gpu.engine_instances = choice.instances;
+        snapshot.gpu_adapters = self.adapters.clone();
+
         if let Some(nvml) = &self.nvml {
             let devices = nvml.read();
-            if let Some(first) = devices.first() {
-                snapshot.gpu.temp_c = first.temp_c;
-                if snapshot.gpu.util_percent.is_none() {
-                    snapshot.gpu.util_percent = first.util_percent.map(f64::from);
+            let selected = choice
+                .adapter_index
+                .and_then(|index| self.adapters.get(index));
+            // Temperature must follow the selected card: only an NVIDIA adapter
+            // (matched by name, else by NVIDIA ordinal) reads an NVML sensor;
+            // an Intel/AMD selection leaves the temperature blank instead of
+            // showing the discrete NVIDIA card's reading.
+            let reading = match selected {
+                Some(adapter) if adapter.is_nvidia => {
+                    nvml_device_for(adapter, &self.adapters, &devices)
                 }
-                snapshot.gpu.engine_instances = snapshot.gpu.engine_instances.max(devices.len());
+                Some(_) => None,
+                None => devices.first(),
+            };
+            if let Some(device) = reading {
+                snapshot.gpu.temp_c = device.temp_c;
+                if snapshot.gpu.util_percent.is_none()
+                    && selected.map_or(true, |adapter| adapter.is_nvidia)
+                {
+                    snapshot.gpu.util_percent = device.util_percent.map(f64::from);
+                }
             }
         }
         snapshot.gpu = Gpu {
@@ -209,6 +254,28 @@ impl Collector {
 
         snapshot
     }
+}
+
+/// Pick the NVML device that belongs to `adapter`: match by device name first
+/// (DXGI and NVML usually report the same `NVIDIA GeForce …` string), else by
+/// the adapter's ordinal among NVIDIA adapters in DXGI order.
+fn nvml_device_for<'a>(
+    adapter: &GpuAdapterInfo,
+    adapters: &[GpuAdapterInfo],
+    devices: &'a [DeviceReading],
+) -> Option<&'a DeviceReading> {
+    let target = adapter.name.to_lowercase();
+    if let Some(device) = devices.iter().find(|device| {
+        let name = device.name.to_lowercase();
+        !name.is_empty() && (target.contains(&name) || name.contains(&target))
+    }) {
+        return Some(device);
+    }
+    let ordinal = adapters
+        .iter()
+        .filter(|candidate| candidate.is_nvidia)
+        .position(|candidate| candidate.index == adapter.index)?;
+    devices.get(ordinal)
 }
 
 /// Handle to the sampling thread. Dropping it stops and joins the thread.

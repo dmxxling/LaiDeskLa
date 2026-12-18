@@ -148,7 +148,7 @@ pub const SECTION_BASE: usize = 2080;
 /// Control ids that are drawn as muted hint/description text rather than body
 /// text (they use the hint font size).
 pub const HINT_IDS: &[usize] = &[
-    2017, 2021, 2042, 2055, 2060, 2062, 2065, 2068, 2078, 2094, 2095,
+    2017, 2021, 2042, 2055, 2060, 2062, 2065, 2068, 2078, 2094, 2095, 2098,
 ];
 
 /// Section labels are `SECTION_BASE`, `SECTION_BASE + 1`, `SECTION_BASE + 2`
@@ -217,6 +217,10 @@ const UI: &[Slot] = &[
     label(2092, CONTENT_LEFT, 236, 300, 30),
     combo(2093, 548, 236, 160, 190),
     label(2095, CONTENT_LEFT, 274, CONTENT_WIDTH, 22),
+    label(2082, CONTENT_LEFT, 320, 220, 22),
+    label(2096, CONTENT_LEFT, 348, 300, 30),
+    combo(2097, 548, 348, 160, 130),
+    label(2098, CONTENT_LEFT, 386, CONTENT_WIDTH, 22),
 ];
 
 const GENERAL: &[Slot] = &[
@@ -268,16 +272,28 @@ const TOPBAR: &[Slot] = &[
     check(2033, 536, 160, 300),
     check(2034, CONTENT_LEFT, 196, 300),
     label(2081, CONTENT_LEFT, 240, 220, 22),
+    // Network row: master switch plus independent upload/download.
     check(2036, CONTENT_LEFT, 268, 300),
-    check(2037, 536, 268, 300),
-    check(2044, CONTENT_LEFT, 304, 300),
-    check(2038, 536, 304, 300),
-    check(2045, CONTENT_LEFT, 340, 300),
-    check(2039, 536, 340, 300),
-    check(2040, CONTENT_LEFT, 376, 300),
-    check(2041, 536, 376, 300),
-    label(2042, CONTENT_LEFT, 420, 220, 22),
-    edit(2043, 460, 416, 120),
+    check(2044, 536, 268, 150),
+    check(2045, 706, 268, 170),
+    // Per-hardware rows: hardware label + independent usage/temperature checks
+    // (v2.9.3 temperature split, kept on one row per device to save height).
+    label(2048, CONTENT_LEFT, 308, 56, 22),
+    check(2037, 288, 304, 280),
+    check(2041, 580, 304, 288),
+    label(2049, CONTENT_LEFT, 344, 56, 22),
+    check(2039, 288, 340, 280),
+    check(2046, 580, 340, 288),
+    label(2083, CONTENT_LEFT, 380, 56, 22),
+    check(2040, 288, 376, 280),
+    check(2047, 580, 376, 288),
+    // Memory has no temperature sensor here; it keeps its own row.
+    check(2038, CONTENT_LEFT, 412, 300),
+    label(2042, CONTENT_LEFT, 456, 220, 22),
+    edit(2043, 460, 452, 120),
+    // v2.9.4: which physical GPU the single top-bar GPU field follows.
+    label(2084, CONTENT_LEFT, 496, 220, 22),
+    combo(2099, 460, 492, 416, 180),
 ];
 
 const SEARCH: &[Slot] = &[
@@ -469,6 +485,10 @@ mod tests {
                     (2092, Label),
                     (2093, Combo),
                     (2095, Label),
+                    (SECTION_BASE + 2, Label),
+                    (2096, Label),
+                    (2097, Combo),
+                    (2098, Label),
                 ],
             ),
             (
@@ -505,15 +525,22 @@ mod tests {
                     (2034, Check),
                     (SECTION_BASE + 1, Label),
                     (2036, Check),
-                    (2037, Check),
-                    (2038, Check),
-                    (2039, Check),
-                    (2040, Check),
-                    (2041, Check),
-                    (2042, Label),
-                    (2043, Edit),
                     (2044, Check),
                     (2045, Check),
+                    (2048, Label),
+                    (2037, Check),
+                    (2041, Check),
+                    (2049, Label),
+                    (2039, Check),
+                    (2046, Check),
+                    (2083, Label),
+                    (2040, Check),
+                    (2047, Check),
+                    (2038, Check),
+                    (2042, Label),
+                    (2043, Edit),
+                    (2084, Label),
+                    (2099, Combo),
                 ],
             ),
             (
@@ -624,11 +651,47 @@ mod tests {
         assert_eq!(PAGE_SEARCH, 4);
         assert_eq!(PAGE_BACKUP, 5);
         assert_eq!(PAGE_ABOUT, 6);
-        // The UI page offers both font selectors as combos next to labels.
+        // The UI page offers both font selectors plus the appearance selector
+        // as combos next to labels.
         assert_eq!(slot(PAGE_UI, 2091).unwrap().kind, SlotKind::Combo);
         assert_eq!(slot(PAGE_UI, 2093).unwrap().kind, SlotKind::Combo);
+        assert_eq!(slot(PAGE_UI, 2097).unwrap().kind, SlotKind::Combo);
         assert_eq!(slot(PAGE_UI, 2090).unwrap().kind, SlotKind::Label);
         assert_eq!(slot(PAGE_UI, 2092).unwrap().kind, SlotKind::Label);
+        assert_eq!(slot(PAGE_UI, 2096).unwrap().kind, SlotKind::Label);
+        // The status-bar page pairs usage and temperature switches on one row
+        // per hardware device (CPU / 硬盘 / GPU).
+        for (usage, temperature, label_id) in
+            [(2037, 2041, 2048), (2039, 2046, 2049), (2040, 2047, 2083)]
+        {
+            let usage_slot = slot(PAGE_TOPBAR, usage).unwrap();
+            let temp_slot = slot(PAGE_TOPBAR, temperature).unwrap();
+            let label_slot = slot(PAGE_TOPBAR, label_id).unwrap();
+            assert_eq!(usage_slot.kind, SlotKind::Check);
+            assert_eq!(temp_slot.kind, SlotKind::Check);
+            assert_eq!(label_slot.kind, SlotKind::Label);
+            assert_eq!(
+                usage_slot.y, temp_slot.y,
+                "usage/temperature must share a row"
+            );
+            assert!(label_slot.x < usage_slot.x && usage_slot.right() < temp_slot.x);
+        }
+        // Three device rows occupy 36 DIP each, above the refresh-interval row.
+        assert_eq!(slot(PAGE_TOPBAR, 2037).unwrap().y, 304);
+        assert_eq!(slot(PAGE_TOPBAR, 2039).unwrap().y, 340);
+        assert_eq!(slot(PAGE_TOPBAR, 2040).unwrap().y, 376);
+        assert_eq!(slot(PAGE_TOPBAR, 2038).unwrap().y, 412);
+        assert_eq!(slot(PAGE_TOPBAR, 2042).unwrap().y, 456);
+        // v2.9.4: the GPU picker sits below the refresh-interval row, with a
+        // wide combo for adapter names like "GPU 1: NVIDIA GeForce RTX 4070".
+        let gpu_label = slot(PAGE_TOPBAR, 2084).unwrap();
+        let gpu_combo = slot(PAGE_TOPBAR, 2099).unwrap();
+        assert_eq!(gpu_label.kind, SlotKind::Label);
+        assert_eq!(gpu_combo.kind, SlotKind::Combo);
+        assert_eq!(gpu_label.y, 496);
+        assert_eq!(gpu_combo.y, 492);
+        assert!(gpu_label.x < gpu_combo.x && gpu_combo.right() <= CONTENT_RIGHT);
+        assert!(gpu_combo.right() - gpu_combo.x >= 400);
     }
 
     #[test]

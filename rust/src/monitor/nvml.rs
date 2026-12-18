@@ -31,6 +31,7 @@ type FnCount = unsafe extern "system" fn(*mut u32) -> NvmlReturn;
 type FnHandleByIndex = unsafe extern "system" fn(u32, *mut NvmlDevice) -> NvmlReturn;
 type FnUtilization = unsafe extern "system" fn(NvmlDevice, *mut NvmlUtilization) -> NvmlReturn;
 type FnTemperature = unsafe extern "system" fn(NvmlDevice, i32, *mut u32) -> NvmlReturn;
+type FnName = unsafe extern "system" fn(NvmlDevice, *mut i8, u32) -> NvmlReturn;
 
 /// `nvmlUtilization_t { unsigned int gpu; unsigned int memory; }`
 #[repr(C)]
@@ -41,9 +42,12 @@ struct NvmlUtilization {
 }
 
 /// What one device reports; `None` when the driver refused that reading.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct DeviceReading {
     pub index: u32,
+    /// `nvmlDeviceGetName` result (`NVIDIA GeForce RTX …`), used to match an
+    /// NVML device to the DXGI adapter selected in settings (v2.9.4).
+    pub name: String,
     pub util_percent: Option<u32>,
     pub temp_c: Option<u32>,
 }
@@ -55,6 +59,7 @@ pub struct Nvml {
     handle_by_index: FnHandleByIndex,
     utilization: Option<FnUtilization>,
     temperature: Option<FnTemperature>,
+    name: Option<FnName>,
 }
 
 fn get_symbol(lib: HMODULE, function: &str) -> FARPROC {
@@ -125,6 +130,7 @@ impl Nvml {
             symbol_as!(lib, "nvmlDeviceGetUtilizationRates", FnUtilization);
         let temperature: Option<FnTemperature> =
             symbol_as!(lib, "nvmlDeviceGetTemperature", FnTemperature);
+        let name: Option<FnName> = symbol_as!(lib, "nvmlDeviceGetName", FnName);
 
         let ret = unsafe { init() };
         if ret != 0 {
@@ -138,6 +144,7 @@ impl Nvml {
             handle_by_index,
             utilization,
             temperature,
+            name,
         })
     }
 
@@ -162,8 +169,26 @@ impl Nvml {
                 (unsafe { function(device, NVML_TEMPERATURE_GPU, &mut temperature) } == 0)
                     .then_some(temperature)
             });
+            let name = self
+                .name
+                .and_then(|function| {
+                    let mut buffer = [0i8; 96];
+                    let ret = unsafe {
+                        function(device, buffer.as_mut_ptr(), buffer.len() as u32)
+                    };
+                    (ret == 0).then(|| {
+                        let bytes: Vec<u8> = buffer
+                            .iter()
+                            .take_while(|&&character| character != 0)
+                            .map(|&character| character as u8)
+                            .collect();
+                        String::from_utf8_lossy(&bytes).into_owned()
+                    })
+                })
+                .unwrap_or_default();
             out.push(DeviceReading {
                 index,
+                name,
                 util_percent,
                 temp_c,
             });

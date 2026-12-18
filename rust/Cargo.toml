@@ -1,6 +1,6 @@
 [package]
 name = "laideskla"
-version = "2.9.2"
+version = "2.9.4"
 edition = "2021"
 description = "LaiDeskLa 来桌面啦 — lightweight Windows desktop partition zones in Rust"
 license = "MIT"

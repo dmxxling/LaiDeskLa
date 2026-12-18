@@ -6,7 +6,11 @@ mod bounded_cache;
 pub(crate) const VERSION_LABEL: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 #[cfg(windows)]
+mod theme;
+#[cfg(windows)]
 mod win32_host;
+#[cfg(windows)]
+mod win32_menu;
 #[cfg(windows)]
 mod win32_shell;
 #[cfg(windows)]
@@ -17,6 +21,11 @@ mod win32_system;
 mod windows_ui;
 
 fn main() {
+    // Startup timing origin: every phase logged by windows_ui::run reports
+    // milliseconds elapsed since this first line, so the log covers argument
+    // parsing, single-instance check, config load and the whole UI startup.
+    #[cfg(windows)]
+    let startup_origin = std::time::Instant::now();
     std::panic::set_hook(Box::new(|info| {
         let base = std::env::var_os("TEMP")
             .map(std::path::PathBuf::from)
@@ -137,14 +146,16 @@ fn main() {
                 std::process::exit(1);
             }
         };
+        let config_load_started = std::time::Instant::now();
         let config = ConfigDocument::load_default();
+        let config_load_ms = config_load_started.elapsed().as_secs_f64() * 1000.0;
         let watchdog_managed = std::env::args_os().any(|argument| argument == "--watchdog-managed");
         if config.watchdog_enabled() && !watchdog_managed {
             if let Err(error) = win32_system::spawn_watchdog_guardian(std::process::id()) {
                 write_selftest_log(&format!("watchdog guardian startup failed: {error}"));
             }
         }
-        let result = windows_ui::run(config);
+        let result = windows_ui::run(config, startup_origin, config_load_ms);
         win32_system::release_single_instance(instance);
         if let Err(error) = result {
             write_selftest_log(&format!("startup error: {error}"));

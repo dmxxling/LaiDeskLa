@@ -27,6 +27,8 @@ pub mod net;
 #[cfg(windows)]
 pub mod collector;
 #[cfg(windows)]
+pub mod dxgi;
+#[cfg(windows)]
 pub mod nvml;
 #[cfg(windows)]
 pub mod pdh;
@@ -47,6 +49,30 @@ use model::Snapshot;
 fn latest_cell() -> &'static Mutex<Snapshot> {
     static LATEST: OnceLock<Mutex<Snapshot>> = OnceLock::new();
     LATEST.get_or_init(|| Mutex::new(Snapshot::default()))
+}
+
+fn gpu_preference_cell() -> &'static Mutex<String> {
+    static PREFERENCE: OnceLock<Mutex<String>> = OnceLock::new();
+    PREFERENCE.get_or_init(|| Mutex::new("auto".to_owned()))
+}
+
+/// `gpuAdapter` value the sampling thread should follow (v2.9.4). Defaults to
+/// `auto`; the UI calls [`set_gpu_adapter_preference`] at monitor start and
+/// whenever the settings dropdown changes.
+pub fn gpu_adapter_preference() -> String {
+    gpu_preference_cell()
+        .lock()
+        .map(|value| value.clone())
+        .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+}
+
+/// Store the normalized `gpuAdapter` preference for the next sample.
+pub fn set_gpu_adapter_preference(value: &str) {
+    let normalized = aggregate::normalize_gpu_adapter(value);
+    let mut current = gpu_preference_cell()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *current = normalized;
 }
 
 /// Copy of the most recent sample. `None` until the first sample completes
@@ -76,5 +102,16 @@ mod tests {
         publish(Snapshot::default());
         let published = latest().expect("a published frame is visible");
         assert!(published.sampled);
+    }
+
+    #[test]
+    fn gpu_adapter_preference_normalizes_and_round_trips() {
+        super::set_gpu_adapter_preference("luid:0x0:0xC1F2");
+        assert_eq!(super::gpu_adapter_preference(), "luid:0x00000000:0x0000c1f2");
+        super::set_gpu_adapter_preference("index:1");
+        assert_eq!(super::gpu_adapter_preference(), "index:1");
+        super::set_gpu_adapter_preference("bogus");
+        assert_eq!(super::gpu_adapter_preference(), "auto");
+        super::set_gpu_adapter_preference("auto");
     }
 }

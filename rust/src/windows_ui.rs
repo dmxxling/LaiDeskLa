@@ -1,7 +1,9 @@
 #![cfg(windows)]
 
 use crate::bounded_cache::BoundedCache;
+use crate::theme;
 use crate::win32_host;
+use crate::win32_menu::{self, MenuEntry, MenuPlacement};
 use crate::win32_shell;
 use crate::win32_shortcut_review;
 use crate::win32_system;
@@ -17,7 +19,7 @@ use laideskla::messages::{
     WM_DEFER_EMBED, WM_DEFER_SHELL_RECOVERY, WM_DIRECTORY_CHANGED, WM_MONITOR_UPDATE,
 };
 use laideskla::monitor::bar as monitor_bar;
-use laideskla::partitions::scan_block;
+use laideskla::partitions::{scan_block, scan_blocks};
 use laideskla::recovery::{
     classify_taskbar_created, recovery_attempt_allowed, recovery_log_fields, RecoveryTrigger,
     TaskbarCreatedDisposition, MAX_RECOVERY_ATTEMPTS,
@@ -36,12 +38,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM,
+    GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW,
     Ellipse, EndPaint, FillRect, GetDC, GetSysColor, GetTextExtentPoint32W, InvalidateRect,
-    ReleaseDC, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+    Polygon, ReleaseDC, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
     CLEARTYPE_QUALITY, COLOR_DESKTOP, DEFAULT_CHARSET, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
     DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, PAINTSTRUCT, TRANSPARENT,
 };
@@ -66,17 +68,17 @@ use windows_sys::Win32::UI::Shell::{
     SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFP_TYPE_CURRENT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CallWindowProcW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, DrawIconEx, GetClassNameW, GetClientRect,
-    GetCursorPos, GetDlgCtrlID, GetDlgItem, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsChild, IsWindow,
-    IsWindowVisible, KillTimer, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage,
-    RegisterClassW, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CS_DBLCLKS,
-    CS_HREDRAW, CS_VREDRAW, DI_NORMAL, ES_AUTOHSCROLL, GWLP_WNDPROC, GWL_EXSTYLE, LBS_HASSTRINGS,
-    LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LWA_ALPHA, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SW_HIDE, SW_SHOW, SW_SHOWNA,
-    SW_SHOWNORMAL, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW,
+    DrawIconEx, GetClassNameW, GetClientRect, GetCursorPos, GetDlgCtrlID, GetDlgItem,
+    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, IsChild, IsWindow, IsWindowVisible, KillTimer,
+    MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, DI_NORMAL, ES_AUTOHSCROLL,
+    GWLP_WNDPROC, GWL_EXSTYLE, LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LWA_ALPHA,
+    MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO, MSG, SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOZORDER,
+    SW_HIDE, SW_SHOW, SW_SHOWNA, SW_SHOWNORMAL, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
     WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DISPLAYCHANGE, WM_DRAWITEM,
     WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_NOTIFY, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE,
@@ -148,15 +150,15 @@ unsafe extern "system" {
 }
 
 const BAR_HEIGHT_DIP: i32 = 28;
-const BAR_BG: u32 = 0x0021_241e;
-const BAR_BORDER: u32 = 0x003f_453a;
-// Opaque COLORREF preblend: #63d0a3 at alpha 0x2e over BUTTON_IDLE (#2b332f).
-const BUTTON_ACTIVE: u32 = 0x0044_4f35;
-const BUTTON_IDLE: u32 = 0x002f_332b;
-const TEXT_MAIN: u32 = 0x00ed_e9e8;
-const TEXT_MUTED: u32 = 0x00a0_a89a;
-/// Accent green (#63d0a3): the bar dot, and monitor values above their threshold.
-const BAR_ACCENT: u32 = 0x00a3_d063;
+/// While true (until the first frame is painted), box window creation skips
+/// OLE drop-target registration; OLE initialization is deferred so it never
+/// blocks the first frame (v2.9.3 startup audit).
+static DEFER_DROP_REGISTRATION: AtomicBool = AtomicBool::new(true);
+/// Active dark/light palette (v2.9.3 themeMode). Colour roles live in
+/// `theme::DARK` / `theme::LIGHT`; every paint path reads them through `pal()`.
+fn pal() -> &'static theme::Palette {
+    theme::palette()
+}
 // Font alignment with C# v1.4.3 (TopBarWindow.xaml / FolderBox.cs): WPF
 // default family is Segoe UI with Microsoft YaHei UI fallback for CJK,
 // 13 DIP bar text (12 DIP version / box labels), SemiBold for "Desktop"
@@ -164,14 +166,14 @@ const BAR_ACCENT: u32 = 0x00a3_d063;
 // substitution; CLEARTYPE_QUALITY matches WPF's antialiased rendering.
 // Before v2.2.2 paint never selected a font, so TextOutW used the stock
 // bitmap SYSTEM_FONT: pixelated, unscaled by DPI, no lock glyph.
-const FONT_FACE: &str = "Segoe UI";
+const FONT_FACE: &str = theme::FONT_FACE;
 // WPF falls back to Segoe UI Symbol for the 🔒 lock glyph; GDI font
 // linking instead gives it a double-width emoji advance that overflowed
 // the fixed button width, so the lock is drawn separately in this face.
-const FONT_SYMBOL_FACE: &str = "Segoe UI Symbol";
-const FONT_NORMAL: i32 = 400;
-const FONT_SEMIBOLD: i32 = 600;
-const FONT_BOLD: i32 = 700;
+const FONT_SYMBOL_FACE: &str = theme::FONT_SYMBOL_FACE;
+const FONT_NORMAL: i32 = theme::FONT_NORMAL;
+const FONT_SEMIBOLD: i32 = theme::FONT_SEMIBOLD;
+const FONT_BOLD: i32 = theme::FONT_BOLD;
 const FONT_BAR_DIP: i32 = 13;
 const FONT_SMALL_DIP: i32 = 12;
 // Top-bar monitor/arrow sizes derive from `topbarFontSize` through
@@ -232,6 +234,7 @@ const CLASS_BOX: &str = "LaiDeskLaRustFenceBoxV22";
 const CLASS_SETTINGS: &str = "LaiDeskLaRustSettingsV25";
 const CLASS_SEARCH: &str = "LaiDeskLaRustSearchV26";
 const CLASS_OVERFLOW: &str = "LaiDeskLaRustOverflowV27";
+const CLASS_TRAFFIC: &str = "LaiDeskLaRustTrafficV294";
 const GLOBAL_SEARCH_HOTKEY_ID: i32 = 0x7f26;
 const SEARCH_EDIT_ID: usize = 3001;
 const SEARCH_LIST_ID: usize = 3002;
@@ -244,20 +247,26 @@ const LB_ADDSTRING: u32 = 0x0180;
 const LB_SETCURSEL: u32 = 0x0186;
 const LB_GETCURSEL: u32 = 0x0188;
 const EM_SETSEL: u32 = 0x00b1;
-// Top-bar layout (DIP), mirroring C# v1.4.3 TopBarWindow.xaml:
-// [dot Desktop][2][3][4]   [shortcut review]      version [search] [work] date/time
+// Top-bar layout (DIP):
+// [dot 来桌面啦][2][3][4]   monitor line ... version [search] [work] date/time
+// v2.9.3: the separate shortcut-review button was removed from the top bar;
+// its action now lives in the shared tray/left-label right-click menu.
 const BAR_BTN_X: i32 = 95;
 const BAR_BTN_W: i32 = 76;
 const BAR_BTN_STEP: i32 = 78;
-const BAR_REVIEW_X: i32 = 357;
 const BAR_SEARCH_W: i32 = 210;
 // 82 DIP fit the bitmap font; real 13 DIP text + lock needs ~90.
 const BAR_WORK_W: i32 = 90;
-// Monitor line: fixed slots anchored at the left limit of the middle column
-// (just after the shortcut-review button) and ending 8 DIP before the version
-// slot (which sits left of the search box). The right-cluster widths (clock,
-// version, review button) scale with the configurable top-bar font size.
+// Monitor line: fixed slots centred horizontally inside the empty middle band,
+// which starts 8 DIP right of the last partition button (block 4) and ends 8
+// DIP before the version slot (which sits left of the search box). The band
+// bounds are used to fit the widest tier and to centre the whole line; every
+// slot has a constant width, so the centred origin never moves between frames.
+// The right-cluster widths (clock, version) scale with the configurable
+// top-bar font size.
 const BAR_MONITOR_GAP_DIP: i32 = 8;
+/// Right edge (DIP) of the leftmost cluster: title + partition buttons 2/3/4.
+const BAR_PARTITIONS_RIGHT_DIP: i32 = BAR_BTN_X + 2 * BAR_BTN_STEP + BAR_BTN_W;
 fn bar_dip_width(screen_width: i32, dpi: u32) -> i32 {
     screen_width * 96 / dpi as i32
 }
@@ -276,9 +285,10 @@ fn bar_monitor_right(screen_width: i32, dpi: u32, font_base: i32, twelve_hour: b
         - monitor_bar::topbar_version_slot(font_base)
         - BAR_MONITOR_GAP_DIP
 }
-/// Left limit of the monitor line: just right of the shortcut-review button.
-fn bar_monitor_left(_screen_width: i32, _dpi: u32, font_base: i32) -> i32 {
-    BAR_REVIEW_X + monitor_bar::topbar_review_width(font_base) + BAR_MONITOR_GAP_DIP
+/// Left limit of the monitor line: 8 DIP right of the last partition button
+/// (block 4), i.e. immediately after the leftmost partition switch cluster.
+fn bar_monitor_left(_screen_width: i32, _dpi: u32, _font_base: i32) -> i32 {
+    BAR_PARTITIONS_RIGHT_DIP + BAR_MONITOR_GAP_DIP
 }
 fn bar_block_at(x: i32, screen_width: i32, dpi: u32, font_base: i32, twelve_hour: bool) -> u8 {
     if x >= scale(bar_work_x(screen_width, dpi, font_base, twelve_hour), dpi)
@@ -376,6 +386,8 @@ struct AppState {
     overflow_popup_hwnd: HWND,
     overflow_list_hwnd: HWND,
     overflow_items: Vec<PathBuf>,
+    /// Detailed-traffic popup (left click on the top-bar traffic readout, v2.9.4).
+    traffic_popup_hwnd: HWND,
     settings_hwnd: HWND,
     /// Background sampling thread; `None` when the monitor line is switched off.
     monitor: Option<laideskla::monitor::MonitorThread>,
@@ -409,8 +421,6 @@ static SEARCH_OLD_PROC: OnceLock<isize> = OnceLock::new();
 static SEARCH_POPUP_EDIT_OLD_PROC: OnceLock<isize> = OnceLock::new();
 static SEARCH_POPUP_LIST_OLD_PROC: OnceLock<isize> = OnceLock::new();
 static OVERFLOW_LIST_OLD_PROC: OnceLock<isize> = OnceLock::new();
-static SEARCH_BRUSH: OnceLock<usize> = OnceLock::new();
-static SEARCH_POPUP_BRUSH: OnceLock<usize> = OnceLock::new();
 static TASKBAR_CREATED_MESSAGE: OnceLock<u32> = OnceLock::new();
 static SETTINGS_PAGE: AtomicUsize = AtomicUsize::new(0);
 static SETTINGS_BLOCK: AtomicUsize = AtomicUsize::new(2);
@@ -418,7 +428,20 @@ fn state() -> &'static Mutex<AppState> {
     STATE.get().expect("window state initialized")
 }
 
-pub fn run(mut config: ConfigDocument) -> Result<(), String> {
+/// Milliseconds-since-process-start phase log (startup audit #4609). Every
+/// line lands in `%TEMP%\LaiDeskLa-rust-ui.log` prefixed `startup +Nms:`.
+fn startup_log(origin: Instant, message: &str) {
+    log_error(&format!(
+        "startup +{:.1}ms: {message}",
+        origin.elapsed().as_secs_f64() * 1000.0
+    ));
+}
+
+pub fn run(
+    mut config: ConfigDocument,
+    startup_origin: Instant,
+    config_load_ms: f64,
+) -> Result<(), String> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
@@ -438,8 +461,13 @@ pub fn run(mut config: ConfigDocument) -> Result<(), String> {
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "<unavailable>".to_owned());
     log_error(&format!("startup: config path={config_path}"));
+    startup_log(
+        startup_origin,
+        &format!("config loaded in {config_load_ms:.1}ms path={config_path}"),
+    );
     log_error(&format!("startup: primary DPI={dpi}"));
     log_error(&format!("startup: primary screen={width}x{screen_height}"));
+    let first_run_started = Instant::now();
     match config.ensure_first_run(&root) {
         Ok(created) if !created.is_empty() => {
             log_error(&format!(
@@ -451,23 +479,36 @@ pub fn run(mut config: ConfigDocument) -> Result<(), String> {
         Ok(_) => {}
         Err(error) => log_error(&format!("first run bootstrap failed: {error}")),
     }
+    startup_log(
+        startup_origin,
+        &format!(
+            "first-run check in {:.1}ms",
+            first_run_started.elapsed().as_secs_f64() * 1000.0
+        ),
+    );
     log_error(&format!(
         "startup: root={} work-area-bottom={bottom} bar-height={bar_height}",
         root.display()
     ));
+    // Resolve the configured theme before any window is created/painted.
+    theme::set_dark(laideskla::config::resolved_dark_theme(
+        &config.theme_mode(),
+        win32_system::system_prefers_dark(),
+    ));
     let callback = unsafe { win32_host::register_appbar_message()? };
+    // One directory pass for all four blocks instead of four full root scans.
+    let scan_started = Instant::now();
+    let scans = scan_blocks(&root, &[2, 3, 4, 5]).unwrap_or_else(|error| {
+        log_error(&format!(
+            "startup scan failed: root={} error={error}",
+            root.display()
+        ));
+        vec![Vec::new(), Vec::new(), Vec::new(), Vec::new()]
+    });
+    let scan_ms = scan_started.elapsed().as_secs_f64() * 1000.0;
     let mut boxes = HashMap::new();
-    for block in 2..=5 {
-        let parts = match scan_block(&root, block) {
-            Ok(parts) => parts,
-            Err(error) => {
-                log_error(&format!(
-                    "startup scan failed: block {block} root={} error={error}",
-                    root.display()
-                ));
-                continue;
-            }
-        };
+    for (index, block) in [2u8, 3, 4, 5].into_iter().enumerate() {
+        let parts = &scans[index];
         log_error(&format!(
             "startup scan: block {block} found {} numbered partition(s)",
             parts.len()
@@ -490,6 +531,18 @@ pub fn run(mut config: ConfigDocument) -> Result<(), String> {
                     locked: false,
                     item_positions: BTreeMap::new(),
                 });
+            // Hidden boxes are not painted on the first frame: defer their
+            // folder listing until right after the first frame is on screen.
+            let entries = if fence.hidden {
+                Vec::new()
+            } else {
+                list_workspace_entries(&fence.path)
+            };
+            log_error(&format!(
+                "startup: block {block} hidden={} entries_listed={}",
+                fence.hidden,
+                entries.len()
+            ));
             boxes.insert(
                 block,
                 BoxState {
@@ -497,7 +550,7 @@ pub fn run(mut config: ConfigDocument) -> Result<(), String> {
                     tooltip_hwnd: null_mut(),
                     tooltip_tool_ids: Vec::new(),
                     tooltip_text: vec![0; 4096],
-                    entries: list_workspace_entries(&fence.path),
+                    entries,
                     selected: None,
                     selection: HashSet::new(),
                     selection_anchor: None,
@@ -507,6 +560,10 @@ pub fn run(mut config: ConfigDocument) -> Result<(), String> {
             );
         }
     }
+    startup_log(
+        startup_origin,
+        &format!("desktop scan (1 read_dir + visible listings) in {scan_ms:.1}ms"),
+    );
     log_error(&format!(
         "startup: initialized {} box state(s)",
         boxes.len()
@@ -551,6 +608,7 @@ pub fn run(mut config: ConfigDocument) -> Result<(), String> {
             overflow_popup_hwnd: null_mut(),
             overflow_list_hwnd: null_mut(),
             overflow_items: Vec::new(),
+            traffic_popup_hwnd: null_mut(),
             settings_hwnd: null_mut(),
             monitor: None,
             tray_registered: false,
@@ -563,7 +621,8 @@ pub fn run(mut config: ConfigDocument) -> Result<(), String> {
             foreground_hwnd: null_mut(),
         }))
         .map_err(|_| "window state was already initialized".to_owned())?;
-    unsafe { message_loop() }
+    startup_log(startup_origin, "state initialized; entering message_loop");
+    unsafe { message_loop(startup_origin) }
 }
 
 pub fn run_shellmenu_probe(path: &std::path::Path) -> Result<win32_shell::ShellMenuAction, String> {
@@ -620,8 +679,177 @@ unsafe extern "system" fn shellmenu_probe_proc(
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
-unsafe fn message_loop() -> Result<(), String> {
+/// Runs a menu action chosen from either the tray icon's right-click menu or
+/// the top bar's「来桌面啦」right-click menu. Both entry points share the same
+/// menu definition (`win32_system::tray_menu_entries`) and land here.
+unsafe fn dispatch_tray_action(hwnd: HWND, action: win32_system::TrayAction) {
+    match action {
+        win32_system::TrayAction::ToggleBar => toggle_bar(hwnd),
+        win32_system::TrayAction::ToggleMonitor => {
+            let enabled = { state().lock().unwrap().config.show_monitor() };
+            set_monitor_enabled(!enabled);
+        }
+        win32_system::TrayAction::ToggleDividers => {
+            let boxes = {
+                let mut s = state().lock().unwrap();
+                let shown = !s.config.show_dividers();
+                s.config.set_show_dividers(shown);
+                if let Err(e) = s.config.save() {
+                    log_error(&format!("config save after toggling dividers: {e}"));
+                }
+                s.boxes.values().map(|b| b.hwnd).collect::<Vec<_>>()
+            };
+            // Invalidate after dropping the lock: WM_PAINT re-locks state.
+            for h in boxes {
+                if !h.is_null() {
+                    InvalidateRect(h, null(), 0);
+                }
+            }
+        }
+        win32_system::TrayAction::ToggleAutoStart => {
+            let enabled = !win32_system::auto_start_enabled();
+            if let Err(e) = win32_system::set_auto_start(enabled) {
+                log_error(&e);
+            }
+        }
+        win32_system::TrayAction::ToggleWatchdog => {
+            let enabled = {
+                let mut s = state().lock().unwrap();
+                let enabled = !s.config.watchdog_enabled();
+                s.config.set_watchdog_enabled(enabled);
+                if let Err(error) = s.config.save() {
+                    log_error(&format!("config save after toggling watchdog: {error}"));
+                }
+                enabled
+            };
+            if enabled {
+                if let Err(error) = win32_system::spawn_watchdog_guardian(std::process::id()) {
+                    log_error(&format!("watchdog guardian startup failed: {error}"));
+                }
+            }
+        }
+        win32_system::TrayAction::ShortcutReview => {
+            let root = state().lock().unwrap().root.clone();
+            if let Err(e) = win32_shortcut_review::review_shortcuts(hwnd, &root) {
+                log_error(&format!("shortcut review: {e}"));
+            }
+        }
+        win32_system::TrayAction::OpenSettings => show_settings(hwnd),
+        win32_system::TrayAction::OpenAbout => open_settings_page(hwnd, SETTINGS_PAGE_ABOUT),
+        win32_system::TrayAction::Exit => {
+            DestroyWindow(hwnd);
+        }
+        win32_system::TrayAction::None => {}
+    }
+}
+
+// Monitor status-area right-click menu ids (v2.9.3 #4687). These live in a
+// separate range from the tray menu and the partition menus.
+const MONITOR_MENU_NETWORK: u32 = 0x6001;
+const MONITOR_MENU_CPU: u32 = 0x6002;
+const MONITOR_MENU_CPU_TEMP: u32 = 0x6003;
+const MONITOR_MENU_MEMORY: u32 = 0x6004;
+const MONITOR_MENU_DISK: u32 = 0x6005;
+const MONITOR_MENU_DISK_TEMP: u32 = 0x6006;
+const MONITOR_MENU_GPU: u32 = 0x6007;
+const MONITOR_MENU_GPU_TEMP: u32 = 0x6008;
+const MONITOR_MENU_TOGGLE_MONITOR: u32 = 0x6101;
+const MONITOR_MENU_OPEN_SETTINGS: u32 = 0x6102;
+
+/// Shared checkable menu for the status-bar monitor area: each monitor item
+/// and each per-device temperature switch is listed with its current check.
+fn monitor_menu_entries(items: &BTreeMap<String, bool>, monitor_shown: bool) -> Vec<MenuEntry> {
+    let checked = |key: &str| items.get(key).copied().unwrap_or(true);
+    vec![
+        MenuEntry::check(MONITOR_MENU_NETWORK, "网速/流量", checked("network")),
+        MenuEntry::check(MONITOR_MENU_CPU, "CPU 占用", checked("cpu")),
+        MenuEntry::check(MONITOR_MENU_CPU_TEMP, "CPU 温度", checked("cpuTemperature")),
+        MenuEntry::check(MONITOR_MENU_MEMORY, "内存占用", checked("memory")),
+        MenuEntry::check(MONITOR_MENU_DISK, "硬盘占用", checked("disk")),
+        MenuEntry::check(
+            MONITOR_MENU_DISK_TEMP,
+            "硬盘温度",
+            checked("diskTemperature"),
+        ),
+        MenuEntry::check(MONITOR_MENU_GPU, "GPU 占用", checked("gpu")),
+        MenuEntry::check(MONITOR_MENU_GPU_TEMP, "GPU 温度", checked("gpuTemperature")),
+        MenuEntry::separator(),
+        MenuEntry::item(
+            MONITOR_MENU_TOGGLE_MONITOR,
+            if monitor_shown {
+                "关闭系统监控"
+            } else {
+                "打开系统监控"
+            },
+        ),
+        MenuEntry::item(MONITOR_MENU_OPEN_SETTINGS, "打开状态栏设置"),
+    ]
+}
+
+unsafe fn open_settings_page(owner: HWND, page: usize) {
+    show_settings(owner);
+    let settings_hwnd = settings_state().settings_hwnd;
+    if !settings_hwnd.is_null() && IsWindow(settings_hwnd) != 0 {
+        rebuild_settings_page(settings_hwnd, page);
+        ShowWindow(settings_hwnd, SW_SHOWNORMAL);
+        SetForegroundWindow(settings_hwnd);
+    }
+}
+
+unsafe fn refresh_open_topbar_settings() {
+    let settings_hwnd = settings_state().settings_hwnd;
+    if !settings_hwnd.is_null()
+        && IsWindow(settings_hwnd) != 0
+        && SETTINGS_PAGE.load(Ordering::Relaxed) == SETTINGS_PAGE_TOPBAR
+    {
+        rebuild_settings_page(settings_hwnd, SETTINGS_PAGE_TOPBAR);
+    }
+}
+
+unsafe fn handle_monitor_menu_choice(hwnd: HWND, chosen: u32) {
+    let key = match chosen {
+        MONITOR_MENU_NETWORK => "network",
+        MONITOR_MENU_CPU => "cpu",
+        MONITOR_MENU_CPU_TEMP => "cpuTemperature",
+        MONITOR_MENU_MEMORY => "memory",
+        MONITOR_MENU_DISK => "disk",
+        MONITOR_MENU_DISK_TEMP => "diskTemperature",
+        MONITOR_MENU_GPU => "gpu",
+        MONITOR_MENU_GPU_TEMP => "gpuTemperature",
+        MONITOR_MENU_TOGGLE_MONITOR => {
+            let shown = state().lock().unwrap().config.show_monitor();
+            set_monitor_enabled(!shown);
+            refresh_open_topbar_settings();
+            return;
+        }
+        MONITOR_MENU_OPEN_SETTINGS => {
+            open_settings_page(hwnd, SETTINGS_PAGE_TOPBAR);
+            return;
+        }
+        _ => return,
+    };
+    let current = state()
+        .lock()
+        .unwrap()
+        .config
+        .monitor_items()
+        .get(key)
+        .copied()
+        .unwrap_or(true);
+    if let Err(error) = update_config(|document| document.set_monitor_item(key, !current)) {
+        log_error(&format!("monitor menu save {key}: {error}"));
+        return;
+    }
+    invalidate_topbar();
+    refresh_open_topbar_settings();
+    log_error(&format!("monitor menu: {key} -> {}", !current));
+}
+
+unsafe fn message_loop(startup_origin: Instant) -> Result<(), String> {
     log_error("stage: message_loop entry");
+    // Best-effort dark/light mode for system-drawn pieces (Shell item menu,
+    // combo arrow, scroll bars) must be set before windows are created.
+    theme::apply_preferred_app_mode(theme::is_dark());
     let taskbar_message = match win32_host::register_taskbar_created_message() {
         Ok(message) => message,
         Err(error) => {
@@ -639,6 +867,7 @@ unsafe fn message_loop() -> Result<(), String> {
     register_class(instance, CLASS_SETTINGS, Some(settings_proc))?;
     register_class(instance, CLASS_SEARCH, Some(search_popup_proc))?;
     register_class(instance, CLASS_OVERFLOW, Some(overflow_popup_proc))?;
+    register_class(instance, CLASS_TRAFFIC, Some(traffic_popup_proc))?;
     let bar = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
         wide(CLASS_BAR).as_ptr(),
@@ -657,6 +886,7 @@ unsafe fn message_loop() -> Result<(), String> {
         return Err("top bar creation failed".into());
     }
     log_error("stage: bar created");
+    startup_log(startup_origin, "top bar window created");
     {
         state().lock().unwrap().bar_hwnd = bar;
     }
@@ -689,6 +919,7 @@ unsafe fn message_loop() -> Result<(), String> {
         );
     }
     log_error("stage: watcher done");
+    startup_log(startup_origin, "directory watcher started");
     let (dpi, screen_width, font_base, twelve_hour) = {
         let s = state().lock().unwrap();
         (
@@ -742,8 +973,12 @@ unsafe fn message_loop() -> Result<(), String> {
         SendMessageW(edit, 0x00d3, 0x0001 | 0x0002, left | (right << 16));
     }
     log_error("stage: edit done");
+    startup_log(startup_origin, "search edit created");
     log_error("stage: create_boxes");
-    create_boxes(instance)?;
+    // Only boxes visible on the first frame are created before ShowWindow;
+    // hidden blocks are deferred until after the first frame is painted.
+    create_boxes(instance, false)?;
+    startup_log(startup_origin, "visible partition boxes created");
     log_error("stage: before appbar");
     if show_bar {
         win32_host::register_appbar(bar, width, height, callback)?;
@@ -759,16 +994,53 @@ unsafe fn message_loop() -> Result<(), String> {
         state().lock().unwrap().geometry.note_layout(snapshot);
     }
     log_error("stage: after appbar");
+    startup_log(startup_origin, "appbar registered");
     let embedded = ensure_embedded(true)?;
     log_error(&format!(
         "startup: Explorer desktop view embedded={embedded}"
     ));
+    startup_log(startup_origin, "partition boxes embedded in desktop view");
     ShowWindow(bar, if show_bar { SW_SHOW } else { SW_HIDE });
     InvalidateRect(bar, null(), 1);
     if !edit.is_null() {
         ShowWindow(edit, SW_SHOW);
         InvalidateRect(edit, null(), 1);
     }
+    // Force the first paint now so the bar (and visible boxes) appear before
+    // any deferred work runs; icons load asynchronously on their own worker.
+    UpdateWindow(bar);
+    let visible_boxes = {
+        let s = state().lock().unwrap();
+        s.boxes
+            .values()
+            .filter_map(|b| (!b.hwnd.is_null()).then_some(b.hwnd))
+            .collect::<Vec<_>>()
+    };
+    for box_hwnd in visible_boxes {
+        UpdateWindow(box_hwnd);
+    }
+    startup_log(
+        startup_origin,
+        "first frame visible (bar + visible boxes painted)",
+    );
+    // Deferred: list entries and create windows/tooltips/drop targets for the
+    // hidden boxes after the first frame is already on screen.
+    let deferred_started = Instant::now();
+    register_all_drop_targets();
+    let drop_ms = deferred_started.elapsed().as_secs_f64() * 1000.0;
+    startup_log(
+        startup_origin,
+        &format!("OLE drop targets registered in {drop_ms:.1}ms"),
+    );
+    let boxes_started = Instant::now();
+    create_deferred_boxes(instance);
+    startup_log(
+        startup_origin,
+        &format!(
+            "deferred hidden boxes ready in {:.1}ms",
+            boxes_started.elapsed().as_secs_f64() * 1000.0
+        ),
+    );
     log_error("stage: tray");
     win32_system::add_tray_icon(bar)?;
     state().lock().unwrap().tray_registered = true;
@@ -808,9 +1080,11 @@ unsafe fn message_loop() -> Result<(), String> {
         }
     }
     start_monitor();
+    startup_log(startup_origin, "monitor thread started");
     SetTimer(bar, TIMER_REFRESH, 1000, None);
     SetTimer(bar, TIMER_FULLSCREEN, 250, None);
     log_error("stage: message loop");
+    startup_log(startup_origin, "entering message loop");
     let mut msg: MSG = zeroed();
     while GetMessageW(&mut msg, null_mut_hwnd(), 0, 0) > 0 {
         TranslateMessage(&msg);
@@ -819,14 +1093,65 @@ unsafe fn message_loop() -> Result<(), String> {
     Ok(())
 }
 
-unsafe fn create_boxes(instance: HINSTANCE) -> Result<(), String> {
-    let blocks: Vec<u8> = (2..=5).collect();
-    for block in blocks {
+/// Create partition box windows. Startup passes `include_hidden = false` so
+/// only boxes shown on the first frame are built before `ShowWindow(bar)`;
+/// hidden blocks are created by [`create_deferred_boxes`] right after the
+/// first frame is painted. Other callers (config/partition changes) keep
+/// `include_hidden = true`.
+unsafe fn create_boxes(instance: HINSTANCE, include_hidden: bool) -> Result<(), String> {
+    for block in 2..=5 {
+        let hidden = state()
+            .lock()
+            .unwrap()
+            .boxes
+            .get(&block)
+            .is_some_and(|b| b.fence.hidden);
+        if hidden && !include_hidden {
+            continue;
+        }
         if let Err(error) = create_box_for_block(instance, block) {
             log_error(&error);
         }
     }
     Ok(())
+}
+
+/// Deferred startup step (after first paint): list folder entries for hidden
+/// boxes and create their windows/tooltips/drop targets. Hidden boxes are not
+/// visible, so their entries are only needed when the user toggles them on.
+unsafe fn create_deferred_boxes(instance: HINSTANCE) {
+    for block in 2..=5 {
+        let pending = {
+            let s = state().lock().unwrap();
+            s.boxes.get(&block).and_then(|b| {
+                (b.hwnd.is_null() && b.fence.hidden).then(|| {
+                    (
+                        b.fence.path.clone(),
+                        b.fence.item_positions.clone(),
+                        s.layout.columns(block),
+                    )
+                })
+            })
+        };
+        let Some((path, positions, columns)) = pending else {
+            continue;
+        };
+        let mut entries = list_workspace_entries(&path);
+        sort_entries_by_positions(&mut entries, &positions, columns);
+        let signature = entry_signature(&entries);
+        {
+            let mut s = state().lock().unwrap();
+            if let Some(b) = s.boxes.get_mut(&block) {
+                if b.entries.is_empty() {
+                    b.entries = entries;
+                    b.signature = signature;
+                }
+            }
+        }
+        if let Err(error) = create_box_for_block(instance, block) {
+            log_error(&error);
+        }
+    }
 }
 
 unsafe fn create_box_for_block(instance: HINSTANCE, block: u8) -> Result<(), String> {
@@ -866,23 +1191,46 @@ unsafe fn create_box_for_block(instance: HINSTANCE, block: u8) -> Result<(), Str
         b.hwnd = hwnd;
         !b.fence.hidden
     };
-    match create_box_tooltip(hwnd, instance) {
-        Ok(tooltip_hwnd) => {
-            if let Some(b) = state().lock().unwrap().boxes.get_mut(&block) {
-                b.tooltip_hwnd = tooltip_hwnd;
+    if visible {
+        // Hidden boxes skip tooltip creation until they are first shown.
+        match create_box_tooltip(hwnd, instance) {
+            Ok(tooltip_hwnd) => {
+                if let Some(b) = state().lock().unwrap().boxes.get_mut(&block) {
+                    b.tooltip_hwnd = tooltip_hwnd;
+                }
+                sync_box_tooltips(block);
             }
-            sync_box_tooltips(block);
+            Err(error) => log_error(&format!("block {block} tooltip: {error}")),
         }
-        Err(error) => log_error(&format!("block {block} tooltip: {error}")),
     }
     ShowWindow(hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
     log_error(&format!(
         "box window: block {block} hwnd={hwnd:p} visible={visible}"
     ));
-    if let Err(error) = win32_shell::register_drop_target(hwnd, drop_callback) {
-        log_error(&format!("register drop target for block {block}: {error}"));
+    if !DEFER_DROP_REGISTRATION.load(Ordering::Relaxed) {
+        if let Err(error) = win32_shell::register_drop_target(hwnd, drop_callback) {
+            log_error(&format!("register drop target for block {block}: {error}"));
+        }
     }
     Ok(())
+}
+
+/// Deferred after first paint: initialize OLE once and register every existing
+/// box window as a drop target.
+unsafe fn register_all_drop_targets() {
+    DEFER_DROP_REGISTRATION.store(false, Ordering::Relaxed);
+    let windows = {
+        let s = state().lock().unwrap();
+        s.boxes
+            .iter()
+            .filter_map(|(block, b)| (!b.hwnd.is_null()).then_some((*block, b.hwnd)))
+            .collect::<Vec<_>>()
+    };
+    for (block, hwnd) in windows {
+        if let Err(error) = win32_shell::register_drop_target(hwnd, drop_callback) {
+            log_error(&format!("register drop target for block {block}: {error}"));
+        }
+    }
 }
 
 unsafe fn create_box_tooltip(hwnd: HWND, instance: HINSTANCE) -> Result<HWND, String> {
@@ -1460,14 +1808,17 @@ unsafe fn refresh_all() {
         };
         s.layout = DesktopLayout::primary(width, bar_offset, bottom, dpi);
     }
-    for block in 2..=5 {
-        let mut parts = match scan_block(&root, block) {
-            Ok(parts) => parts,
-            Err(error) => {
-                log_error(&format!("partition scan block {block}: {error}"));
-                continue;
-            }
-        };
+    // One root directory pass for all four blocks (was four full read_dirs
+    // every refresh tick and at startup).
+    let scans = match scan_blocks(&root, &[2, 3, 4, 5]) {
+        Ok(scans) => scans,
+        Err(error) => {
+            log_error(&format!("partition scan: {error}"));
+            vec![Vec::new(), Vec::new(), Vec::new(), Vec::new()]
+        }
+    };
+    for (block_index, block) in [2u8, 3, 4, 5].into_iter().enumerate() {
+        let mut parts = scans[block_index].clone();
         let current = {
             let s = state().lock().unwrap();
             s.boxes
@@ -1859,62 +2210,14 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 s.config.watchdog_enabled(),
             )
         };
-        match win32_system::tray_action(
+        let action = win32_system::tray_action(
             hwnd,
             lp as u32,
             dividers_shown,
             monitor_shown,
             watchdog_enabled,
-        ) {
-            win32_system::TrayAction::ToggleBar => toggle_bar(hwnd),
-            win32_system::TrayAction::ToggleMonitor => {
-                set_monitor_enabled(!monitor_shown);
-            }
-            win32_system::TrayAction::ToggleDividers => {
-                let boxes = {
-                    let mut s = state().lock().unwrap();
-                    let shown = !s.config.show_dividers();
-                    s.config.set_show_dividers(shown);
-                    if let Err(e) = s.config.save() {
-                        log_error(&format!("config save after toggling dividers: {e}"));
-                    }
-                    s.boxes.values().map(|b| b.hwnd).collect::<Vec<_>>()
-                };
-                // Invalidate after dropping the lock: WM_PAINT re-locks state.
-                for h in boxes {
-                    if !h.is_null() {
-                        InvalidateRect(h, null(), 0);
-                    }
-                }
-            }
-            win32_system::TrayAction::ToggleAutoStart => {
-                let enabled = !win32_system::auto_start_enabled();
-                if let Err(e) = win32_system::set_auto_start(enabled) {
-                    log_error(&e);
-                }
-            }
-            win32_system::TrayAction::ToggleWatchdog => {
-                let enabled = {
-                    let mut s = state().lock().unwrap();
-                    let enabled = !s.config.watchdog_enabled();
-                    s.config.set_watchdog_enabled(enabled);
-                    if let Err(error) = s.config.save() {
-                        log_error(&format!("config save after toggling watchdog: {error}"));
-                    }
-                    enabled
-                };
-                if enabled {
-                    if let Err(error) = win32_system::spawn_watchdog_guardian(std::process::id()) {
-                        log_error(&format!("watchdog guardian startup failed: {error}"));
-                    }
-                }
-            }
-            win32_system::TrayAction::OpenSettings => show_settings(hwnd),
-            win32_system::TrayAction::Exit => {
-                DestroyWindow(hwnd);
-            }
-            win32_system::TrayAction::None => {}
-        }
+        );
+        dispatch_tray_action(hwnd, action);
         return 0;
     }
     if msg == callback && lp as u32 == ABN_POSCHANGED {
@@ -1957,10 +2260,9 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_CTLCOLOREDIT => {
             let dc = wp as HDC;
-            SetTextColor(dc, TEXT_MAIN);
-            SetBkColor(dc, BUTTON_IDLE);
-            let brush = *SEARCH_BRUSH.get_or_init(|| CreateSolidBrush(BUTTON_IDLE) as usize);
-            brush as HBRUSH as LRESULT
+            SetTextColor(dc, pal().text_main);
+            SetBkColor(dc, pal().button_idle);
+            settings_brush(pal().button_idle) as HBRUSH as LRESULT
         }
         WM_COMMAND if (wp & 0xffff) == 100 => {
             let edit = state().lock().unwrap().search_hwnd;
@@ -1978,26 +2280,87 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_LBUTTONUP => {
             let x = (lp as u32 & 0xffff) as i16 as i32;
-            let (dpi, root, font_base) = {
-                let s = state().lock().unwrap();
-                (s.dpi, s.root.clone(), s.config.topbar_font_size())
-            };
-            let review_right = BAR_REVIEW_X + monitor_bar::topbar_review_width(font_base);
-            if x >= scale(BAR_REVIEW_X, dpi) && x < scale(review_right, dpi) {
-                if let Err(e) = win32_shortcut_review::review_shortcuts(hwnd, &root) {
-                    log_error(&format!("shortcut review: {e}"));
-                }
-            } else {
-                toggle_from_bar(hwnd, x);
+            // v2.9.4: a left click on the traffic readout opens the detailed
+            // traffic popup; every other click goes to the partition buttons.
+            if open_traffic_from_bar(hwnd, x) {
+                return 0;
             }
+            // v2.9.3: no separate shortcut-review button on the bar; every
+            // other left click goes to the partition-button hit test.
+            toggle_from_bar(hwnd, x);
             0
         }
         WM_RBUTTONUP => {
             let x = (lp as u32 & 0xffff) as i16 as i32;
-            if x >= 0 && x < scale(BAR_BTN_X - 8, state().lock().unwrap().dpi) {
-                show_settings(hwnd);
+            let y = ((lp as u32 >> 16) & 0xffff) as i16 as i32;
+            let (dpi, screen_width, bar_height, dividers_shown, monitor_shown, watchdog_enabled) = {
+                let s = state().lock().unwrap();
+                (
+                    s.dpi,
+                    s.screen_width,
+                    s.bar_height,
+                    s.config.show_dividers(),
+                    s.config.show_monitor(),
+                    s.config.watchdog_enabled(),
+                )
+            };
+            let (font_base, twelve_hour) = {
+                let s = state().lock().unwrap();
+                (
+                    s.config.topbar_font_size(),
+                    s.config.clock_format() == "12h",
+                )
+            };
+            // Monitor right-click hit span follows the centred readout, not
+            // the whole empty band (band fallback before the first snapshot).
+            let monitor_hit = if monitor_shown {
+                let items = state().lock().unwrap().config.monitor_items();
+                monitor_hit_bounds(
+                    hwnd,
+                    dpi,
+                    screen_width,
+                    &items,
+                    monitor_bar::topbar_fonts(font_base),
+                    twelve_hour,
+                )
             } else {
-                bar_menu(hwnd, x, ((lp as u32 >> 16) & 0xffff) as i16 as i32);
+                None
+            };
+            let in_monitor = monitor_hit.is_some_and(|(left, right)| x >= left && x < right);
+            if x >= 0 && x < scale(BAR_BTN_X - 8, dpi) {
+                // Leftmost「来桌面啦」right-click: same shared tray menu,
+                // anchored just below the bar so it never covers the label.
+                let mut anchor = POINT {
+                    x: x.max(scale(8, dpi)),
+                    y: bar_height,
+                };
+                let _ = ClientToScreen(hwnd, &mut anchor);
+                let action = win32_system::show_tray_menu_below(
+                    hwnd,
+                    anchor.x,
+                    anchor.y,
+                    dividers_shown,
+                    monitor_shown,
+                    watchdog_enabled,
+                );
+                dispatch_tray_action(hwnd, action);
+            } else if monitor_shown && in_monitor {
+                // Status-monitor area right-click: checkable per-item menu
+                // (independent from the left-label shared tray menu).
+                let items = state().lock().unwrap().config.monitor_items();
+                let entries = monitor_menu_entries(&items, monitor_shown);
+                let mut anchor = POINT {
+                    x: x.max(scale(8, dpi)),
+                    y: bar_height,
+                };
+                let _ = ClientToScreen(hwnd, &mut anchor);
+                if let Some(chosen) =
+                    win32_menu::show_menu(hwnd, &entries, MenuPlacement::BelowPoint(anchor))
+                {
+                    handle_monitor_menu_choice(hwnd, chosen);
+                }
+            } else {
+                bar_menu(hwnd, x, y);
             }
             0
         }
@@ -2034,12 +2397,23 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         // The sampler only says "a new snapshot is ready"; the paint reads it.
         WM_MONITOR_UPDATE => {
-            if !state().lock().unwrap().shutting_down {
-                InvalidateRect(hwnd, null(), 0);
+            let popup = {
+                let s = state().lock().unwrap();
+                if s.shutting_down {
+                    return 0;
+                }
+                s.traffic_popup_hwnd
+            };
+            InvalidateRect(hwnd, null(), 0);
+            // An open detailed-traffic popup repaints live every second.
+            if !popup.is_null() && IsWindow(popup) != 0 {
+                InvalidateRect(popup, null(), 0);
             }
             0
         }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            // "Follow system" theme reacts to Windows personalisation changes.
+            refresh_system_theme_if_needed();
             // Same numbers inside the post-rebuild window are our own AppBar
             // echo: swallow them instead of scheduling another rebuild.
             let snapshot = current_geometry(hwnd);
@@ -2218,7 +2592,7 @@ unsafe extern "system" fn search_edit_proc(
                         bottom: cr.bottom,
                     },
                     "⌕",
-                    TEXT_MUTED,
+                    pal().text_muted,
                     dpi,
                     15,
                     FONT_NORMAL,
@@ -2234,7 +2608,7 @@ unsafe extern "system" fn search_edit_proc(
                         bottom: cr.bottom,
                     },
                     "搜索桌面文件",
-                    TEXT_MUTED,
+                    pal().text_muted,
                     dpi,
                     fonts.small,
                     FONT_NORMAL,
@@ -2388,10 +2762,9 @@ unsafe extern "system" fn search_popup_proc(
         }
         WM_CTLCOLORBTN | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
             let dc = wp as HDC;
-            SetTextColor(dc, TEXT_MAIN);
-            SetBkColor(dc, BAR_BG);
-            *SEARCH_POPUP_BRUSH.get_or_init(|| CreateSolidBrush(BAR_BG) as usize) as HBRUSH
-                as LRESULT
+            SetTextColor(dc, pal().text_main);
+            SetBkColor(dc, pal().bar_bg);
+            settings_brush(pal().bar_bg) as HBRUSH as LRESULT
         }
         WM_ERASEBKGND => 1,
         WM_PAINT => {
@@ -2399,8 +2772,8 @@ unsafe extern "system" fn search_popup_proc(
             let dc = BeginPaint(hwnd, &mut paint);
             let mut client: RECT = zeroed();
             GetClientRect(hwnd, &mut client);
-            let brush = *SEARCH_POPUP_BRUSH.get_or_init(|| CreateSolidBrush(BAR_BG) as usize);
-            FillRect(dc, &client, brush as HBRUSH);
+            let brush = settings_brush(pal().bar_bg);
+            FillRect(dc, &client, brush);
             EndPaint(hwnd, &paint);
             0
         }
@@ -3263,24 +3636,22 @@ unsafe fn blank_context_menu(block: u8, hwnd: HWND, x: i32, y: i32) {
         };
         b.fence.path.clone()
     };
-    let menu = CreatePopupMenu();
-    if menu.is_null() {
-        return;
-    }
     let has_files_to_paste = win32_shell::read_file_clipboard().ok().flatten().is_some();
+    let mut entries = Vec::new();
     if has_files_to_paste {
-        AppendMenuW(menu, MF_STRING, 3, wide("粘贴").as_ptr());
-        AppendMenuW(menu, MF_SEPARATOR, 0, wide("").as_ptr());
+        entries.push(MenuEntry::item(3, "粘贴"));
+        entries.push(MenuEntry::separator());
     }
-    AppendMenuW(menu, MF_STRING, 1, wide("打开此分区文件夹").as_ptr());
-    AppendMenuW(menu, MF_STRING, 2, wide("隐藏此分区").as_ptr());
-    let mut point = windows_sys::Win32::Foundation::POINT { x, y };
+    entries.push(MenuEntry::item(1, "打开此分区文件夹"));
+    entries.push(MenuEntry::item(2, "隐藏此分区"));
+    let mut point = POINT { x, y };
     if ClientToScreen(hwnd, &mut point) == 0 {
-        DestroyMenu(menu);
         return;
     }
-    let selected = TrackPopupMenu(menu, 0x0100 | 0x0002, point.x, point.y, 0, hwnd, null());
-    DestroyMenu(menu);
+    // Themed (dark/light) popup at the partition's empty area.
+    let selected = win32_menu::show_menu(hwnd, &entries, MenuPlacement::BelowPoint(point))
+        .map(|id| id as i32)
+        .unwrap_or(0);
     match selected {
         3 => paste_clipboard_into(block, hwnd),
         1 => {
@@ -3662,13 +4033,13 @@ unsafe fn paint_topbar(hwnd: HWND) {
             right: s.screen_width,
             bottom: s.bar_height,
         },
-        BAR_BG,
+        pal().bar_bg,
     );
     SetBkMode(dc, TRANSPARENT as i32);
     // green dot + Desktop (C# left cluster)
     {
-        let brush = CreateSolidBrush(BAR_ACCENT);
-        let pen = CreatePen(0, 1, BAR_ACCENT);
+        let brush = CreateSolidBrush(pal().accent);
+        let pen = CreatePen(0, 1, pal().accent);
         let old_brush = SelectObject(dc, brush as _);
         let old_pen = SelectObject(dc, pen as _);
         Ellipse(
@@ -3692,7 +4063,7 @@ unsafe fn paint_topbar(hwnd: HWND) {
             bottom: s.bar_height,
         },
         "来桌面啦",
-        TEXT_MAIN,
+        pal().text_main,
         s.dpi,
         fonts.bar,
         FONT_SEMIBOLD,
@@ -3723,18 +4094,7 @@ unsafe fn paint_topbar(hwnd: HWND) {
             fonts.bar,
         );
     }
-    draw_button(
-        dc,
-        scale(BAR_REVIEW_X, s.dpi),
-        scale(3, s.dpi),
-        scale(monitor_bar::topbar_review_width(fonts.bar), s.dpi),
-        scale(22, s.dpi),
-        "快捷方式复查",
-        false,
-        s.dpi,
-        fonts.bar,
-    );
-    // Monitor line: fixed slots anchored left of the middle column, same 28 DIP row.
+    // Monitor line: fixed slots anchored right of the partition buttons, same 28 DIP row.
     let monitor_items = s.config.monitor_items();
     paint_monitor(
         dc,
@@ -3764,7 +4124,7 @@ unsafe fn paint_topbar(hwnd: HWND) {
                 bottom: s.bar_height,
             },
             VERSION_LABEL,
-            TEXT_MUTED,
+            pal().text_muted,
             s.dpi,
             fonts.small,
             FONT_NORMAL,
@@ -3847,24 +4207,160 @@ unsafe fn paint_topbar(hwnd: HWND) {
             right: s.screen_width,
             bottom: s.bar_height,
         },
-        BAR_BORDER,
+        pal().bar_border,
     );
     EndPaint(hwnd, &p);
 }
 fn monitor_tone_color(tone: monitor_bar::Tone) -> u32 {
     match tone {
-        monitor_bar::Tone::Muted => TEXT_MUTED,
-        monitor_bar::Tone::Value => TEXT_MAIN,
-        monitor_bar::Tone::Alert => BAR_ACCENT,
+        monitor_bar::Tone::Muted => pal().text_muted,
+        monitor_bar::Tone::Value => pal().text_main,
+        monitor_bar::Tone::Alert => pal().accent,
     }
 }
 
-/// Draw the single monitor line anchored at the fixed left limit of the middle
-/// column. Every field occupies a fixed-width slot (numbers right-aligned in a
-/// three-digit slot, units in their own fixed slots), so changing values only
-/// repaint digits: labels and neighbouring fields never move. Network arrows
-/// are larger and bold; all widths are measured with their actual fonts so the
-/// level of detail drops exactly where the space runs out.
+/// The monitor readout laid out in physical pixels.
+struct MonitorLine {
+    pieces: Vec<monitor_bar::Piece>,
+    widths: Vec<i32>,
+    /// Centred left edge of the whole line.
+    start_px: i32,
+    /// Total width of the chosen tier (constant for its fixed slots).
+    total_px: i32,
+    /// Width of the leading traffic pieces (↑/↓ rates); 0 when hidden.
+    traffic_px: i32,
+}
+
+/// Lay out the monitor readout: fit the widest tier into the band between the
+/// partition buttons and the version slot, measure each fixed-width slot, then
+/// centre the line horizontally in that band ([`monitor_bar::centered_offset`]).
+/// Every field occupies a fixed-width slot (numbers right-aligned in a
+/// three-digit slot, units in their own fixed slots), so `total_px` and
+/// `start_px` never depend on the values: changing values only repaints digits
+/// and labels/neighbouring fields never move. All widths are measured with
+/// their actual fonts so the level of detail drops exactly where space runs out.
+unsafe fn layout_monitor_line(
+    dc: HDC,
+    dpi: u32,
+    screen_width: i32,
+    enabled: bool,
+    items: &BTreeMap<String, bool>,
+    fonts: monitor_bar::TopbarFonts,
+    twelve_hour: bool,
+) -> Option<MonitorLine> {
+    if !enabled {
+        return None;
+    }
+    let snapshot = laideskla::monitor::latest()?;
+    let band_left = scale(bar_monitor_left(screen_width, dpi, fonts.bar), dpi);
+    let band_right = scale(
+        bar_monitor_right(screen_width, dpi, fonts.bar, twelve_hour),
+        dpi,
+    );
+    let available = band_right - band_left;
+    if available <= 0 {
+        return None;
+    }
+    let parts = monitor_bar::parts_with_network_directions(
+        &snapshot,
+        items.get("network").copied().unwrap_or(true),
+        items.get("networkUpload").copied().unwrap_or(true),
+        items.get("networkDownload").copied().unwrap_or(true),
+    );
+    // Per-device switches (v2.9.3): CPU / disk / GPU usage and temperature are
+    // independent; the pure filter lives in monitor::bar for host tests.
+    let parts = monitor_bar::apply_item_switches(parts, items);
+    // The leading part is the traffic readout when it is switched on; its
+    // pieces are the first pieces of the flattened line, so the popup hit span
+    // is exactly the ↑/↓ rates the user sees.
+    let traffic_pieces = parts
+        .first()
+        .and_then(|part| {
+            let first = part.pieces.first()?.run.as_ref()?;
+            (first.text == "↑" || first.text == "↓").then_some(part.pieces.len())
+        })
+        .unwrap_or(0);
+    let arrow_slot = scale(monitor_bar::topbar_arrow_slot(fonts.arrow), dpi);
+    let measure = |text: &str| {
+        if matches!(text, "↑" | "↓") {
+            // Fixed wide slot drawn as thick GDI strokes, not a thin text glyph.
+            return arrow_slot;
+        }
+        let previous = SelectObject(dc, ui_font(dpi, fonts.monitor, FONT_NORMAL) as _);
+        let width = text_width(dc, text);
+        SelectObject(dc, previous);
+        width
+    };
+    let pieces = monitor_bar::fit(&parts, available, &measure);
+    if pieces.is_empty() {
+        return None;
+    }
+    let widths: Vec<i32> = pieces
+        .iter()
+        .map(|piece| monitor_bar::piece_width(piece, &measure))
+        .collect();
+    let total_px: i32 = widths.iter().sum();
+    let traffic_px: i32 = widths.iter().take(traffic_pieces).sum();
+    let start_px = monitor_bar::centered_offset(band_left, band_right, total_px);
+    Some(MonitorLine {
+        pieces,
+        widths,
+        start_px,
+        total_px,
+        traffic_px,
+    })
+}
+
+/// Right-click hit span (physical pixels) of the monitor readout: the centred
+/// extent actually drawn on the bar. Falls back to the whole available band
+/// before the first snapshot arrives so the monitor menu stays reachable.
+unsafe fn monitor_hit_bounds(
+    hwnd: HWND,
+    dpi: u32,
+    screen_width: i32,
+    items: &BTreeMap<String, bool>,
+    fonts: monitor_bar::TopbarFonts,
+    twelve_hour: bool,
+) -> Option<(i32, i32)> {
+    let dc = GetDC(hwnd);
+    if !dc.is_null() {
+        let line = layout_monitor_line(dc, dpi, screen_width, true, items, fonts, twelve_hour);
+        ReleaseDC(hwnd, dc);
+        if let Some(line) = line {
+            return Some((line.start_px, line.start_px + line.total_px));
+        }
+    }
+    let band_left = scale(bar_monitor_left(screen_width, dpi, fonts.bar), dpi);
+    let band_right = scale(
+        bar_monitor_right(screen_width, dpi, fonts.bar, twelve_hour),
+        dpi,
+    );
+    (band_right > band_left).then_some((band_left, band_right))
+}
+
+/// Left-click hit span (physical pixels) of the leading traffic readout (↑/↓).
+/// `None` when the traffic field is switched off or the monitor line is not
+/// drawn; the right-click monitor area keeps its wider [`monitor_hit_bounds`].
+unsafe fn traffic_hit_bounds(
+    hwnd: HWND,
+    dpi: u32,
+    screen_width: i32,
+    items: &BTreeMap<String, bool>,
+    fonts: monitor_bar::TopbarFonts,
+    twelve_hour: bool,
+) -> Option<(i32, i32)> {
+    let dc = GetDC(hwnd);
+    if dc.is_null() {
+        return None;
+    }
+    let line = layout_monitor_line(dc, dpi, screen_width, true, items, fonts, twelve_hour);
+    ReleaseDC(hwnd, dc);
+    let line = line?;
+    (line.traffic_px > 0).then_some((line.start_px, line.start_px + line.traffic_px))
+}
+
+/// Draw the single monitor line centred in the middle band between the
+/// partition buttons and the version slot.
 ///
 /// Called while `paint_topbar` holds the state lock, so it takes no lock of its own.
 #[allow(clippy::too_many_arguments)]
@@ -3878,109 +4374,438 @@ unsafe fn paint_monitor(
     fonts: monitor_bar::TopbarFonts,
     twelve_hour: bool,
 ) {
-    if !enabled {
-        return;
-    }
-    let Some(snapshot) = laideskla::monitor::latest() else {
+    let Some(line) = layout_monitor_line(dc, dpi, screen_width, enabled, items, fonts, twelve_hour)
+    else {
         return;
     };
-    let left = scale(bar_monitor_left(screen_width, dpi, fonts.bar), dpi);
-    let right = scale(
-        bar_monitor_right(screen_width, dpi, fonts.bar, twelve_hour),
-        dpi,
-    );
-    let available = right - left;
-    if available <= 0 {
-        return;
-    }
-    let mut parts = monitor_bar::parts_with_network_directions(
-        &snapshot,
-        items.get("network").copied().unwrap_or(true),
-        items.get("networkUpload").copied().unwrap_or(true),
-        items.get("networkDownload").copied().unwrap_or(true),
-    );
-    parts.retain_mut(|part| {
-        let metric = part
-            .pieces
-            .first()
-            .and_then(|piece| piece.run.as_ref())
-            .map(|run| run.text.as_str())
-            .unwrap_or("");
-        let key = if metric == "↑" || metric == "↓" {
-            "network"
-        } else if metric.starts_with("CPU") {
-            "cpu"
-        } else if metric.starts_with("MEM") {
-            "memory"
-        } else if metric.starts_with("GPU") || part.tier == monitor_bar::TIER_MEDIUM {
-            "gpu"
-        } else {
-            "disk"
-        };
-        if !items.get(key).copied().unwrap_or(true) {
-            return false;
-        }
-        if !items.get("temperature").copied().unwrap_or(true) {
-            if metric.starts_with("CPU温度") {
-                return false;
-            }
-            // The temperature sub-field is always the last three pieces
-            // (space + reserved number + reserved unit) added to disk/GPU.
-            if (metric.starts_with("GPU") || part.tier == monitor_bar::TIER_FULL)
-                && part.pieces.len() >= 4
-            {
-                let keep = part.pieces.len() - 3;
-                part.pieces.truncate(keep);
-            }
-        }
-        !part.pieces.is_empty()
-    });
-    let measure = |text: &str| {
-        let (size, weight) = if matches!(text, "↑" | "↓") {
-            (fonts.arrow, FONT_BOLD)
-        } else {
-            (fonts.monitor, FONT_NORMAL)
-        };
-        let previous = SelectObject(dc, ui_font(dpi, size, weight) as _);
-        let width = text_width(dc, text);
-        SelectObject(dc, previous);
-        width
-    };
-    let pieces = monitor_bar::fit(&parts, available, &measure);
-    // Left anchor (not centred): the traffic field starts at the same pixel on
-    // every frame and the fields to its right follow in fixed-width slots.
-    let mut x = left;
-    for piece in &pieces {
-        let width = monitor_bar::piece_width(piece, &measure);
+    // Centred start: the line is symmetric inside the band, and because the
+    // fixed slots keep `total_px` constant the traffic field and every field
+    // to its right stay on the same pixel on every frame.
+    let mut x = line.start_px;
+    for (piece, width) in line.pieces.iter().zip(line.widths.iter().copied()) {
         if let Some(run) = &piece.run {
             let color = monitor_tone_color(run.tone);
-            let (size, weight) = if matches!(run.text.as_str(), "↑" | "↓") {
-                (fonts.arrow, FONT_BOLD)
+            if piece.slot == monitor_bar::Slot::Arrow {
+                draw_net_arrow(dc, x, width, bar_height, run.text == "↑", color, dpi);
             } else {
-                (fonts.monitor, FONT_NORMAL)
-            };
-            let align = match piece.slot {
-                monitor_bar::Slot::Digits2 | monitor_bar::Slot::Digits3 => DT_RIGHT,
-                _ => DT_LEFT,
-            };
-            text(
-                dc,
-                RECT {
-                    left: x,
-                    top: 0,
-                    right: x + width,
-                    bottom: bar_height,
-                },
-                &run.text,
-                color,
-                dpi,
-                size,
-                weight,
-                align,
-            );
+                let align = match piece.slot {
+                    monitor_bar::Slot::Digits2 | monitor_bar::Slot::Digits3 => DT_RIGHT,
+                    _ => DT_LEFT,
+                };
+                text(
+                    dc,
+                    RECT {
+                        left: x,
+                        top: 0,
+                        right: x + width,
+                        bottom: bar_height,
+                    },
+                    &run.text,
+                    color,
+                    dpi,
+                    fonts.monitor,
+                    FONT_NORMAL,
+                    align,
+                );
+            }
         }
         x += width;
     }
+}
+
+/// Draw a thick upload/download arrow with GDI primitives (filled triangle
+/// head + rectangular stem) centred in its fixed slot. The arrow is 12×14 DIP
+/// with a 4 DIP stem (at 150% DPI: 18×21 px, 6 px stem), so it stays crisp and
+/// prominent in both dark and light palettes without relying on font glyphs.
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_net_arrow(
+    dc: HDC,
+    x: i32,
+    slot_width: i32,
+    bar_height: i32,
+    up: bool,
+    color: u32,
+    dpi: u32,
+) {
+    let arrow_w = scale(12, dpi)
+        .min(slot_width - scale(2, dpi))
+        .max(scale(6, dpi));
+    let arrow_h = scale(14, dpi)
+        .min(bar_height - scale(4, dpi))
+        .max(scale(8, dpi));
+    // Thick tail: 4 DIP (3 px minimum), centred under the triangle head.
+    let thickness = scale(4, dpi).max(3);
+    let head_h = (arrow_h * 2 / 5).max(thickness + scale(2, dpi));
+    let left = x + (slot_width - arrow_w) / 2;
+    let right = left + arrow_w;
+    let center_x = left + arrow_w / 2;
+    let top = (bar_height - arrow_h) / 2;
+    let bottom = top + arrow_h;
+    let brush = CreateSolidBrush(color);
+    let pen = CreatePen(0, 1, color);
+    if brush.is_null() || pen.is_null() {
+        if !brush.is_null() {
+            DeleteObject(brush);
+        }
+        if !pen.is_null() {
+            DeleteObject(pen);
+        }
+        return;
+    }
+    let old_brush = SelectObject(dc, brush as _);
+    let old_pen = SelectObject(dc, pen as _);
+    if up {
+        let points = [
+            POINT {
+                x: center_x,
+                y: top,
+            },
+            POINT {
+                x: left,
+                y: top + head_h,
+            },
+            POINT {
+                x: right,
+                y: top + head_h,
+            },
+        ];
+        Polygon(dc, points.as_ptr(), points.len() as i32);
+        let stem = RECT {
+            left: center_x - thickness / 2,
+            top: top + head_h - scale(1, dpi).max(1),
+            right: center_x - thickness / 2 + thickness,
+            bottom,
+        };
+        FillRect(dc, &stem, brush);
+    } else {
+        let points = [
+            POINT {
+                x: center_x,
+                y: bottom,
+            },
+            POINT {
+                x: left,
+                y: bottom - head_h,
+            },
+            POINT {
+                x: right,
+                y: bottom - head_h,
+            },
+        ];
+        Polygon(dc, points.as_ptr(), points.len() as i32);
+        let stem = RECT {
+            left: center_x - thickness / 2,
+            top,
+            right: center_x - thickness / 2 + thickness,
+            bottom: bottom - head_h + scale(1, dpi).max(1),
+        };
+        FillRect(dc, &stem, brush);
+    }
+    SelectObject(dc, old_brush);
+    SelectObject(dc, old_pen);
+    DeleteObject(brush);
+    DeleteObject(pen);
+}
+
+/// Height in DIP of the detailed-traffic popup for `nic_count` active NICs.
+fn traffic_popup_height_dip(nic_count: usize) -> i32 {
+    166 + nic_count.max(1) as i32 * 46
+}
+
+const TRAFFIC_POPUP_WIDTH_DIP: i32 = 420;
+
+unsafe fn destroy_traffic_popup(hwnd: HWND) {
+    if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+        DestroyWindow(hwnd);
+    }
+}
+
+/// Toggle the detailed-traffic popup when a top-bar left click landed on the
+/// traffic readout (`x` in physical pixels). Returns true when it handled the click.
+unsafe fn open_traffic_from_bar(hwnd: HWND, x: i32) -> bool {
+    let (dpi, screen_width, monitor_shown, font_base, twelve_hour, items) = {
+        let s = state().lock().unwrap();
+        (
+            s.dpi,
+            s.screen_width,
+            s.config.show_monitor(),
+            s.config.topbar_font_size(),
+            s.config.clock_format() == "12h",
+            s.config.monitor_items(),
+        )
+    };
+    if !monitor_shown {
+        return false;
+    }
+    let Some((left, right)) = traffic_hit_bounds(
+        hwnd,
+        dpi,
+        screen_width,
+        &items,
+        monitor_bar::topbar_fonts(font_base),
+        twelve_hour,
+    ) else {
+        return false;
+    };
+    if x < left || x >= right {
+        return false;
+    }
+    let existing = state().lock().unwrap().traffic_popup_hwnd;
+    if !existing.is_null() && IsWindow(existing) != 0 {
+        destroy_traffic_popup(existing);
+        return true;
+    }
+    show_traffic_popup((left + right) / 2);
+    true
+}
+
+/// Open (or refresh) the detailed-traffic popup just below the top bar,
+/// horizontally centred on `anchor_x` and clamped to the screen.
+unsafe fn show_traffic_popup(anchor_x: i32) {
+    let (dpi, bar_height, screen_width) = {
+        let s = state().lock().unwrap();
+        (s.dpi, s.bar_height, s.screen_width)
+    };
+    let nic_count = laideskla::monitor::latest()
+        .and_then(|snapshot| snapshot.net)
+        .map(|net| net.interfaces.len())
+        .unwrap_or(0);
+    let width = scale(TRAFFIC_POPUP_WIDTH_DIP, dpi);
+    let height = scale(traffic_popup_height_dip(nic_count), dpi);
+    let margin = scale(8, dpi);
+    let max_x = (screen_width - width - margin).max(margin);
+    let x = (anchor_x - width / 2).clamp(margin, max_x);
+    let y = bar_height + scale(4, dpi);
+    let existing = state().lock().unwrap().traffic_popup_hwnd;
+    if !existing.is_null() && IsWindow(existing) != 0 {
+        SetWindowPos(
+            existing,
+            null_mut(),
+            x,
+            y,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        InvalidateRect(existing, null(), 1);
+        return;
+    }
+    let instance = GetModuleHandleW(null());
+    let popup = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        wide(CLASS_TRAFFIC).as_ptr(),
+        wide("LaiDeskLa 详细流量").as_ptr(),
+        WS_POPUP,
+        x,
+        y,
+        width,
+        height,
+        null_mut_hwnd(),
+        null_mut(),
+        instance,
+        null(),
+    );
+    if popup.is_null() {
+        log_error("traffic popup: CreateWindowExW failed");
+        return;
+    }
+    state().lock().unwrap().traffic_popup_hwnd = popup;
+    ShowWindow(popup, SW_SHOWNORMAL);
+    SetForegroundWindow(popup);
+    SetFocus(popup);
+}
+
+unsafe extern "system" fn traffic_popup_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            paint_traffic_popup(hwnd);
+            0
+        }
+        WM_KEYDOWN if wp as u16 == VK_ESCAPE => {
+            destroy_traffic_popup(hwnd);
+            0
+        }
+        // Clicking anywhere outside activates another window and dismisses it.
+        WM_ACTIVATE if (wp as u32 & 0xffff) == 0 => {
+            destroy_traffic_popup(hwnd);
+            0
+        }
+        WM_CLOSE => {
+            destroy_traffic_popup(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            let mut s = state().lock().unwrap();
+            if s.traffic_popup_hwnd == hwnd {
+                s.traffic_popup_hwnd = null_mut();
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// Draw the detailed-traffic surface with the active theme palette: current
+/// total rates, session cumulative bytes, every counted physical NIC (name,
+/// live rate, session totals) and the filtered interface count.
+unsafe fn paint_traffic_popup(hwnd: HWND) {
+    let mut paint: PAINTSTRUCT = zeroed();
+    let dc = BeginPaint(hwnd, &mut paint);
+    let mut client: RECT = zeroed();
+    GetClientRect(hwnd, &mut client);
+    let dpi = GetDpiForWindow(hwnd).max(96);
+    let palette = pal();
+    fill(dc, client, palette.menu_border);
+    let border = scale(1, dpi).max(1);
+    let inner = RECT {
+        left: client.left + border,
+        top: client.top + border,
+        right: client.right - border,
+        bottom: client.bottom - border,
+    };
+    fill(dc, inner, palette.menu_bg);
+    let left = inner.left + scale(14, dpi);
+    let right = inner.right - scale(14, dpi);
+    let top = inner.top;
+    let line_rect = |y_dip: i32, h_dip: i32| RECT {
+        left,
+        top: top + scale(y_dip, dpi),
+        right,
+        bottom: top + scale(y_dip + h_dip, dpi),
+    };
+    text(
+        dc,
+        line_rect(12, 22),
+        "详细流量",
+        palette.menu_text,
+        dpi,
+        15,
+        FONT_SEMIBOLD,
+        DT_LEFT,
+    );
+    let snapshot = laideskla::monitor::latest();
+    let net = snapshot.as_ref().and_then(|frame| frame.net.as_ref());
+    let (tx_bps, rx_bps, session_tx, session_rx, counted, filtered) = match net {
+        Some(net) => (
+            net.tx_bps,
+            net.rx_bps,
+            net.session_tx_bytes,
+            net.session_rx_bytes,
+            net.counted,
+            net.filtered,
+        ),
+        None => (0.0, 0.0, 0, 0, 0, 0),
+    };
+    text(
+        dc,
+        line_rect(40, 22),
+        &format!(
+            "当前总速率   上传 {}   下载 {}",
+            monitor_bar::fmt_rate_detail(tx_bps),
+            monitor_bar::fmt_rate_detail(rx_bps)
+        ),
+        palette.menu_text,
+        dpi,
+        13,
+        FONT_NORMAL,
+        DT_LEFT,
+    );
+    text(
+        dc,
+        line_rect(66, 22),
+        &format!(
+            "本次启动累计   上传 {}   下载 {}",
+            monitor_bar::fmt_bytes(session_tx),
+            monitor_bar::fmt_bytes(session_rx)
+        ),
+        palette.menu_text,
+        dpi,
+        13,
+        FONT_NORMAL,
+        DT_LEFT,
+    );
+    let sep_top = top + scale(94, dpi);
+    fill(
+        dc,
+        RECT {
+            left,
+            top: sep_top,
+            right,
+            bottom: sep_top + scale(1, dpi).max(1),
+        },
+        palette.menu_separator,
+    );
+    text(
+        dc,
+        line_rect(102, 20),
+        &format!("活动物理网卡（{counted}）"),
+        palette.menu_muted,
+        dpi,
+        12,
+        FONT_SEMIBOLD,
+        DT_LEFT,
+    );
+    let interfaces = net.map(|net| net.interfaces.as_slice()).unwrap_or(&[]);
+    let stride = 46;
+    if interfaces.is_empty() {
+        text(
+            dc,
+            line_rect(126, 20),
+            "（暂无活动的物理网卡）",
+            palette.menu_muted,
+            dpi,
+            12,
+            FONT_NORMAL,
+            DT_LEFT,
+        );
+    }
+    for (index, interface) in interfaces.iter().enumerate() {
+        let y = 126 + index as i32 * stride;
+        text(
+            dc,
+            line_rect(y, 20),
+            &interface.name,
+            palette.menu_text,
+            dpi,
+            13,
+            FONT_NORMAL,
+            DT_LEFT,
+        );
+        text(
+            dc,
+            line_rect(y + 20, 18),
+            &format!(
+                "实时 ↑ {}   ↓ {}    本次 ↑ {}   ↓ {}",
+                monitor_bar::fmt_rate_detail(interface.tx_bps),
+                monitor_bar::fmt_rate_detail(interface.rx_bps),
+                monitor_bar::fmt_bytes(interface.tx_bytes),
+                monitor_bar::fmt_bytes(interface.rx_bytes)
+            ),
+            palette.menu_muted,
+            dpi,
+            12,
+            FONT_NORMAL,
+            DT_LEFT,
+        );
+    }
+    let footer_y = 126 + interfaces.len().max(1) as i32 * stride + 6;
+    text(
+        dc,
+        line_rect(footer_y, 20),
+        &format!("已过滤虚拟/过滤接口：{filtered} 个"),
+        palette.menu_muted,
+        dpi,
+        12,
+        FONT_NORMAL,
+        DT_LEFT,
+    );
+    EndPaint(hwnd, &paint);
 }
 
 /// Start the background sampler when the config allows it and none is running.
@@ -3999,6 +4824,8 @@ unsafe fn start_monitor() {
     if !enabled || running || owner.is_null() {
         return;
     }
+    let gpu_adapter = state().lock().unwrap().config.gpu_adapter();
+    laideskla::monitor::set_gpu_adapter_preference(&gpu_adapter);
     let thread = laideskla::monitor::spawn(owner as usize, interval, log_error);
     log_error(&format!(
         "monitor: sampling every {} ms",
@@ -4028,61 +4855,110 @@ unsafe fn set_monitor_enabled(enabled: bool) {
     }
 }
 
+struct IconJob {
+    block: u8,
+    key: String,
+    path: PathBuf,
+    dpi: u32,
+}
+
+static ICON_SENDER: OnceLock<Mutex<Option<std::sync::mpsc::Sender<IconJob>>>> = OnceLock::new();
+
+/// Queue an icon load on one long-lived worker thread. v2.9.2 spawned a new
+/// OS thread per icon on every first paint (dozens of threads at startup,
+/// serialised by a global mutex anyway); one FIFO worker keeps the same
+/// serialisation guarantee with no thread-spawn burst on the first frame.
 fn request_icon_load(block: u8, key: String, path: PathBuf, dpi: u32) {
-    std::thread::spawn(move || {
-        // Serialize shell icon extraction (C# used a 4-wide gate):
-        // parallel SHGetFileInfo calls right after startup returned
-        // generic icons for some shortcuts.
-        static ICON_GATE: Mutex<()> = Mutex::new(());
-        let _gate = ICON_GATE.lock().unwrap();
-        let target_icon = path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"))
-            .then(|| win32_shortcut_review::shortcut_icon(&path, scale(48, dpi)))
-            .flatten();
-        let icon = target_icon.or_else(|| unsafe {
-            let mut info = SHFILEINFOW::default();
-            let path_wide = wide(&path.to_string_lossy());
-            let result = SHGetFileInfoW(
-                path_wide.as_ptr(),
-                0,
-                &mut info,
-                std::mem::size_of::<SHFILEINFOW>() as u32,
-                SHGFI_ICON | SHGFI_LARGEICON,
-            );
-            (result != 0 && !info.hIcon.is_null()).then_some(info.hIcon as usize)
-        });
-        let mut discard = Vec::new();
-        let window = {
-            let Some(state) = STATE.get() else {
-                if let Some(icon) = icon {
-                    unsafe { DestroyIcon(icon as _) };
+    let sender = ICON_SENDER.get_or_init(|| Mutex::new(None));
+    let mut guard = sender
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.is_none() {
+        let (tx, rx) = std::sync::mpsc::channel::<IconJob>();
+        let started = std::thread::Builder::new()
+            .name("LaiDeskLa icon loader".into())
+            .spawn(move || {
+                for job in rx {
+                    run_icon_job(job);
                 }
-                return;
-            };
-            let mut state = state.lock().unwrap();
-            state.icon_loading.remove(&key);
-            if state.shutting_down {
-                if let Some(icon) = icon {
-                    discard.push(Arc::new(CachedIcon(icon)));
-                }
-                null_mut()
-            } else if let Some(icon) = icon {
-                discard.extend(state.icon_cache.insert(key, Arc::new(CachedIcon(icon))));
-                state
-                    .boxes
-                    .get(&block)
-                    .map(|fence| fence.hwnd)
-                    .unwrap_or(null_mut())
-            } else {
-                null_mut()
-            }
-        };
-        drop(discard);
-        if !window.is_null() {
-            unsafe { InvalidateRect(window, null(), 0) };
+            });
+        if started.is_ok() {
+            *guard = Some(tx);
         }
+    }
+    if let Some(tx) = guard.as_ref() {
+        if tx
+            .send(IconJob {
+                block,
+                key,
+                path,
+                dpi,
+            })
+            .is_err()
+        {
+            log_error("icon loader worker stopped; restarting on next request");
+            *guard = None;
+        }
+    }
+}
+
+fn run_icon_job(job: IconJob) {
+    let IconJob {
+        block,
+        key,
+        path,
+        dpi,
+    } = job;
+    // Serialized shell icon extraction (C# used a 4-wide gate): parallel
+    // SHGetFileInfo calls right after startup returned generic icons for some
+    // shortcuts. The single FIFO worker gives the same strict serialisation.
+    let target_icon = path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"))
+        .then(|| win32_shortcut_review::shortcut_icon(&path, scale(48, dpi)))
+        .flatten();
+    let icon = target_icon.or_else(|| unsafe {
+        let mut info = SHFILEINFOW::default();
+        let path_wide = wide(&path.to_string_lossy());
+        let result = SHGetFileInfoW(
+            path_wide.as_ptr(),
+            0,
+            &mut info,
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        );
+        (result != 0 && !info.hIcon.is_null()).then_some(info.hIcon as usize)
     });
+    let mut discard = Vec::new();
+    let window = {
+        let Some(state) = STATE.get() else {
+            if let Some(icon) = icon {
+                unsafe { DestroyIcon(icon as _) };
+            }
+            return;
+        };
+        let mut state = state.lock().unwrap();
+        state.icon_loading.remove(&key);
+        if state.shutting_down {
+            if let Some(icon) = icon {
+                discard.push(Arc::new(CachedIcon(icon)));
+            }
+            null_mut()
+        } else if let Some(icon) = icon {
+            discard.extend(state.icon_cache.insert(key, Arc::new(CachedIcon(icon))));
+            state
+                .boxes
+                .get(&block)
+                .map(|fence| fence.hwnd)
+                .unwrap_or(null_mut())
+        } else {
+            null_mut()
+        }
+    };
+    drop(discard);
+    if !window.is_null() {
+        unsafe { InvalidateRect(window, null(), 0) };
+    }
 }
 
 unsafe fn paint_box(hwnd: HWND, block: u8) {
@@ -4111,7 +4987,9 @@ unsafe fn paint_box(hwnd: HWND, block: u8) {
     };
     let mut cr: RECT = zeroed();
     GetClientRect(hwnd, &mut cr);
-    fill(dc, cr, GetSysColor(COLOR_DESKTOP));
+    // Dark keeps the accepted system desktop colour; light paints a light panel.
+    let box_bg = pal().box_bg.unwrap_or_else(|| GetSysColor(COLOR_DESKTOP));
+    fill(dc, cr, box_bg);
     SetBkMode(dc, TRANSPARENT as i32);
     let Some(fence) = fence else {
         EndPaint(hwnd, &p);
@@ -4132,7 +5010,7 @@ unsafe fn paint_box(hwnd: HWND, block: u8) {
             right: (cr.right - scale(8, dpi)).max(scale(8, dpi)),
             bottom: (cr.bottom - scale(8, dpi)).max(scale(8, dpi)),
         };
-        SetTextColor(dc, TEXT_MUTED);
+        SetTextColor(dc, pal().text_muted);
         let old_font = SelectObject(dc, ui_font(dpi, FONT_SMALL_DIP, FONT_NORMAL) as _);
         DrawTextW(
             dc,
@@ -4153,7 +5031,7 @@ unsafe fn paint_box(hwnd: HWND, block: u8) {
                     right: (c as i32 + 1) * layout.cell_width_px,
                     bottom: top_padding + (r as i32 + 1) * layout.cell_height_px,
                 },
-                0x003f_735f,
+                pal().box_drop,
             );
         }
     }
@@ -4173,7 +5051,7 @@ unsafe fn paint_box(hwnd: HWND, block: u8) {
                     right: x + layout.cell_width_px,
                     bottom: y + layout.cell_height_px,
                 },
-                0x0050_6c5e,
+                pal().box_selection,
             );
         }
         let path = fence.path.join(&e.name);
@@ -4237,8 +5115,8 @@ unsafe fn paint_box(hwnd: HWND, block: u8) {
     if show_overflow && !hidden.is_empty() {
         let badge_text = format!("+{}", hidden.len());
         let badge = overflow_badge_rect(cr, dpi, &badge_text);
-        fill(dc, badge, BAR_BG);
-        SetTextColor(dc, BAR_ACCENT);
+        fill(dc, badge, pal().bar_bg);
+        SetTextColor(dc, pal().accent);
         let old_font = SelectObject(dc, ui_font(dpi, FONT_SMALL_DIP, FONT_SEMIBOLD) as _);
         let text = wide(&badge_text);
         let mut text_rect = badge;
@@ -4253,13 +5131,20 @@ unsafe fn paint_box(hwnd: HWND, block: u8) {
     }
     if show_dividers {
         // C# FolderBox border: 1 DIP, white at alpha 0x66 over the desktop
-        // colour. GDI has no alpha brush here, so blend against
-        // COLOR_DESKTOP (the box background) and frame the client rect;
-        // adjacent visible boxes share an edge, giving the zone dividers.
-        let bg = GetSysColor(COLOR_DESKTOP);
-        let blend = |c: u32| (0x66 * 255 + 0x99 * c) / 255;
-        let color =
-            blend(bg & 0xff) | (blend((bg >> 8) & 0xff) << 8) | (blend((bg >> 16) & 0xff) << 16);
+        // colour in dark mode; light mode blends the dark ink at alpha 0x55
+        // over the light panel. GDI has no alpha brush here, so blend against
+        // the box background and frame the client rect; adjacent visible
+        // boxes share an edge, giving the zone dividers.
+        let bg = box_bg;
+        let (overlay, alpha) = if pal().dark {
+            (0x00ff_ffffu32, 0x66u32)
+        } else {
+            (0x001c_2118u32, 0x55u32)
+        };
+        let blend = |c: u32, o: u32| (alpha * o + (255 - alpha) * c) / 255;
+        let color = blend(bg & 0xff, overlay & 0xff)
+            | (blend((bg >> 8) & 0xff, (overlay >> 8) & 0xff) << 8)
+            | (blend((bg >> 16) & 0xff, (overlay >> 16) & 0xff) << 16);
         let t = scale(1, dpi).max(1);
         fill(
             dc,
@@ -4712,6 +5597,10 @@ unsafe fn toggle_from_bar(hwnd: HWND, x: i32) {
         })
     };
     if let Some((h, visible)) = shown {
+        if visible {
+            // Hidden-at-startup boxes defer their tooltip until first shown.
+            sync_box_tooltips(block);
+        }
         show_box_window(h, visible);
         if !hwnd.is_null() {
             InvalidateRect(hwnd, null(), 0);
@@ -4734,10 +5623,7 @@ unsafe fn bar_menu(hwnd: HWND, x: i32, y: i32) {
         return;
     }
     let parts = scan_block(&root, block).unwrap_or_default();
-    let menu = CreatePopupMenu();
-    if menu.is_null() {
-        return;
-    }
+    let mut entries = Vec::new();
     for (i, part) in parts.iter().enumerate() {
         let selected = state()
             .lock()
@@ -4746,19 +5632,19 @@ unsafe fn bar_menu(hwnd: HWND, x: i32, y: i32) {
             .get(&block)
             .map(|b| b.fence.sub == part.id.sub)
             .unwrap_or(false);
-        let flags = MF_STRING | if selected { MF_CHECKED } else { 0 };
         let label = format!("{}.{} {}", block, part.id.sub, part.title);
-        AppendMenuW(menu, flags, 1000 + i, wide(&label).as_ptr());
+        entries.push(MenuEntry::check(1000 + i as u32, label, selected));
     }
-    AppendMenuW(menu, MF_SEPARATOR, 0, wide("").as_ptr());
-    AppendMenuW(menu, MF_STRING, 2000, wide("锁定/解锁").as_ptr());
-    let mut pt = windows_sys::Win32::Foundation::POINT { x, y };
+    entries.push(MenuEntry::separator());
+    entries.push(MenuEntry::item(2000, "锁定/解锁"));
+    let mut pt = POINT { x, y };
     if ClientToScreen(hwnd, &mut pt) == 0 {
-        DestroyMenu(menu);
         return;
     }
-    let chosen = TrackPopupMenu(menu, 0x0100 | 0x0002, pt.x, pt.y, 0, hwnd, null());
-    DestroyMenu(menu);
+    // Themed (dark/light) popup below the partition button.
+    let chosen = win32_menu::show_menu(hwnd, &entries, MenuPlacement::BelowPoint(pt))
+        .map(|id| id as i32)
+        .unwrap_or(0);
     if chosen == 0 {
         return;
     }
@@ -5142,7 +6028,7 @@ unsafe fn draw_button(
                 right: x + w,
                 bottom: y + h,
             },
-            BUTTON_ACTIVE,
+            pal().button_active,
         );
     }
     // C# BarButton: Padding 9,3, FontSize 13, SemiBold while visible.
@@ -5160,7 +6046,7 @@ unsafe fn draw_button(
             bottom: y + h,
         },
         title,
-        TEXT_MAIN,
+        pal().text_main,
         dpi,
         size_dip,
         weight,
@@ -5189,7 +6075,7 @@ unsafe fn draw_button(
                 bottom: y + h,
             },
             "🔒",
-            TEXT_MAIN,
+            pal().text_main,
             dpi,
             size_dip,
             FONT_NORMAL,
@@ -5241,6 +6127,11 @@ unsafe fn text_face(
     if s.is_empty() {
         return;
     }
+    // Every self-drawn surface already filled its background; without this the
+    // DC defaults to OPAQUE and DrawTextW paints a white block behind the
+    // glyphs (the settings nav title/version showed exactly that). Setting it
+    // here covers every `text` / `text_face` caller on any paint DC.
+    SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, c);
     let old_font = SelectObject(dc, ui_font_face(dpi, size_dip, weight, symbol) as _);
     // Null-terminated buffer: some USER32 paths still look at the terminator.
@@ -5271,7 +6162,8 @@ unsafe fn text_width(dc: HDC, s: &str) -> i32 {
 /// DrawText's DT_END_ELLIPSIS does not combine with DT_WORDBREAK, so
 /// the break is computed here.
 unsafe fn draw_icon_label(dc: HDC, rect: RECT, name: &str, dpi: u32) {
-    SetTextColor(dc, 0x00ff_ffff);
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, pal().box_label);
     let old_font = SelectObject(dc, ui_font(dpi, FONT_SMALL_DIP, FONT_NORMAL) as _);
     let max_width = (rect.right - rect.left).max(1);
     // Word-aware wrap like WPF/desktop: break at spaces first
@@ -5370,7 +6262,6 @@ fn scale(v: i32, dpi: u32) -> i32 {
 unsafe fn null_mut_hwnd() -> HWND {
     null_mut::<c_void>() as HWND
 }
-use windows_sys::Win32::Foundation::POINT;
 
 const SETTINGS_NAV_BASE: usize = 1000;
 const SETTINGS_PAGE_BASE: usize = 2000;
@@ -5403,13 +6294,9 @@ const CB_GETLBTEXT: u32 = 0x0148;
 const CB_SETITEMHEIGHT: u32 = 0x0153;
 const CBS_OWNERDRAWFIXED_STYLE: u32 = 0x0010;
 const CBS_HASSTRINGS_STYLE: u32 = 0x0200;
-// Settings palette: same design language as the status bar and divider
-// (#1e2421 base, #2b332f cards/inputs, #63d0a3 accent), with a slightly
-// darker field background so inputs read as fields rather than labels.
-const SETTINGS_FIELD_BG: u32 = 0x0023_2a26;
-const SETTINGS_FIELD_BORDER: u32 = 0x0039_423c;
-const SETTINGS_NAV_BG: u32 = 0x0027_2f2a;
-const SETTINGS_SECTION: u32 = BAR_ACCENT;
+// Settings palette comes from the same active palette as the bar/boxes; the
+// field background is slightly darker (dark) / white (light) so inputs read
+// as fields rather than labels.
 // Settings font sizes now follow the configurable `settingsFontSize` (12–16
 // DIP, default 13) via `settings_layout::font_size_for`; the title/subtitle/
 // section/hint sizes are derived from it there.
@@ -5428,10 +6315,11 @@ unsafe extern "system" {
     fn DwmSetWindowAttribute(hwnd: HWND, attribute: u32, value: *const c_void, size: u32) -> i32;
 }
 
-/// Dark title bar and caption for the settings window. Both attributes are
-/// best-effort: older Windows versions simply ignore them.
+/// Dark/light title bar and caption for the settings window, matching the
+/// active theme (v2.9.3). Both attributes are best-effort: older Windows
+/// versions simply ignore them.
 unsafe fn apply_settings_dark_frame(hwnd: HWND) {
-    let enabled: i32 = 1;
+    let enabled: i32 = if theme::is_dark() { 1 } else { 0 };
     for attribute in [20u32, 19u32] {
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -5440,13 +6328,105 @@ unsafe fn apply_settings_dark_frame(hwnd: HWND) {
             std::mem::size_of::<i32>() as u32,
         );
     }
-    let caption: u32 = BAR_BG;
+    let caption: u32 = pal().bar_bg;
     let _ = DwmSetWindowAttribute(
         hwnd,
         35, // DWMWA_CAPTION_COLOR (Windows 11)
         &caption as *const u32 as *const c_void,
         std::mem::size_of::<u32>() as u32,
     );
+}
+
+/// Switch the active palette and repaint everything immediately: top bar,
+/// desktop boxes, settings window (title bar + rebuilt controls) and any open
+/// popup. Called from the theme combo and from WM_SETTINGCHANGE in system mode.
+unsafe fn apply_theme_runtime(dark: bool) {
+    theme::set_dark(dark);
+    theme::apply_preferred_app_mode(dark);
+    let settings_hwnd = settings_state().settings_hwnd;
+    if !settings_hwnd.is_null() && IsWindow(settings_hwnd) != 0 {
+        apply_settings_dark_frame(settings_hwnd);
+        // Update existing controls in place instead of destroying/rebuilding
+        // them: this runs inside the theme combo's own CBN_SELCHANGE handler,
+        // where destroying the notifying control would be unsafe.
+        retheme_settings_controls(settings_hwnd);
+        InvalidateRect(settings_hwnd, null(), 1);
+    }
+    let (bar, edit, popup, traffic) = {
+        let s = state().lock().unwrap();
+        (
+            s.bar_hwnd,
+            s.search_hwnd,
+            s.search_popup_hwnd,
+            s.traffic_popup_hwnd,
+        )
+    };
+    if !bar.is_null() {
+        InvalidateRect(bar, null(), 1);
+    }
+    if !edit.is_null() {
+        let theme_name = if theme::is_dark() {
+            "DarkMode_Explorer"
+        } else {
+            "Explorer"
+        };
+        SetWindowTheme(edit, wide(theme_name).as_ptr(), null());
+        InvalidateRect(edit, null(), 1);
+    }
+    if !popup.is_null() {
+        InvalidateRect(popup, null(), 1);
+    }
+    if !traffic.is_null() && IsWindow(traffic) != 0 {
+        InvalidateRect(traffic, null(), 1);
+    }
+    invalidate_boxes();
+    log_error(&format!(
+        "theme: applied {}",
+        if dark { "dark" } else { "light" }
+    ));
+}
+
+/// Re-apply the dark/light window theme to existing settings child controls
+/// and repaint them so owner-drawn buttons, edits and combo boxes follow a
+/// live theme change without being recreated.
+unsafe fn retheme_settings_controls(hwnd: HWND) {
+    let dark = theme::is_dark();
+    for id in SETTINGS_NAV_BASE..SETTINGS_CONTROL_LIMIT {
+        let control = GetDlgItem(hwnd, id as i32);
+        if control.is_null() {
+            continue;
+        }
+        let mut class_name = [0u16; 32];
+        let length = GetClassNameW(control, class_name.as_mut_ptr(), class_name.len() as i32).max(0)
+            as usize;
+        let class = String::from_utf16_lossy(&class_name[..length]);
+        let theme_name = match class.as_str() {
+            "Edit" => Some(if dark {
+                "DarkMode_Explorer"
+            } else {
+                "Explorer"
+            }),
+            "ComboBox" => Some(if dark { "DarkMode_CFD" } else { "Explorer" }),
+            _ => None,
+        };
+        if let Some(theme_name) = theme_name {
+            SetWindowTheme(control, wide(theme_name).as_ptr(), null());
+        }
+        InvalidateRect(control, null(), 1);
+    }
+}
+
+/// In `system` mode, follow a Windows personalisation change broadcast via
+/// WM_SETTINGCHANGE. Other modes ignore the broadcast.
+unsafe fn refresh_system_theme_if_needed() {
+    let mode = state().lock().unwrap().config.theme_mode();
+    if mode != laideskla::config::THEME_MODE_SYSTEM {
+        return;
+    }
+    let dark = laideskla::config::resolved_dark_theme(&mode, win32_system::system_prefers_dark());
+    if dark != theme::is_dark() {
+        apply_theme_runtime(dark);
+    }
 }
 
 /// Diagnostics prefix for every settings-window log line, so the UI log can
@@ -5560,13 +6540,13 @@ fn settings_text_style(id: usize) -> (u32, i32, i32) {
     let body = settings_body_font();
     let size = settings_layout::font_size_for(id, body);
     if id == 2000 {
-        (TEXT_MAIN, size, FONT_SEMIBOLD)
+        (pal().text_main, size, FONT_SEMIBOLD)
     } else if id == 2001 || settings_layout::HINT_IDS.contains(&id) {
-        (TEXT_MUTED, size, FONT_NORMAL)
+        (pal().text_muted, size, FONT_NORMAL)
     } else if settings_layout::is_section_id(id) {
-        (SETTINGS_SECTION, size, FONT_SEMIBOLD)
+        (pal().accent, size, FONT_SEMIBOLD)
     } else {
-        (TEXT_MAIN, size, FONT_NORMAL)
+        (pal().text_main, size, FONT_NORMAL)
     }
 }
 
@@ -5653,8 +6633,8 @@ unsafe fn settings_proc_dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             settings_log(&format!("WM_CTLCOLORSTATIC ctl id={id}"));
             let (color, _, _) = settings_text_style(id);
             SetTextColor(dc, color);
-            SetBkColor(dc, BAR_BG);
-            settings_brush(BAR_BG) as LRESULT
+            SetBkColor(dc, pal().bar_bg);
+            settings_brush(pal().bar_bg) as LRESULT
         }
         WM_CTLCOLORBTN => {
             let dc = wp as HDC;
@@ -5662,9 +6642,9 @@ unsafe fn settings_proc_dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 "WM_CTLCOLORBTN ctl id={}",
                 GetDlgCtrlID(lp as HWND)
             ));
-            SetTextColor(dc, TEXT_MAIN);
-            SetBkColor(dc, BAR_BG);
-            settings_brush(BAR_BG) as LRESULT
+            SetTextColor(dc, pal().text_main);
+            SetBkColor(dc, pal().bar_bg);
+            settings_brush(pal().bar_bg) as LRESULT
         }
         WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
             let dc = wp as HDC;
@@ -5672,9 +6652,9 @@ unsafe fn settings_proc_dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 "WM_CTLCOLOREDIT/LISTBOX msg=0x{msg:04x} id={}",
                 GetDlgCtrlID(lp as HWND)
             ));
-            SetTextColor(dc, TEXT_MAIN);
-            SetBkColor(dc, SETTINGS_FIELD_BG);
-            settings_brush(SETTINGS_FIELD_BG) as LRESULT
+            SetTextColor(dc, pal().text_main);
+            SetBkColor(dc, pal().field_bg);
+            settings_brush(pal().field_bg) as LRESULT
         }
         WM_DRAWITEM => {
             if lp == 0 {
@@ -5786,7 +6766,10 @@ unsafe fn paint_settings_window(hwnd: HWND) {
     GetClientRect(hwnd, &mut client);
     let dpi = settings_dpi(hwnd);
     let body = settings_body_font();
-    fill(dc, client, BAR_BG);
+    fill(dc, client, pal().bar_bg);
+    // Transparent text background on the paint DC (default is OPAQUE white),
+    // so the nav title and version footer sit directly on the nav fill.
+    SetBkMode(dc, TRANSPARENT as i32);
     let nav_right = scale(laideskla::settings_layout::NAV_WIDTH, dpi);
     fill(
         dc,
@@ -5796,7 +6779,7 @@ unsafe fn paint_settings_window(hwnd: HWND) {
             right: nav_right,
             bottom: client.bottom,
         },
-        SETTINGS_NAV_BG,
+        pal().nav_bg,
     );
     fill(
         dc,
@@ -5806,7 +6789,7 @@ unsafe fn paint_settings_window(hwnd: HWND) {
             right: nav_right + scale(1, dpi).max(1),
             bottom: client.bottom,
         },
-        BAR_BORDER,
+        pal().bar_border,
     );
     // Nav title and the version footer.
     let title_rect = dip_rect(24, 22, 150, 34, dpi);
@@ -5814,7 +6797,7 @@ unsafe fn paint_settings_window(hwnd: HWND) {
         dc,
         title_rect,
         "设置",
-        TEXT_MAIN,
+        pal().text_main,
         dpi,
         (body + 4).min(22),
         FONT_SEMIBOLD,
@@ -5831,7 +6814,7 @@ unsafe fn paint_settings_window(hwnd: HWND) {
         dc,
         version_rect,
         VERSION_LABEL,
-        TEXT_MUTED,
+        pal().text_muted,
         dpi,
         (body - 2).max(9),
         FONT_NORMAL,
@@ -5847,7 +6830,7 @@ unsafe fn paint_settings_window(hwnd: HWND) {
             right: client.right - scale(20, dpi),
             bottom: rule_y + scale(1, dpi).max(1),
         },
-        BAR_BORDER,
+        pal().bar_border,
     );
     EndPaint(hwnd, &paint);
 }
@@ -6009,7 +6992,12 @@ unsafe fn setting_edit(hwnd: HWND, page: usize, id: usize, value: &str) {
         FONT_NORMAL,
     );
     if !control.is_null() {
-        SetWindowTheme(control, wide("DarkMode_Explorer").as_ptr(), null());
+        let theme_name = if theme::is_dark() {
+            "DarkMode_Explorer"
+        } else {
+            "Explorer"
+        };
+        SetWindowTheme(control, wide(theme_name).as_ptr(), null());
     }
 }
 
@@ -6041,7 +7029,12 @@ unsafe fn setting_combo(hwnd: HWND, page: usize, id: usize) -> Option<HWND> {
         let item_height = scale((body + 13).clamp(24, 30), dpi) as isize;
         SendMessageW(control, CB_SETITEMHEIGHT, 0, item_height);
         SendMessageW(control, CB_SETITEMHEIGHT, usize::MAX, item_height);
-        SetWindowTheme(control, wide("DarkMode_CFD").as_ptr(), null());
+        let theme_name = if theme::is_dark() {
+            "DarkMode_CFD"
+        } else {
+            "Explorer"
+        };
+        SetWindowTheme(control, wide(theme_name).as_ptr(), null());
     }
     Some(control)
 }
@@ -6107,9 +7100,9 @@ unsafe fn draw_settings_combo_item(
         dc,
         rect,
         if selected && !editing {
-            BUTTON_ACTIVE
+            pal().button_active
         } else {
-            SETTINGS_FIELD_BG
+            pal().field_bg
         },
     );
     let mut text_rect = rect;
@@ -6123,9 +7116,9 @@ unsafe fn draw_settings_combo_item(
         text_rect,
         &label,
         if selected && !editing {
-            BAR_ACCENT
+            pal().accent
         } else {
-            TEXT_MAIN
+            pal().text_main
         },
         dpi,
         settings_body_font(),
@@ -6161,11 +7154,11 @@ unsafe fn draw_settings_item(hwnd: HWND, item: &windows_sys::Win32::UI::Controls
         let page = SETTINGS_PAGE.load(Ordering::Relaxed);
         let selected = page == id - SETTINGS_NAV_BASE;
         let background = if selected {
-            BUTTON_ACTIVE
+            pal().button_active
         } else if pressed {
-            SETTINGS_FIELD_BG
+            pal().field_bg
         } else {
-            SETTINGS_NAV_BG
+            pal().nav_bg
         };
         fill(dc, rect, background);
         if selected {
@@ -6177,7 +7170,7 @@ unsafe fn draw_settings_item(hwnd: HWND, item: &windows_sys::Win32::UI::Controls
                     right: rect.left + scale(3, dpi).max(2),
                     bottom: rect.bottom,
                 },
-                BAR_ACCENT,
+                pal().accent,
             );
         }
         let mut text_rect = rect;
@@ -6186,7 +7179,11 @@ unsafe fn draw_settings_item(hwnd: HWND, item: &windows_sys::Win32::UI::Controls
             dc,
             text_rect,
             &label,
-            if selected { BAR_ACCENT } else { TEXT_MUTED },
+            if selected {
+                pal().accent
+            } else {
+                pal().text_muted
+            },
             dpi,
             body,
             if selected { FONT_SEMIBOLD } else { FONT_NORMAL },
@@ -6205,17 +7202,17 @@ unsafe fn draw_settings_item(hwnd: HWND, item: &windows_sys::Win32::UI::Controls
             bottom: box_top + box_size,
         };
         if checked {
-            fill(dc, box_rect, BAR_ACCENT);
+            fill(dc, box_rect, pal().accent);
             let glyph = RECT {
                 left: box_rect.left,
                 top: box_rect.top - scale(1, dpi),
                 right: box_rect.right,
                 bottom: box_rect.bottom,
             };
-            text(dc, glyph, "✓", BAR_BG, dpi, 11, FONT_BOLD, DT_CENTER);
+            text(dc, glyph, "✓", pal().bar_bg, dpi, 11, FONT_BOLD, DT_CENTER);
         } else {
-            fill(dc, box_rect, SETTINGS_FIELD_BG);
-            draw_settings_outline(dc, box_rect, SETTINGS_FIELD_BORDER, scale(1, dpi).max(1));
+            fill(dc, box_rect, pal().field_bg);
+            draw_settings_outline(dc, box_rect, pal().field_border, scale(1, dpi).max(1));
         }
         let mut label_rect = rect;
         label_rect.left = box_rect.right + scale(10, dpi);
@@ -6223,7 +7220,11 @@ unsafe fn draw_settings_item(hwnd: HWND, item: &windows_sys::Win32::UI::Controls
             dc,
             label_rect,
             &label,
-            if pressed { BAR_ACCENT } else { TEXT_MAIN },
+            if pressed {
+                pal().accent
+            } else {
+                pal().text_main
+            },
             dpi,
             body,
             FONT_NORMAL,
@@ -6236,12 +7237,12 @@ unsafe fn draw_settings_item(hwnd: HWND, item: &windows_sys::Win32::UI::Controls
         dc,
         rect,
         if pressed {
-            BUTTON_ACTIVE
+            pal().button_active
         } else {
-            SETTINGS_FIELD_BG
+            pal().field_bg
         },
     );
-    draw_settings_outline(dc, rect, SETTINGS_FIELD_BORDER, scale(1, dpi).max(1));
+    draw_settings_outline(dc, rect, pal().field_border, scale(1, dpi).max(1));
     let mut text_rect = rect;
     text_rect.left += scale(6, dpi);
     text_rect.right -= scale(6, dpi);
@@ -6249,7 +7250,7 @@ unsafe fn draw_settings_item(hwnd: HWND, item: &windows_sys::Win32::UI::Controls
         dc,
         text_rect,
         &label,
-        TEXT_MAIN,
+        pal().text_main,
         dpi,
         body,
         FONT_NORMAL,
@@ -6346,7 +7347,7 @@ unsafe fn build_general_page(hwnd: HWND) {
 
 unsafe fn build_ui_page(hwnd: HWND) {
     let page = SETTINGS_PAGE_UI;
-    build_page_header(hwnd, page, "界面", "字号修改后立即应用并写入配置。");
+    build_page_header(hwnd, page, "界面", "字号与主题修改后立即应用并写入配置。");
     let config = settings_state().config.clone();
     setting_section(hwnd, page, 2080, "状态栏");
     setting_label(hwnd, page, 2090, "状态栏字体大小（10–16 DIP）");
@@ -6381,6 +7382,25 @@ unsafe fn build_ui_page(hwnd: HWND) {
         page,
         2095,
         "控制设置页正文与控件文字；改动后设置页立即按新字号重绘。",
+    );
+    setting_section(hwnd, page, 2082, "外观");
+    setting_label(hwnd, page, 2096, "主题模式");
+    if let Some(combo) = setting_combo(hwnd, page, 2097) {
+        for label in ["深色（默认）", "浅色", "跟随系统"] {
+            SendMessageW(combo, CB_ADDSTRING, 0, wide(label).as_ptr() as LPARAM);
+        }
+        let selected = match config.theme_mode().as_str() {
+            laideskla::config::THEME_MODE_LIGHT => 1usize,
+            laideskla::config::THEME_MODE_SYSTEM => 2usize,
+            _ => 0usize,
+        };
+        SendMessageW(combo, CB_SETCURSEL, selected, 0);
+    }
+    setting_label(
+        hwnd,
+        page,
+        2098,
+        "切换后顶栏、分区框、设置窗口和右键菜单立即生效。",
     );
 }
 
@@ -6464,21 +7484,53 @@ unsafe fn build_topbar_page(hwnd: HWND) {
     setting_check(hwnd, page, 2034, "显示版本号", value.show_version());
     setting_section(hwnd, page, 2081, "监控项目");
     let items = value.monitor_items();
-    for (id, key, label) in [
-        (2036, "network", "网速总开关"),
-        (2037, "cpu", "CPU"),
-        (2044, "networkUpload", "上行"),
-        (2038, "memory", "内存"),
-        (2045, "networkDownload", "下行"),
-        (2039, "disk", "硬盘"),
-        (2040, "gpu", "GPU"),
-        (2041, "temperature", "温度"),
-    ] {
-        let enabled = items.get(key).copied().unwrap_or(true);
-        setting_check(hwnd, page, id, label, enabled);
-    }
+    let checked = |key: &str| items.get(key).copied().unwrap_or(true);
+    // Network row: master switch plus independent upload/download.
+    setting_check(hwnd, page, 2036, "网速总开关", checked("network"));
+    setting_check(hwnd, page, 2044, "上行", checked("networkUpload"));
+    setting_check(hwnd, page, 2045, "下行", checked("networkDownload"));
+    // One row per hardware device: usage and temperature checked separately.
+    setting_label(hwnd, page, 2048, "CPU");
+    setting_check(hwnd, page, 2037, "占用", checked("cpu"));
+    setting_check(hwnd, page, 2041, "温度", checked("cpuTemperature"));
+    setting_label(hwnd, page, 2049, "硬盘");
+    setting_check(hwnd, page, 2039, "占用", checked("disk"));
+    setting_check(hwnd, page, 2046, "温度", checked("diskTemperature"));
+    setting_label(hwnd, page, 2083, "GPU");
+    setting_check(hwnd, page, 2040, "占用", checked("gpu"));
+    setting_check(hwnd, page, 2047, "温度", checked("gpuTemperature"));
+    setting_check(hwnd, page, 2038, "内存", checked("memory"));
     setting_label(hwnd, page, 2042, "刷新间隔（毫秒）");
     setting_edit(hwnd, page, 2043, &value.monitor_interval_ms().to_string());
+    setting_label(hwnd, page, 2084, "显示显卡");
+    if let Some(combo) = setting_combo(hwnd, page, 2099) {
+        SendMessageW(
+            combo,
+            CB_ADDSTRING,
+            0,
+            wide("自动（优先独显/最忙卡）").as_ptr() as LPARAM,
+        );
+        SendMessageW(combo, CB_SETITEMDATA, 0, 0);
+        let adapters = laideskla::monitor::latest()
+            .map(|snapshot| snapshot.gpu_adapters)
+            .unwrap_or_default();
+        let current = value.gpu_adapter();
+        let mut selected = 0usize;
+        for (index, adapter) in adapters.iter().enumerate() {
+            let label = format!("GPU {}: {}", index + 1, adapter.name);
+            let position =
+                SendMessageW(combo, CB_ADDSTRING, 0, wide(&label).as_ptr() as LPARAM) as usize;
+            SendMessageW(combo, CB_SETITEMDATA, position, index as LPARAM);
+            let luid_value = laideskla::monitor::aggregate::normalize_gpu_adapter(&format!(
+                "luid:{}",
+                adapter.luid
+            ));
+            if current == luid_value || current == format!("index:{index}") {
+                selected = position;
+            }
+        }
+        SendMessageW(combo, CB_SETCURSEL, selected, 0);
+    }
 }
 
 unsafe fn build_search_page(hwnd: HWND) {
@@ -6672,6 +7724,52 @@ unsafe fn settings_command(hwnd: HWND, id: usize, notify: usize, _lp: LPARAM) {
         }
         return;
     }
+    if id == 2097 && notify == CBN_SELCHANGE {
+        let combo = GetDlgItem(hwnd, 2097);
+        let selected = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+        if selected >= 0 {
+            let mode = match selected as usize {
+                1 => laideskla::config::THEME_MODE_LIGHT,
+                2 => laideskla::config::THEME_MODE_SYSTEM,
+                _ => laideskla::config::THEME_MODE_DARK,
+            };
+            if let Err(error) = update_config(|document| document.set_theme_mode(mode)) {
+                settings_error(hwnd, "设置主题模式", &error);
+                return;
+            }
+            let dark =
+                laideskla::config::resolved_dark_theme(mode, win32_system::system_prefers_dark());
+            if dark != theme::is_dark() {
+                apply_theme_runtime(dark);
+            }
+        }
+        return;
+    }
+    if id == 2099 && notify == CBN_SELCHANGE {
+        let combo = GetDlgItem(hwnd, 2099);
+        let selected = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+        if selected >= 0 {
+            let value = if selected == 0 {
+                "auto".to_owned()
+            } else {
+                let adapters = laideskla::monitor::latest()
+                    .map(|snapshot| snapshot.gpu_adapters)
+                    .unwrap_or_default();
+                match adapters.get(selected as usize - 1) {
+                    Some(adapter) => format!("luid:{}", adapter.luid),
+                    None => "auto".to_owned(),
+                }
+            };
+            if let Err(error) = update_config(|document| document.set_gpu_adapter(&value)) {
+                settings_error(hwnd, "设置显示显卡", &error);
+                return;
+            }
+            let normalized = laideskla::monitor::aggregate::normalize_gpu_adapter(&value);
+            laideskla::monitor::set_gpu_adapter_preference(&normalized);
+            log_error(&format!("settings: gpuAdapter -> {normalized}"));
+        }
+        return;
+    }
     if id == 2093 && notify == CBN_SELCHANGE {
         let combo = GetDlgItem(hwnd, 2093);
         let selected = SendMessageW(combo, CB_GETCURSEL, 0, 0);
@@ -6856,12 +7954,25 @@ unsafe fn settings_command(hwnd: HWND, id: usize, notify: usize, _lp: LPARAM) {
         2033 => set_topbar_option(hwnd, "showWeekday", setting_is_checked(hwnd, id)),
         2034 => set_topbar_option(hwnd, "showVersion", setting_is_checked(hwnd, id)),
         2036..=2041 => {
-            const ITEMS: [&str; 6] = ["network", "cpu", "memory", "disk", "gpu", "temperature"];
+            // 2036 network, 2037 cpu, 2038 memory, 2039 disk, 2040 gpu,
+            // 2041 cpuTemperature (v2.9.3 split from the old temperature master).
+            const ITEMS: [&str; 6] = ["network", "cpu", "memory", "disk", "gpu", "cpuTemperature"];
             let key = ITEMS[id - 2036];
             if let Err(error) = update_config(|document| {
                 document.set_monitor_item(key, setting_is_checked(hwnd, id))
             }) {
                 settings_error(hwnd, "设置监控项目", &error);
+            } else {
+                invalidate_topbar();
+            }
+        }
+        2046..=2047 => {
+            const ITEMS: [&str; 2] = ["diskTemperature", "gpuTemperature"];
+            let key = ITEMS[id - 2046];
+            if let Err(error) = update_config(|document| {
+                document.set_monitor_item(key, setting_is_checked(hwnd, id))
+            }) {
+                settings_error(hwnd, "设置温度开关", &error);
             } else {
                 invalidate_topbar();
             }
@@ -8059,6 +9170,7 @@ mod settings_window_tests {
                 overflow_popup_hwnd: null_mut(),
                 overflow_list_hwnd: null_mut(),
                 overflow_items: Vec::new(),
+                traffic_popup_hwnd: null_mut(),
                 settings_hwnd: null_mut(),
                 monitor: None,
                 tray_registered: false,
@@ -8136,6 +9248,21 @@ mod settings_window_tests {
                 SendMessageW(settings_combo, CB_GETCOUNT, 0, 0),
                 (SETTINGS_FONT_MAX - SETTINGS_FONT_MIN + 1) as isize
             );
+            let theme_combo = GetDlgItem(hwnd, 2097);
+            assert_eq!(
+                SendMessageW(theme_combo, CB_GETCOUNT, 0, 0),
+                laideskla::config::THEME_MODES.len() as isize
+            );
+            // The status-bar page always offers at least the automatic GPU
+            // adapter choice, even without DXGI enumeration results.
+            rebuild_settings_page(hwnd, laideskla::settings_layout::PAGE_TOPBAR);
+            UpdateWindow(hwnd);
+            pump_messages(40);
+            let gpu_combo = GetDlgItem(hwnd, 2099);
+            assert!(
+                SendMessageW(gpu_combo, 0x0146, 0, 0) >= 1,
+                "GPU adapter combo must at least offer 自动"
+            );
             // Apply the largest sizes in memory, rebuild the navigation and every
             // page, and verify each control's text still fits its slot when
             // measured at 150% DPI (the layout itself stays in DIPs and scales
@@ -8204,6 +9331,111 @@ mod settings_window_tests {
             pump_messages(100);
             assert!(settings_state().settings_hwnd.is_null());
         }
+    }
+
+    #[test]
+    fn traffic_popup_height_covers_title_totals_and_every_nic() {
+        assert_eq!(traffic_popup_height_dip(0), 212);
+        assert_eq!(traffic_popup_height_dip(1), 212);
+        assert_eq!(traffic_popup_height_dip(3), 304);
+        assert!(traffic_popup_height_dip(3) > traffic_popup_height_dip(1));
+    }
+
+    #[test]
+    fn topbar_review_button_removed_and_monitor_band_follows_partitions() {
+        // The monitor band starts 8 DIP right of the last partition button and
+        // ends 8 DIP before the font-scaled version slot.
+        let expected = BAR_BTN_X + 2 * BAR_BTN_STEP + BAR_BTN_W + BAR_MONITOR_GAP_DIP;
+        assert_eq!(
+            BAR_PARTITIONS_RIGHT_DIP,
+            BAR_BTN_X + 2 * BAR_BTN_STEP + BAR_BTN_W
+        );
+        for base in TOPBAR_FONT_MIN..=TOPBAR_FONT_MAX {
+            assert_eq!(bar_monitor_left(1920, 96, base), expected);
+            assert!(bar_monitor_left(1920, 96, base) > BAR_PARTITIONS_RIGHT_DIP);
+        }
+        // 100% and 150% DPI: the monitor band fits between partition buttons
+        // and version slot at both 24h and 12h formats, and the fixed-width
+        // line is centred in it (gaps left/right differ by at most 1 px).
+        for (width, dpi) in [(1920, 96), (2560, 144)] {
+            for base in [TOPBAR_FONT_MIN, 13, TOPBAR_FONT_MAX] {
+                for twelve_hour in [false, true] {
+                    let left = bar_monitor_left(width, dpi, base);
+                    let right = bar_monitor_right(width, dpi, base, twelve_hour);
+                    assert!(
+                        right > left + 200,
+                        "width={width} dpi={dpi} base={base} twelve_hour={twelve_hour}: right={right} left={left}"
+                    );
+                    let band_left_px = scale(left, dpi);
+                    let band_right_px = scale(right, dpi);
+                    // A sample constant tier width (traffic + CPU + MEM).
+                    let total_px = scale(360, dpi);
+                    let start = monitor_bar::centered_offset(band_left_px, band_right_px, total_px);
+                    let left_gap = start - band_left_px;
+                    let right_gap = band_right_px - (start + total_px);
+                    assert!(start >= band_left_px);
+                    assert!(start + total_px <= band_right_px);
+                    assert!(
+                        (left_gap - right_gap).abs() <= 1,
+                        "not centred: width={width} dpi={dpi} base={base} twelve_hour={twelve_hour} left_gap={left_gap} right_gap={right_gap}"
+                    );
+                }
+            }
+        }
+        // The left-label hit area ends before the partition buttons and never
+        // overlaps the monitor band (no separate review-button region).
+        let label_limit = BAR_BTN_X - 8;
+        assert!(label_limit < BAR_BTN_X);
+        assert!(expected > label_limit);
+    }
+
+    #[test]
+    fn monitor_menu_lists_independent_switches_with_checkmarks() {
+        let mut config = ConfigDocument::from_value(serde_json::json!({}));
+        config.set_monitor_item("cpuTemperature", false);
+        config.set_monitor_item("gpuTemperature", false);
+        let items = config.monitor_items();
+        let entries = monitor_menu_entries(&items, true);
+        let labels: Vec<&str> = entries.iter().filter_map(MenuEntry::label).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "网速/流量",
+                "CPU 占用",
+                "CPU 温度",
+                "内存占用",
+                "硬盘占用",
+                "硬盘温度",
+                "GPU 占用",
+                "GPU 温度",
+                "关闭系统监控",
+                "打开状态栏设置",
+            ]
+        );
+        let checked = |id: u32| -> Option<bool> {
+            entries.iter().find_map(|entry| match entry {
+                MenuEntry::Item {
+                    id: item_id,
+                    checked,
+                    ..
+                } if *item_id == id => *checked,
+                _ => None,
+            })
+        };
+        assert_eq!(checked(MONITOR_MENU_CPU), Some(true));
+        assert_eq!(checked(MONITOR_MENU_CPU_TEMP), Some(false));
+        assert_eq!(checked(MONITOR_MENU_DISK_TEMP), Some(true));
+        assert_eq!(checked(MONITOR_MENU_GPU_TEMP), Some(false));
+        assert_eq!(checked(MONITOR_MENU_TOGGLE_MONITOR), None);
+        // Monitor menu ids never collide with the shared tray menu ids.
+        for id in entries.iter().filter_map(MenuEntry::id) {
+            assert!(!(0x5001..=0x5009).contains(&id), "id collision {id:#x}");
+        }
+        let hidden = monitor_menu_entries(&items, false);
+        assert!(hidden
+            .iter()
+            .filter_map(MenuEntry::label)
+            .any(|label| label == "打开系统监控"));
     }
 
     /// Width in physical pixels of `label` drawn with Segoe UI at `dpi`.

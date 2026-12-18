@@ -22,22 +22,56 @@ use windows_sys::Win32::UI::Shell::{
     NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CheckMenuItem, CreatePopupMenu, DestroyMenu, FindWindowW, GetCursorPos, LoadIconW,
-    PostMessageW, SetForegroundWindow, TrackPopupMenu, HICON, IDI_APPLICATION, MF_CHECKED,
-    MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_LBUTTONUP,
+    FindWindowW, GetCursorPos, LoadIconW, PostMessageW, HICON, IDI_APPLICATION, WM_LBUTTONUP,
     WM_RBUTTONUP,
 };
+
+use crate::win32_menu::{self, MenuEntry, MenuPlacement};
 
 pub use laideskla::messages::{TRAY_MESSAGE, WAKE_MESSAGE};
 
 const TRAY_ID: u32 = 1;
-const MENU_TOGGLE_BAR: u32 = 0x5001;
-const MENU_TOGGLE_AUTOSTART: u32 = 0x5002;
-const MENU_EXIT: u32 = 0x5003;
-const MENU_TOGGLE_DIVIDERS: u32 = 0x5004;
-const MENU_TOGGLE_MONITOR: u32 = 0x5005;
-const MENU_SETTINGS: u32 = 0x5006;
-const MENU_TOGGLE_WATCHDOG: u32 = 0x5007;
+pub(crate) const MENU_TOGGLE_BAR: u32 = 0x5001;
+pub(crate) const MENU_TOGGLE_AUTOSTART: u32 = 0x5002;
+pub(crate) const MENU_EXIT: u32 = 0x5003;
+pub(crate) const MENU_TOGGLE_DIVIDERS: u32 = 0x5004;
+pub(crate) const MENU_TOGGLE_MONITOR: u32 = 0x5005;
+pub(crate) const MENU_SETTINGS: u32 = 0x5006;
+pub(crate) const MENU_TOGGLE_WATCHDOG: u32 = 0x5007;
+pub(crate) const MENU_SHORTCUT_REVIEW: u32 = 0x5008;
+pub(crate) const MENU_ABOUT: u32 = 0x5009;
+
+/// True when Windows is set to dark app mode (`AppsUseLightTheme` = 0).
+/// Missing/unreadable registry values fall back to dark, the app's default.
+pub fn system_prefers_dark() -> bool {
+    let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let mut key: HKEY = null_mut();
+    let status =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut key) };
+    if status != 0 {
+        return true;
+    }
+    let value_name = wide("AppsUseLightTheme");
+    let mut kind = 0u32;
+    let mut value = 0u32;
+    let mut byte_count = size_of::<u32>() as u32;
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            value_name.as_ptr(),
+            null_mut(),
+            &mut kind,
+            &mut value as *mut u32 as *mut u8,
+            &mut byte_count,
+        )
+    };
+    unsafe { RegCloseKey(key) };
+    if status == 0 && kind == 4 && byte_count >= 4 {
+        value == 0
+    } else {
+        true
+    }
+}
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "LaiDeskLa";
 
@@ -340,9 +374,48 @@ pub enum TrayAction {
     ToggleMonitor,
     ToggleWatchdog,
     ToggleAutoStart,
+    ShortcutReview,
     OpenSettings,
+    OpenAbout,
     Exit,
     None,
+}
+
+/// The single shared menu definition used by both the tray icon right-click
+/// and the top bar's leftmost「来桌面啦」right-click (v2.9.3). Keeping one
+/// builder guarantees both entry points list identical items and checks.
+pub fn tray_menu_entries(
+    dividers_shown: bool,
+    monitor_shown: bool,
+    watchdog_enabled: bool,
+) -> Vec<MenuEntry> {
+    vec![
+        MenuEntry::item(MENU_TOGGLE_BAR, "显示/隐藏顶栏"),
+        MenuEntry::check(MENU_TOGGLE_DIVIDERS, "分割线", dividers_shown),
+        MenuEntry::check(MENU_TOGGLE_MONITOR, "系统监控", monitor_shown),
+        MenuEntry::check(MENU_TOGGLE_WATCHDOG, "崩溃后自动恢复", watchdog_enabled),
+        MenuEntry::check(MENU_TOGGLE_AUTOSTART, "自启动", auto_start_enabled()),
+        MenuEntry::separator(),
+        MenuEntry::item(MENU_SHORTCUT_REVIEW, "快捷方式复查"),
+        MenuEntry::item(MENU_SETTINGS, "设置"),
+        MenuEntry::item(MENU_ABOUT, "关于"),
+        MenuEntry::item(MENU_EXIT, "退出"),
+    ]
+}
+
+pub fn tray_action_from_id(id: Option<u32>) -> TrayAction {
+    match id {
+        Some(MENU_TOGGLE_BAR) => TrayAction::ToggleBar,
+        Some(MENU_TOGGLE_DIVIDERS) => TrayAction::ToggleDividers,
+        Some(MENU_TOGGLE_MONITOR) => TrayAction::ToggleMonitor,
+        Some(MENU_TOGGLE_WATCHDOG) => TrayAction::ToggleWatchdog,
+        Some(MENU_TOGGLE_AUTOSTART) => TrayAction::ToggleAutoStart,
+        Some(MENU_SHORTCUT_REVIEW) => TrayAction::ShortcutReview,
+        Some(MENU_SETTINGS) => TrayAction::OpenSettings,
+        Some(MENU_ABOUT) => TrayAction::OpenAbout,
+        Some(MENU_EXIT) => TrayAction::Exit,
+        _ => TrayAction::None,
+    }
 }
 
 pub fn tray_action(
@@ -361,115 +434,57 @@ pub fn tray_action(
     }
 }
 
-unsafe fn show_tray_menu(
+/// Tray right-click menu: bottom edge at the cursor, like the system tray.
+pub unsafe fn show_tray_menu(
     hwnd: HWND,
     dividers_shown: bool,
     monitor_shown: bool,
     watchdog_enabled: bool,
 ) -> TrayAction {
-    let menu = CreatePopupMenu();
-    if menu.is_null() {
+    let mut point: windows_sys::Win32::Foundation::POINT = zeroed();
+    if GetCursorPos(&mut point) == 0 {
         return TrayAction::None;
     }
-    let show = wide("显示/隐藏顶栏");
-    let dividers = wide("分割线");
-    let monitor = wide("系统监控");
-    let watchdog = wide("崩溃后自动恢复");
-    let autostart = wide("自启动");
-    let settings = wide("设置");
-    let exit = wide("退出");
-    let mut result = TrayAction::None;
-    if AppendMenuW(menu, MF_STRING, MENU_TOGGLE_BAR as usize, show.as_ptr()) == 0
-        || AppendMenuW(
-            menu,
-            MF_STRING,
-            MENU_TOGGLE_DIVIDERS as usize,
-            dividers.as_ptr(),
-        ) == 0
-        || AppendMenuW(
-            menu,
-            MF_STRING,
-            MENU_TOGGLE_MONITOR as usize,
-            monitor.as_ptr(),
-        ) == 0
-        || AppendMenuW(
-            menu,
-            MF_STRING,
-            MENU_TOGGLE_WATCHDOG as usize,
-            watchdog.as_ptr(),
-        ) == 0
-        || AppendMenuW(
-            menu,
-            MF_STRING,
-            MENU_TOGGLE_AUTOSTART as usize,
-            autostart.as_ptr(),
-        ) == 0
-        || AppendMenuW(menu, MF_STRING, MENU_SETTINGS as usize, settings.as_ptr()) == 0
-        || AppendMenuW(menu, MF_STRING, MENU_EXIT as usize, exit.as_ptr()) == 0
-    {
-        DestroyMenu(menu);
-        return result;
-    }
-    let flags = if auto_start_enabled() {
-        MF_CHECKED
-    } else {
-        MF_UNCHECKED
-    };
-    CheckMenuItem(menu, MENU_TOGGLE_AUTOSTART, flags);
-    CheckMenuItem(
-        menu,
-        MENU_TOGGLE_DIVIDERS,
-        if dividers_shown {
-            MF_CHECKED
-        } else {
-            MF_UNCHECKED
-        },
-    );
-    CheckMenuItem(
-        menu,
-        MENU_TOGGLE_MONITOR,
-        if monitor_shown {
-            MF_CHECKED
-        } else {
-            MF_UNCHECKED
-        },
-    );
-    CheckMenuItem(
-        menu,
-        MENU_TOGGLE_WATCHDOG,
-        if watchdog_enabled {
-            MF_CHECKED
-        } else {
-            MF_UNCHECKED
-        },
-    );
-    SetForegroundWindow(hwnd);
-    let mut point = zeroed();
-    if GetCursorPos(&mut point) != 0 {
-        let command = TrackPopupMenu(
-            menu,
-            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
-            point.x,
-            point.y,
-            0,
-            hwnd,
-            null(),
-        );
-        result = match command as u32 {
-            MENU_TOGGLE_BAR => TrayAction::ToggleBar,
-            MENU_TOGGLE_DIVIDERS => TrayAction::ToggleDividers,
-            MENU_TOGGLE_MONITOR => TrayAction::ToggleMonitor,
-            MENU_TOGGLE_WATCHDOG => TrayAction::ToggleWatchdog,
-            MENU_TOGGLE_AUTOSTART => TrayAction::ToggleAutoStart,
-            MENU_SETTINGS => TrayAction::OpenSettings,
-            MENU_EXIT => TrayAction::Exit,
-            _ => TrayAction::None,
-        };
-    }
-    DestroyMenu(menu);
-    // Required by TrackPopupMenu so the menu closes reliably when the owner loses focus.
-    PostMessageW(hwnd, TRAY_MESSAGE, 0, 0);
-    result
+    show_tray_menu_at(
+        hwnd,
+        MenuPlacement::AbovePoint(point),
+        dividers_shown,
+        monitor_shown,
+        watchdog_enabled,
+    )
+}
+
+/// Top-bar left-label right-click menu: pops below the label without covering
+/// the top bar. Uses the exact same entries/action mapping as the tray menu.
+pub unsafe fn show_tray_menu_below(
+    hwnd: HWND,
+    screen_x: i32,
+    screen_y: i32,
+    dividers_shown: bool,
+    monitor_shown: bool,
+    watchdog_enabled: bool,
+) -> TrayAction {
+    show_tray_menu_at(
+        hwnd,
+        MenuPlacement::BelowPoint(windows_sys::Win32::Foundation::POINT {
+            x: screen_x,
+            y: screen_y,
+        }),
+        dividers_shown,
+        monitor_shown,
+        watchdog_enabled,
+    )
+}
+
+unsafe fn show_tray_menu_at(
+    hwnd: HWND,
+    placement: MenuPlacement,
+    dividers_shown: bool,
+    monitor_shown: bool,
+    watchdog_enabled: bool,
+) -> TrayAction {
+    let entries = tray_menu_entries(dividers_shown, monitor_shown, watchdog_enabled);
+    tray_action_from_id(win32_menu::show_menu(hwnd, &entries, placement))
 }
 
 fn open_run_key(access: u32, create: bool) -> Result<HKEY, u32> {
@@ -548,4 +563,54 @@ pub fn set_auto_start(enabled: bool) -> Result<(), String> {
     };
     unsafe { RegCloseKey(key) };
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_menu_lists_shortcut_review_for_tray_and_left_label() {
+        let entries = tray_menu_entries(true, true, false);
+        let labels: Vec<&str> = entries.iter().filter_map(MenuEntry::label).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "显示/隐藏顶栏",
+                "分割线",
+                "系统监控",
+                "崩溃后自动恢复",
+                "自启动",
+                "快捷方式复查",
+                "设置",
+                "关于",
+                "退出",
+            ]
+        );
+        let ids: Vec<u32> = entries.iter().filter_map(MenuEntry::id).collect();
+        assert!(ids.contains(&MENU_SHORTCUT_REVIEW));
+        assert_eq!(
+            tray_action_from_id(Some(MENU_SHORTCUT_REVIEW)),
+            TrayAction::ShortcutReview
+        );
+        assert_eq!(
+            tray_action_from_id(Some(MENU_TOGGLE_BAR)),
+            TrayAction::ToggleBar
+        );
+        assert_eq!(
+            tray_action_from_id(Some(MENU_SETTINGS)),
+            TrayAction::OpenSettings
+        );
+        assert!(ids.contains(&MENU_ABOUT));
+        let about = tray_action_from_id(Some(MENU_ABOUT));
+        assert_eq!(about, TrayAction::OpenAbout);
+        // All shared-menu ids are unique and inside the 0x5001..=0x5009 range.
+        let mut unique = ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len());
+        assert_eq!(ids.len(), 9);
+        assert_eq!(tray_action_from_id(Some(MENU_EXIT)), TrayAction::Exit);
+        assert_eq!(tray_action_from_id(None), TrayAction::None);
+    }
 }

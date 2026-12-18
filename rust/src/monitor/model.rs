@@ -16,6 +16,8 @@ pub struct Snapshot {
     pub disks: Vec<Volume>,
     pub io: DiskIo,
     pub gpu: Gpu,
+    /// Physical GPU adapters enumerated at collector start (DXGI order).
+    pub gpu_adapters: Vec<GpuAdapterInfo>,
     /// Per-physical-disk temperatures (`\\.\PhysicalDriveN`).
     pub disk_temps: Vec<DiskTemp>,
     /// Degradation notes fixed at collector start (PDH unavailable, no admin for disk
@@ -41,6 +43,37 @@ pub struct Net {
     /// True when the strict v0.2 filter found nothing usable and fell back to the old
     /// "skip only down/loopback/tunnel" rule.
     pub fallback: bool,
+    /// Counted physical interfaces of this frame (v2.9.4 detailed-traffic popup).
+    pub interfaces: Vec<NetInterface>,
+    /// Upload bytes accumulated since this process started sampling.
+    pub session_tx_bytes: u64,
+    /// Download bytes accumulated since this process started sampling.
+    pub session_rx_bytes: u64,
+}
+
+/// One counted physical interface: live rate plus session cumulative bytes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NetInterface {
+    /// Stable `NET_LUID` value of the interface.
+    pub key: u64,
+    pub name: String,
+    pub rx_bps: f64,
+    pub tx_bps: f64,
+    /// Running total since sampling started (written by `SessionTraffic`).
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+}
+
+/// One physical GPU adapter as DXGI describes it (v2.9.4 multi-GPU support).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GpuAdapterInfo {
+    /// 0-based ordinal among physical adapters (`GPU 1:` is index 0).
+    pub index: u32,
+    pub name: String,
+    /// PDH-style adapter LUID: `luid_0x<high>_0x<low>` (lowercase hex).
+    pub luid: String,
+    pub vendor_id: u32,
+    pub is_nvidia: bool,
 }
 
 /// One local volume. `temp_c` is the temperature of the physical disk behind it.

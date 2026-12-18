@@ -1,4 +1,4 @@
-//! PDH counters: disk read/write rates, disk activity time and GPU 3D utilisation.
+//! PDH counters: disk read/write rates, disk activity time and GPU engine utilisation.
 //!
 //! Two rules carried over from the prototype:
 //! 1. Always `PdhAddEnglishCounterW` — the counter paths are English and
@@ -6,7 +6,6 @@
 //! 2. Single-value counters use `PdhGetFormattedCounterValue`; wildcard GPU
 //!    instances use `PdhGetFormattedCounterArrayW`.
 
-use crate::monitor::aggregate;
 use crate::monitor::sysinfo::{wide, wide_to_string};
 
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
@@ -23,8 +22,10 @@ pub const PATH_DISK_WRITE: &str = r"\PhysicalDisk(_Total)\Disk Write Bytes/sec";
 pub const PATH_DISK_TIME: &str = r"\PhysicalDisk(_Total)\% Disk Time";
 /// Activity time is derived from this: `100 − idle`.
 pub const PATH_DISK_IDLE: &str = r"\PhysicalDisk(_Total)\% Idle Time";
-/// GPU 3D engine, wildcard over process instances.
-pub const PATH_GPU_3D: &str = r"\GPU Engine(*engtype_3D)\Utilization Percentage";
+/// All GPU engines (3D, VideoDecode, VideoEncode, Copy, Compute, Graphics …),
+/// wildcard over process instances. v2.9.4 broadened this from `*engtype_3D`
+/// so hardware video decode/encode and compute work is no longer invisible.
+pub const PATH_GPU_ENGINE: &str = r"\GPU Engine(*)\Utilization Percentage";
 
 pub struct Counter {
     handle: PDH_HCOUNTER,
@@ -177,10 +178,4 @@ pub fn read_array(counter: &Counter) -> Result<Vec<(String, f64)>, String> {
         "PdhGetFormattedCounterArrayW(\"{}\") kept growing its buffer",
         counter.path
     ))
-}
-
-/// GPU 3D utilisation folded to one percentage plus the instance count.
-pub fn read_gpu_util(counter: &Counter) -> Result<(Option<f64>, usize), String> {
-    let items = read_array(counter)?;
-    Ok(aggregate::gpu_util(&items))
 }

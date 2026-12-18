@@ -17,7 +17,9 @@
 //! differently), the old "only drop down/loopback/tunnel" rule keeps the line alive
 //! and reports `fallback: true`.
 
-use crate::monitor::model::Net;
+use std::collections::BTreeMap;
+
+use crate::monitor::model::{Net, NetInterface};
 
 /// Pure view of `MIB_IF_ROW2`: no Win32 types, so the filter is testable everywhere.
 #[derive(Clone, Debug, Default)]
@@ -174,6 +176,10 @@ pub struct Counters {
 
 impl Counters {
     /// Rates against the previous enumeration, interface by interface.
+    ///
+    /// Each counted physical interface is also listed in `net.interfaces` with
+    /// its live rate and this frame's byte delta (`rx_bytes`/`tx_bytes`); the
+    /// collector folds those deltas into session totals via [`SessionTraffic`].
     pub fn rates(&self, prev: &Counters, elapsed_secs: f64) -> Net {
         let elapsed = if elapsed_secs > 0.0 {
             elapsed_secs
@@ -188,22 +194,76 @@ impl Counters {
         for row in &self.rows {
             let included = verdict(row, mode).is_ok();
             // A NIC seen for the first time reports 0 this frame; never its lifetime total.
-            let (rx, tx) = match prev.rows.iter().find(|p| p.key == row.key) {
+            let (delta_rx, delta_tx) = match prev.rows.iter().find(|p| p.key == row.key) {
                 Some(p) => (
-                    row.in_octets.saturating_sub(p.in_octets) as f64 / elapsed,
-                    row.out_octets.saturating_sub(p.out_octets) as f64 / elapsed,
+                    row.in_octets.saturating_sub(p.in_octets),
+                    row.out_octets.saturating_sub(p.out_octets),
                 ),
-                None => (0.0, 0.0),
+                None => (0, 0),
             };
+            let rx = delta_rx as f64 / elapsed;
+            let tx = delta_tx as f64 / elapsed;
             if included {
                 net.counted += 1;
                 net.rx_bps += rx;
                 net.tx_bps += tx;
+                net.interfaces.push(NetInterface {
+                    key: row.key,
+                    name: interface_name(row),
+                    rx_bps: rx,
+                    tx_bps: tx,
+                    rx_bytes: delta_rx,
+                    tx_bytes: delta_tx,
+                });
             } else {
                 net.filtered += 1;
             }
         }
         net
+    }
+}
+
+/// Display name for a counted interface: the friendly alias, else the description.
+fn interface_name(row: &IfaceRow) -> String {
+    let alias = row.alias.trim();
+    if !alias.is_empty() {
+        return alias.to_owned();
+    }
+    let description = row.description.trim();
+    if !description.is_empty() {
+        return description.to_owned();
+    }
+    "网卡".to_owned()
+}
+
+/// Session upload/download totals for the detailed-traffic popup (v2.9.4).
+///
+/// [`Counters::rates`] stores this frame's byte delta in each interface's
+/// `rx_bytes`/`tx_bytes`. [`SessionTraffic::accumulate`] folds those deltas into
+/// per-interface and overall running totals and writes the running per-interface
+/// totals back into the frame for display.
+#[derive(Clone, Debug, Default)]
+pub struct SessionTraffic {
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    per_interface: BTreeMap<u64, (u64, u64)>,
+}
+
+impl SessionTraffic {
+    pub fn accumulate(&mut self, net: &mut Net) {
+        for interface in &mut net.interfaces {
+            let delta_rx = interface.rx_bytes;
+            let delta_tx = interface.tx_bytes;
+            self.rx_bytes = self.rx_bytes.saturating_add(delta_rx);
+            self.tx_bytes = self.tx_bytes.saturating_add(delta_tx);
+            let totals = self.per_interface.entry(interface.key).or_insert((0, 0));
+            totals.0 = totals.0.saturating_add(delta_rx);
+            totals.1 = totals.1.saturating_add(delta_tx);
+            interface.rx_bytes = totals.0;
+            interface.tx_bytes = totals.1;
+        }
+        net.session_rx_bytes = self.rx_bytes;
+        net.session_tx_bytes = self.tx_bytes;
     }
 }
 
@@ -429,6 +489,83 @@ mod tests {
         let net = Counters { rows: current_rows }.rates(&Counters { rows: prev_rows }, 2.0);
         assert_eq!(net.counted, 2);
         assert!((net.rx_bps - 500.0).abs() < 1.0, "rx = {}", net.rx_bps);
+    }
+
+    #[test]
+    fn rates_list_each_counted_interface_with_live_rate_and_delta_bytes() {
+        let rows = vec![
+            physical("WLAN"),
+            physical("以太网"),
+            lwf("本地连接* 1", "QoS Packet Scheduler"),
+        ];
+        let net = counted(&rows, 1_000_000, 2.0);
+        assert_eq!(net.counted, 2);
+        assert_eq!(net.filtered, 1);
+        assert_eq!(net.interfaces.len(), 2);
+        let names: Vec<&str> = net
+            .interfaces
+            .iter()
+            .map(|interface| interface.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["WLAN", "以太网"]);
+        for interface in &net.interfaces {
+            assert!((interface.rx_bps - 500_000.0).abs() < 1.0);
+            assert!((interface.tx_bps - 250_000.0).abs() < 1.0);
+            assert_eq!(interface.rx_bytes, 1_000_000);
+            assert_eq!(interface.tx_bytes, 500_000);
+        }
+        assert_eq!(net.session_rx_bytes, 0);
+    }
+
+    #[test]
+    fn session_traffic_accumulates_overall_and_per_interface_totals() {
+        let mut session = SessionTraffic::default();
+        let mut first = counted(&[physical("WLAN")], 1_000, 1.0);
+        session.accumulate(&mut first);
+        assert_eq!(first.session_rx_bytes, 1_000);
+        assert_eq!(first.session_tx_bytes, 500);
+        assert_eq!(first.interfaces[0].rx_bytes, 1_000);
+        // Second frame: WLAN moves 2 000 more bytes, a new NIC joins with 300.
+        let mut wlan_current = physical("WLAN");
+        wlan_current.in_octets = 3_000;
+        wlan_current.out_octets = 1_500;
+        let mut eth_current = physical("以太网");
+        eth_current.key = 777;
+        eth_current.in_octets = 300;
+        eth_current.out_octets = 100;
+        let prev = Counters {
+            rows: vec![{
+                let mut row = physical("WLAN");
+                row.in_octets = 1_000;
+                row.out_octets = 500;
+                row
+            }, {
+                let mut row = physical("以太网");
+                row.key = 777;
+                row
+            }],
+        };
+        let current = Counters {
+            rows: vec![wlan_current, eth_current],
+        };
+        let mut second = current.rates(&prev, 1.0);
+        session.accumulate(&mut second);
+        assert_eq!(second.session_rx_bytes, 3_300);
+        assert_eq!(second.session_tx_bytes, 1_600);
+        let wlan = second
+            .interfaces
+            .iter()
+            .find(|interface| interface.name == "WLAN")
+            .unwrap();
+        assert_eq!(wlan.rx_bytes, 3_000);
+        assert_eq!(wlan.tx_bytes, 1_500);
+        let eth = second
+            .interfaces
+            .iter()
+            .find(|interface| interface.name == "以太网")
+            .unwrap();
+        assert_eq!(eth.rx_bytes, 300);
+        assert_eq!(eth.tx_bytes, 100);
     }
 
     #[test]

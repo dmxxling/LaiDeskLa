@@ -97,6 +97,40 @@ pub fn scan_block(root: &Path, block: u8) -> io::Result<Vec<Partition>> {
     Ok(partitions)
 }
 
+/// Scan the root directory once and return the numbered partitions of each
+/// requested block, in the same order as `blocks`. Startup and the once-a-
+/// second refresh need blocks 2..=5; doing one `read_dir` instead of four
+/// removes three redundant directory enumerations from the first frame path.
+pub fn scan_blocks(root: &Path, blocks: &[u8]) -> io::Result<Vec<Vec<Partition>>> {
+    let mut groups: Vec<Vec<Partition>> = vec![Vec::new(); blocks.len()];
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some((id, title)) = parse_partition_name(&name) else {
+            continue;
+        };
+        if let Some(index) = blocks.iter().position(|block| *block == id.block) {
+            groups[index].push(Partition {
+                id,
+                title,
+                path: entry.path(),
+            });
+        }
+    }
+    for group in &mut groups {
+        group.sort_by(|left, right| {
+            left.id
+                .sub
+                .cmp(&right.id.sub)
+                .then_with(|| left.path.cmp(&right.path))
+        });
+    }
+    Ok(groups)
+}
+
 /// Return the smallest numeric sub number for a block, if one exists.
 pub fn smallest_sub_number(root: &Path, block: u8) -> io::Result<Option<u32>> {
     Ok(scan_block(root, block)?
@@ -180,6 +214,30 @@ mod tests {
         fs::write(temp.path().join("5.2.文件"), b"not a directory").unwrap();
         fs::create_dir_all(temp.path().join("nested/5.3.嵌套")).unwrap();
         assert_eq!(scan_block(temp.path(), 5).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn scan_blocks_matches_individual_block_scans_in_one_pass() {
+        let temp = TempDir::new();
+        for name in [
+            "2.2.工具二",
+            "2.1.工具一",
+            "3.1.文档",
+            "4.1.影音",
+            "5.1.工作",
+            "5.2.工作二",
+            "6.1.越界",
+        ] {
+            fs::create_dir(temp.path().join(name)).unwrap();
+        }
+        let grouped = scan_blocks(temp.path(), &[2, 3, 4, 5]).unwrap();
+        assert_eq!(grouped.len(), 4);
+        for (index, block) in [2u8, 3, 4, 5].into_iter().enumerate() {
+            let single = scan_block(temp.path(), block).unwrap();
+            assert_eq!(grouped[index], single, "block {block}");
+        }
+        assert_eq!(grouped[0][0].title, "工具一");
+        assert_eq!(grouped[3].len(), 2);
     }
 
     #[test]

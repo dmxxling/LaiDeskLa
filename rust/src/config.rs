@@ -66,6 +66,33 @@ pub const TOPBAR_FONT_DEFAULT: i32 = 13;
 pub const SETTINGS_FONT_MIN: i32 = 12;
 pub const SETTINGS_FONT_MAX: i32 = 16;
 pub const SETTINGS_FONT_DEFAULT: i32 = 13;
+/// Appearance / theme settings (v2.9.3). `dark` keeps the long-standing
+/// dark palette; `light` uses the light palette; `system` follows the
+/// Windows `AppsUseLightTheme` personalisation setting. Missing or unknown
+/// values fall back to `dark`.
+pub const THEME_MODE_DARK: &str = "dark";
+pub const THEME_MODE_LIGHT: &str = "light";
+pub const THEME_MODE_SYSTEM: &str = "system";
+pub const THEME_MODES: [&str; 3] = [THEME_MODE_DARK, THEME_MODE_LIGHT, THEME_MODE_SYSTEM];
+
+/// Normalise a stored theme mode; unknown or hand-edited values fall back to
+/// the dark default so the app is never left without a palette.
+pub fn normalize_theme_mode(value: &str) -> &'static str {
+    match value {
+        THEME_MODE_LIGHT => THEME_MODE_LIGHT,
+        THEME_MODE_SYSTEM => THEME_MODE_SYSTEM,
+        _ => THEME_MODE_DARK,
+    }
+}
+
+/// Resolve a theme mode to the concrete dark/light palette to paint with.
+pub fn resolved_dark_theme(mode: &str, system_prefers_dark: bool) -> bool {
+    match normalize_theme_mode(mode) {
+        THEME_MODE_LIGHT => false,
+        THEME_MODE_SYSTEM => system_prefers_dark,
+        _ => true,
+    }
+}
 
 fn backup_path_for(path: &Path, index: usize) -> PathBuf {
     let file_name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -569,6 +596,21 @@ impl ConfigDocument {
             object.insert("settingsFontSize".into(), json!(clamped));
         }
     }
+    /// Appearance mode: `dark` (default), `light` or `system`.
+    pub fn theme_mode(&self) -> String {
+        normalize_theme_mode(
+            self.value
+                .get("themeMode")
+                .and_then(Value::as_str)
+                .unwrap_or(THEME_MODE_DARK),
+        )
+        .to_owned()
+    }
+    pub fn set_theme_mode(&mut self, value: &str) {
+        if let Some(object) = self.value.as_object_mut() {
+            object.insert("themeMode".into(), json!(normalize_theme_mode(value)));
+        }
+    }
     pub fn set_monitor_interval_ms(&mut self, value: u64) {
         self.set_u64_setting("monitorIntervalMs", value.clamp(250, 10_000));
     }
@@ -639,10 +681,40 @@ impl ConfigDocument {
                 .unwrap_or(legacy_network);
             items.insert(name.to_owned(), enabled);
         }
+        // v2.9.3 splits the single temperature switch into three independent
+        // switches. Missing new keys inherit the legacy `temperature` master
+        // value (default true) so existing config files keep their look.
+        let legacy_temperature = items.get("temperature").copied().unwrap_or(true);
+        for name in ["cpuTemperature", "diskTemperature", "gpuTemperature"] {
+            let enabled = self
+                .value
+                .get("monitorItems")
+                .and_then(|value| value.get(name))
+                .and_then(Value::as_bool)
+                .unwrap_or(legacy_temperature);
+            items.insert(name.to_owned(), enabled);
+        }
         items
     }
     pub fn set_monitor_item(&mut self, name: &str, value: bool) {
         self.set_nested_bool("monitorItems", name, value);
+    }
+    /// Which physical GPU adapter the single top-bar GPU field follows (v2.9.4).
+    /// `gpuAdapter` is `auto` (default), `luid:0x<high>:0x<low>` or `index:<n>`;
+    /// missing or unknown values fall back to `auto`.
+    pub fn gpu_adapter(&self) -> String {
+        crate::monitor::aggregate::normalize_gpu_adapter(
+            self.value
+                .get("gpuAdapter")
+                .and_then(Value::as_str)
+                .unwrap_or("auto"),
+        )
+    }
+    pub fn set_gpu_adapter(&mut self, value: &str) {
+        let normalized = crate::monitor::aggregate::normalize_gpu_adapter(value);
+        if let Some(object) = self.value.as_object_mut() {
+            object.insert("gpuAdapter".into(), json!(normalized));
+        }
     }
     pub fn search_scope(&self) -> BTreeMap<String, bool> {
         self.bool_map("searchScope", &["partitions", "desktop", "startMenu"], true)
@@ -1285,8 +1357,8 @@ fn string_positions(map: &Map<String, Value>) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ConfigDocument, FenceDraft, SETTINGS_FONT_DEFAULT, SETTINGS_FONT_MAX, SETTINGS_FONT_MIN,
-        TOPBAR_FONT_DEFAULT, TOPBAR_FONT_MAX, TOPBAR_FONT_MIN,
+        resolved_dark_theme, ConfigDocument, FenceDraft, SETTINGS_FONT_DEFAULT, SETTINGS_FONT_MAX,
+        SETTINGS_FONT_MIN, THEME_MODE_DARK, TOPBAR_FONT_DEFAULT, TOPBAR_FONT_MAX, TOPBAR_FONT_MIN,
     };
     use serde_json::json;
     use std::collections::BTreeMap;
@@ -1714,6 +1786,74 @@ mod tests {
     }
 
     #[test]
+    fn temperature_switches_split_and_inherit_legacy_master() {
+        // Missing everything: all three temperature switches default on.
+        let fresh = ConfigDocument::from_value(json!({}));
+        let fresh_items = fresh.monitor_items();
+        assert!(fresh_items["cpuTemperature"]);
+        assert!(fresh_items["diskTemperature"]);
+        assert!(fresh_items["gpuTemperature"]);
+        // Legacy config with the single master off: all three inherit off.
+        let legacy_off =
+            ConfigDocument::from_value(json!({ "monitorItems": { "temperature": false } }));
+        let legacy_items = legacy_off.monitor_items();
+        assert!(!legacy_items["cpuTemperature"]);
+        assert!(!legacy_items["diskTemperature"]);
+        assert!(!legacy_items["gpuTemperature"]);
+        // Legacy master on (or absent) keeps missing new keys on.
+        let legacy_on =
+            ConfigDocument::from_value(json!({ "monitorItems": { "temperature": true } }));
+        assert!(legacy_on.monitor_items()["cpuTemperature"]);
+        // New per-metric keys override the legacy master independently.
+        let mut split =
+            ConfigDocument::from_value(json!({ "monitorItems": { "temperature": true } }));
+        split.set_monitor_item("cpuTemperature", false);
+        split.set_monitor_item("gpuTemperature", true);
+        let items = split.monitor_items();
+        assert!(!items["cpuTemperature"]);
+        assert!(items["diskTemperature"]);
+        assert!(items["gpuTemperature"]);
+        assert_eq!(
+            split.as_value()["monitorItems"]["cpuTemperature"],
+            json!(false)
+        );
+    }
+
+    #[test]
+    fn theme_mode_defaults_normalises_and_persists() {
+        let mut document = ConfigDocument::from_value(json!({ "futureOption": 7 }));
+        assert_eq!(document.theme_mode(), THEME_MODE_DARK);
+        assert!(resolved_dark_theme(&document.theme_mode(), false));
+        document.set_theme_mode("light");
+        assert_eq!(document.theme_mode(), "light");
+        assert!(!resolved_dark_theme(&document.theme_mode(), true));
+        document.set_theme_mode("system");
+        assert_eq!(document.theme_mode(), "system");
+        assert!(resolved_dark_theme(&document.theme_mode(), true));
+        assert!(!resolved_dark_theme(&document.theme_mode(), false));
+        document.set_theme_mode("neon-unknown");
+        assert_eq!(document.theme_mode(), THEME_MODE_DARK);
+        assert_eq!(document.as_value()["themeMode"], json!("dark"));
+        let hand_edited = ConfigDocument::from_value(json!({ "themeMode": 9 }));
+        assert_eq!(hand_edited.theme_mode(), THEME_MODE_DARK);
+        assert_eq!(document.as_value()["futureOption"], json!(7));
+    }
+
+    #[test]
+    fn theme_mode_survives_save_and_reload() {
+        let dir = temporary_config_dir("theme-mode");
+        let path = dir.join("config.json");
+        std::fs::write(&path, br#"{"futureOption":7}"#).unwrap();
+        let mut document = ConfigDocument::load_from_path(path.clone());
+        document.set_theme_mode("light");
+        document.save().unwrap();
+        let reloaded = ConfigDocument::load_from_path(path);
+        assert_eq!(reloaded.theme_mode(), "light");
+        assert_eq!(reloaded.as_value()["futureOption"], json!(7));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn partition_fade_setting_defaults_on_and_persists_when_disabled() {
         let mut document = ConfigDocument::from_value(json!({ "futureOption": 42 }));
         assert!(document.partition_fade_enabled());
@@ -1763,6 +1903,25 @@ mod tests {
         assert!(document.import_from(&import).is_err());
         assert_eq!(std::fs::read(&current).unwrap(), original);
         assert!(!dir.join("config.json.bak1").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gpu_adapter_defaults_auto_and_persists_normalized_values() {
+        let fresh = ConfigDocument::from_value(json!({}));
+        assert_eq!(fresh.gpu_adapter(), "auto");
+        let unknown = ConfigDocument::from_value(json!({ "gpuAdapter": "nonsense" }));
+        assert_eq!(unknown.gpu_adapter(), "auto");
+        let dir = temporary_config_dir("gpu-adapter");
+        let path = dir.join("config.json");
+        std::fs::write(&path, br#"{"gpuAdapter":"luid:0x0:0xC1F2"}"#).unwrap();
+        let mut document = ConfigDocument::load_from_path(path.clone());
+        assert_eq!(document.gpu_adapter(), "luid:0x00000000:0x0000c1f2");
+        document.set_gpu_adapter("index:1");
+        document.save().unwrap();
+        let reloaded = ConfigDocument::load_from_path(path);
+        assert_eq!(reloaded.gpu_adapter(), "index:1");
+        assert_eq!(reloaded.as_value()["gpuAdapter"], json!("index:1"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

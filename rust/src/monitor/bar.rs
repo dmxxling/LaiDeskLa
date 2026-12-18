@@ -53,6 +53,10 @@ pub enum Slot {
     /// glyph changes with the value: `K`/`M`/`G`/`T`, `AM`/`PM`, or a unit that
     /// must reserve space even when the value is missing: `%`, `C`).
     Widest(&'static [&'static str]),
+    /// Fixed-width upload/download arrow slot. The caller draws the arrow with
+    /// thick GDI strokes and sizes the slot from [`topbar_arrow_slot`], so the
+    /// glyph is wider and bolder than a text arrow at every DPI/theme.
+    Arrow,
 }
 
 /// One drawable piece of a line. `run: None` reserves the slot's width without
@@ -111,6 +115,14 @@ impl Piece {
             slot: Slot::Widest(candidates),
         }
     }
+
+    /// Upload/download arrow in its fixed wide slot (drawn as thick GDI strokes).
+    pub fn arrow(text: impl Into<String>, tone: Tone) -> Self {
+        Self {
+            run: Some(Run::new(text, tone)),
+            slot: Slot::Arrow,
+        }
+    }
 }
 
 /// Wide pixel grid: width of one slot under the caller's `measure` function.
@@ -128,12 +140,26 @@ pub fn piece_width(piece: &Piece, measure: &dyn Fn(&str) -> i32) -> i32 {
             .map(|text| measure(text))
             .max()
             .unwrap_or(0),
+        // Both directions share the same fixed width (measured once on "↑").
+        Slot::Arrow => measure("↑"),
     }
 }
 
 /// Total pixel width of a piece list under `measure`.
 pub fn pieces_width(pieces: &[Piece], measure: &dyn Fn(&str) -> i32) -> i32 {
     pieces.iter().map(|piece| piece_width(piece, measure)).sum()
+}
+
+/// Start offset that horizontally centres a line of `total_width` inside the
+/// band `[left, right]` (all in the same unit, pixels or DIP). The line never
+/// starts left of `left`; when it is wider than the band it starts at `left`.
+///
+/// Used by the top-bar monitor readout: because every slot has a fixed width,
+/// `total_width` is constant for the chosen tier, so the centred start stays on
+/// the same pixel while only the digits change.
+pub fn centered_offset(left: i32, right: i32, total_width: i32) -> i32 {
+    let available = (right - left).max(0);
+    left + (available - total_width.max(0)).max(0) / 2
 }
 
 /// One metric of the line and the narrowest tier that still shows it.
@@ -197,6 +223,31 @@ pub fn fmt_rate_compact(value: f64) -> String {
     format!("{number}{unit}")
 }
 
+/// Network rate with a per-second suffix for the detailed-traffic popup
+/// (`1.2M/s`, `146K/s`).
+pub fn fmt_rate_detail(value: f64) -> String {
+    format!("{}/s", fmt_rate_compact(value.max(0.0)))
+}
+
+/// Cumulative byte count for the detailed-traffic popup (`0 B`, `12.3 KB`,
+/// `1.2 GB`), 1024-based like the rates.
+pub fn fmt_bytes(bytes: u64) -> String {
+    const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else if value < 9.95 {
+        format!("{value:.1} {}", UNITS[unit])
+    } else {
+        format!("{value:.0} {}", UNITS[unit])
+    }
+}
+
 /// Percentage number text (`0`–`100`) or `--` when unavailable.
 fn pct_number(value: Option<f64>) -> String {
     match value {
@@ -224,6 +275,17 @@ fn tone_for(percent: f64) -> Tone {
     }
 }
 
+/// Temperature at or above this value switches to the alert colour, matching
+/// how usage percentages use `Tone::Alert` above their threshold.
+const ALERT_TEMPERATURE_C: i32 = 85;
+
+fn temperature_tone(celsius: Option<i32>) -> Tone {
+    match celsius {
+        Some(value) if value >= ALERT_TEMPERATURE_C => Tone::Alert,
+        _ => Tone::Value,
+    }
+}
+
 /// Drive label from a mount point (`C:\` → `C:`).
 fn drive_label(mount: &str) -> String {
     match mount.chars().next() {
@@ -240,14 +302,18 @@ fn percent_pieces(value: Option<f64>, tone: Tone) -> Vec<Piece> {
 }
 
 /// Optional temperature sub-field with a reserved slot: a missing value leaves
-/// the same blank space so the fields after it never move.
+/// the same blank space so the fields after it never move. The number and its
+/// `C` unit use the value tone (alert when hot), like every other metric.
 fn temperature_pieces(value: Option<i32>) -> Vec<Piece> {
     match value {
-        Some(number) => vec![
-            Piece::label(" ", Tone::Muted),
-            Piece::number(temp_number(Some(number)), Tone::Muted),
-            Piece::unit("C", Tone::Muted, TEMPERATURE_GLYPHS),
-        ],
+        Some(number) => {
+            let tone = temperature_tone(Some(number));
+            vec![
+                Piece::label(" ", Tone::Muted),
+                Piece::number(temp_number(Some(number)), tone),
+                Piece::unit("C", tone, TEMPERATURE_GLYPHS),
+            ]
+        }
         None => vec![
             Piece::label(" ", Tone::Muted),
             Piece::blank_number(),
@@ -274,7 +340,7 @@ pub fn parts_with_network_directions(
         let mut net_pieces = Vec::new();
         let mut first_direction = true;
         if upload_enabled {
-            net_pieces.push(Piece::label("↑", Tone::Muted));
+            net_pieces.push(Piece::arrow("↑", Tone::Muted));
             match snapshot.net.as_ref() {
                 Some(net) => {
                     let (number, unit) = fmt_rate_parts(net.tx_bps);
@@ -292,7 +358,7 @@ pub fn parts_with_network_directions(
             if !first_direction {
                 net_pieces.push(Piece::label(" ", Tone::Muted));
             }
-            net_pieces.push(Piece::label("↓", Tone::Muted));
+            net_pieces.push(Piece::arrow("↓", Tone::Muted));
             match snapshot.net.as_ref() {
                 Some(net) => {
                     let (number, unit) = fmt_rate_parts(net.rx_bps);
@@ -319,12 +385,13 @@ pub fn parts_with_network_directions(
         pieces: cpu_pieces,
     });
 
+    let cpu_temp_tone = temperature_tone(snapshot.cpu_temp_c);
     parts.push(Part {
         tier: TIER_MEDIUM,
         pieces: vec![
             Piece::label("CPU温度 ", Tone::Muted),
-            Piece::number(temp_number(snapshot.cpu_temp_c), Tone::Muted),
-            Piece::unit("C", Tone::Muted, TEMPERATURE_GLYPHS),
+            Piece::number(temp_number(snapshot.cpu_temp_c), cpu_temp_tone),
+            Piece::unit("C", cpu_temp_tone, TEMPERATURE_GLYPHS),
         ],
     });
 
@@ -381,6 +448,66 @@ fn flatten(parts: &[Part], level: u8) -> Vec<Piece> {
     pieces
 }
 
+/// Apply the user's monitor switches to the built parts. The temperature
+/// switches are independent per device (v2.9.3): disabling GPU or disk
+/// temperature trims only the trailing temperature sub-field (space + number +
+/// unit) while the usage percentage stays; CPU temperature is its own part.
+pub fn apply_item_switches(
+    parts: Vec<Part>,
+    items: &std::collections::BTreeMap<String, bool>,
+) -> Vec<Part> {
+    let enabled = |key: &str| items.get(key).copied().unwrap_or(true);
+    let mut kept = Vec::new();
+    for mut part in parts {
+        let metric = part
+            .pieces
+            .first()
+            .and_then(|piece| piece.run.as_ref())
+            .map(|run| run.text.as_str())
+            .unwrap_or("");
+        if metric == "↑" || metric == "↓" {
+            if enabled("network") {
+                kept.push(part);
+            }
+            continue;
+        }
+        if metric.starts_with("CPU温度") {
+            if enabled("cpuTemperature") {
+                kept.push(part);
+            }
+            continue;
+        }
+        if metric.starts_with("CPU") {
+            if enabled("cpu") {
+                kept.push(part);
+            }
+            continue;
+        }
+        if metric.starts_with("MEM") {
+            if enabled("memory") {
+                kept.push(part);
+            }
+            continue;
+        }
+        let (usage_key, temperature_key) = if metric.starts_with("GPU") {
+            ("gpu", "gpuTemperature")
+        } else {
+            ("disk", "diskTemperature")
+        };
+        if !enabled(usage_key) {
+            continue;
+        }
+        if !enabled(temperature_key) && part.pieces.len() >= 4 {
+            let keep = part.pieces.len() - 3;
+            part.pieces.truncate(keep);
+        }
+        if !part.pieces.is_empty() {
+            kept.push(part);
+        }
+    }
+    kept
+}
+
 /// Pick the widest tier that fits `available_px`, measured by `measure`. Returns an
 /// empty vector when even network + CPU + memory does not fit (the bar then shows
 /// nothing rather than an ellipsised fragment). Because numeric slots are fixed
@@ -417,7 +544,7 @@ pub fn line_text(pieces: &[Piece]) -> String {
 /// bar/title/clock 13, version/hint 12, monitor 14, arrows 18.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TopbarFonts {
-    /// Title, partition buttons, shortcut-review button, clock, search box.
+    /// Title, partition buttons, clock, search box.
     pub bar: i32,
     /// Version label and search-box hint.
     pub small: i32,
@@ -438,12 +565,12 @@ pub fn topbar_fonts(base: i32) -> TopbarFonts {
     }
 }
 
-/// Width (DIP) of the shortcut-review button at the given bar font size.
-/// 6 CJK glyphs plus the 9 DIP left padding fit at every size; at the default
-/// 13 DIP the width stays 92 DIP (unchanged from v2.9.1).
-pub fn topbar_review_width(base: i32) -> i32 {
-    let base = base.clamp(TOPBAR_FONT_MIN, TOPBAR_FONT_MAX);
-    (92 * base + 6) / 13
+/// Width (DIP) of the fixed upload/download arrow slot at the given arrow font
+/// size. Wider than a text arrow glyph: 16 DIP at the default 18 DIP arrow font
+/// and 18 DIP at the largest 20 DIP arrow font, so the thick GDI arrow never
+/// touches the neighbouring rate digits.
+pub fn topbar_arrow_slot(arrow_font: i32) -> i32 {
+    (arrow_font.clamp(12, 24) - 2).max(12)
 }
 
 /// Width (DIP) of the clock/date slot at the given bar font size. In 24-hour
@@ -563,6 +690,7 @@ mod tests {
                 counted: 1,
                 filtered: 6,
                 fallback: false,
+                ..Default::default()
             }),
             disks: vec![Volume {
                 mount: "C:\\".to_owned(),
@@ -700,6 +828,65 @@ mod tests {
     }
 
     #[test]
+    fn monitor_tones_keep_labels_and_arrows_muted_and_values_bright() {
+        let mut snapshot = full_snapshot();
+        snapshot.cpu_temp_c = Some(54);
+        let pieces = flatten(&parts(&snapshot), TIER_FULL);
+        // Network arrows are labels, so they share the muted label tone; the
+        // rates stay in the bright value tone.
+        for (arrow, number, unit) in [("↑", "1.2", "M"), ("↓", "8.0", "M")] {
+            let index = pieces
+                .iter()
+                .position(|piece| piece.run.as_ref().is_some_and(|run| run.text == arrow))
+                .unwrap_or_else(|| panic!("missing arrow {arrow}"));
+            assert_eq!(pieces[index].run.as_ref().unwrap().tone, Tone::Muted);
+            let number_run = pieces[index + 1].run.as_ref().unwrap();
+            assert_eq!(number_run.text, number);
+            assert_eq!(number_run.tone, Tone::Value);
+            let unit_run = pieces[index + 2].run.as_ref().unwrap();
+            assert_eq!(unit_run.text, unit);
+            assert_eq!(unit_run.tone, Tone::Value);
+        }
+        // Every temperature number and its C unit use the value tone, not the
+        // muted label tone: CPU 54C, disk 45C, GPU 56C in the fixture.
+        for number in ["54", "45", "56"] {
+            let index = pieces
+                .iter()
+                .position(|piece| piece.run.as_ref().is_some_and(|run| run.text == number))
+                .unwrap_or_else(|| panic!("missing temperature {number}"));
+            let unit = pieces[index + 1].run.as_ref().expect("unit follows number");
+            assert_eq!(unit.text, "C");
+            assert_eq!(pieces[index].run.as_ref().unwrap().tone, Tone::Value);
+            assert_eq!(unit.tone, Tone::Value);
+        }
+        // Hot temperatures switch to the alert tone with their unit.
+        let mut hot = full_snapshot();
+        hot.cpu_temp_c = Some(85);
+        hot.disks[0].temp_c = Some(90);
+        hot.gpu.temp_c = Some(95);
+        let pieces = flatten(&parts(&hot), TIER_FULL);
+        let alert: Vec<&str> = pieces
+            .iter()
+            .filter_map(|piece| piece.run.as_ref())
+            .filter(|run| run.tone == Tone::Alert)
+            .map(|run| run.text.as_str())
+            .collect();
+        assert_eq!(alert, vec!["85", "C", "90", "C", "95", "C"]);
+        // A missing temperature keeps the bright tone for its placeholder.
+        let mut missing = full_snapshot();
+        missing.cpu_temp_c = None;
+        let pieces = flatten(&parts(&missing), TIER_FULL);
+        let cpu_temp = pieces
+            .iter()
+            .filter_map(|piece| piece.run.as_ref())
+            .skip_while(|run| run.text != "CPU温度 ")
+            .nth(1)
+            .expect("CPU temperature placeholder");
+        assert_eq!(cpu_temp.text, "--");
+        assert_eq!(cpu_temp.tone, Tone::Value);
+    }
+
+    #[test]
     fn compact_rates_use_k_minimum_and_at_most_three_numeric_characters() {
         assert_eq!(fmt_rate_compact(2_284.0), "2.2K");
         assert_eq!(fmt_rate_compact(13_619.2), "13K");
@@ -774,7 +961,7 @@ mod tests {
                     Slot::Digits2 | Slot::Digits3 => {
                         assert!(left.text != right.text, "expected changing value");
                     }
-                    Slot::Natural => {
+                    Slot::Natural | Slot::Arrow => {
                         assert_eq!(left.text, right.text, "label moved or changed");
                         assert_eq!(left.tone, right.tone);
                     }
@@ -897,21 +1084,129 @@ mod tests {
 
     #[test]
     fn topbar_geometry_widths_grow_with_the_font() {
-        assert_eq!(topbar_review_width(13), 92);
         assert_eq!(topbar_clock_width(13, false), 138);
         assert_eq!(topbar_clock_width(13, true), 150);
         assert_eq!(topbar_version_slot(13), 48);
-        // 6 CJK characters plus 9 DIP left padding fit the review button at 16.
-        assert!(topbar_review_width(16) >= 9 + 6 * 16);
         let mut previous = 0;
         for base in TOPBAR_FONT_MIN..=TOPBAR_FONT_MAX {
-            assert!(topbar_review_width(base) > previous);
-            assert!(topbar_clock_width(base, false) > topbar_review_width(base));
+            assert!(topbar_clock_width(base, false) > previous);
             assert!(topbar_clock_width(base, true) > topbar_clock_width(base, false));
-            previous = topbar_review_width(base);
+            previous = topbar_clock_width(base, false);
         }
-        assert_eq!(topbar_review_width(99), topbar_review_width(16));
         assert_eq!(topbar_clock_width(99, true), topbar_clock_width(16, true));
+    }
+
+    #[test]
+    fn network_arrows_use_a_wide_fixed_slot() {
+        let pieces = flatten(&parts(&full_snapshot()), TIER_NARROW);
+        let arrows: Vec<Piece> = pieces
+            .iter()
+            .filter(|piece| piece.slot == Slot::Arrow)
+            .cloned()
+            .collect();
+        assert_eq!(arrows.len(), 2);
+        assert_eq!(arrows[0].run.as_ref().unwrap().text, "↑");
+        assert_eq!(arrows[1].run.as_ref().unwrap().text, "↓");
+        assert_eq!(
+            widths(&arrows),
+            vec![measure("↑"), measure("↑")],
+            "both arrows reserve the same fixed width"
+        );
+        // The GDI slot is wider than the default arrow font is tall and grows
+        // with the configured top-bar size (100% and 150% both scale from DIP).
+        assert_eq!(topbar_arrow_slot(18), 16);
+        assert_eq!(topbar_arrow_slot(20), 18);
+        assert!(topbar_arrow_slot(20) > topbar_arrow_slot(18));
+        // Changing the rate values never moves the arrows or following fields.
+        let mut low = full_snapshot();
+        low.net.as_mut().unwrap().tx_bps = 0.0;
+        low.net.as_mut().unwrap().rx_bps = 0.0;
+        assert_eq!(widths(&flatten(&parts(&low), TIER_NARROW)), widths(&pieces));
+    }
+
+    #[test]
+    fn temperature_switches_are_independent_per_device() {
+        use std::collections::BTreeMap;
+        let all_on: BTreeMap<String, bool> = [
+            "network",
+            "cpu",
+            "memory",
+            "disk",
+            "gpu",
+            "cpuTemperature",
+            "diskTemperature",
+            "gpuTemperature",
+        ]
+        .into_iter()
+        .map(|key| (key.to_owned(), true))
+        .collect();
+        let mut snapshot = full_snapshot();
+        snapshot.cpu_temp_c = Some(54);
+        let full = line_text(&fit(
+            &apply_item_switches(parts(&snapshot), &all_on),
+            1000,
+            &measure,
+        ));
+        assert!(full.contains("CPU温度 54C"), "{full}");
+        assert!(full.contains("C:63% 45C"), "{full}");
+        assert!(full.contains("GPU 23% 56C"), "{full}");
+
+        let mut no_cpu_temp = all_on.clone();
+        no_cpu_temp.insert("cpuTemperature".into(), false);
+        let line = line_text(&fit(
+            &apply_item_switches(parts(&snapshot), &no_cpu_temp),
+            1000,
+            &measure,
+        ));
+        assert!(!line.contains("CPU温度"), "{line}");
+        assert!(line.contains("CPU 12%"), "CPU usage stays: {line}");
+        assert!(
+            line.contains("GPU 23% 56C"),
+            "other temperatures stay: {line}"
+        );
+        assert!(line.contains("C:63% 45C"), "disk temperature stays: {line}");
+
+        let mut no_disk_temp = all_on.clone();
+        no_disk_temp.insert("diskTemperature".into(), false);
+        let line = line_text(&fit(
+            &apply_item_switches(parts(&snapshot), &no_disk_temp),
+            1000,
+            &measure,
+        ));
+        assert!(line.contains("C:63%"), "disk usage stays: {line}");
+        assert!(!line.contains("45C"), "disk temperature hidden: {line}");
+        assert!(
+            line.contains("GPU 23% 56C"),
+            "GPU temperature stays: {line}"
+        );
+
+        let mut no_gpu_temp = all_on.clone();
+        no_gpu_temp.insert("gpuTemperature".into(), false);
+        let line = line_text(&fit(
+            &apply_item_switches(parts(&snapshot), &no_gpu_temp),
+            1000,
+            &measure,
+        ));
+        assert!(line.contains("GPU 23%"), "GPU usage stays: {line}");
+        assert!(!line.contains("56C"), "GPU temperature hidden: {line}");
+        assert!(line.contains("C:63% 45C"), "disk temperature stays: {line}");
+        assert!(
+            line.contains("CPU温度 54C"),
+            "CPU temperature stays: {line}"
+        );
+
+        let mut usage_only = all_on.clone();
+        usage_only.insert("cpu".into(), false);
+        let line = line_text(&fit(
+            &apply_item_switches(parts(&snapshot), &usage_only),
+            1000,
+            &measure,
+        ));
+        assert!(!line.contains("CPU 12%"), "{line}");
+        assert!(
+            line.contains("CPU温度 54C"),
+            "CPU temperature switch is independent of usage: {line}"
+        );
     }
 
     #[test]
@@ -962,6 +1257,7 @@ mod tests {
                     }
                 }
                 Slot::Digits3 => unreachable!("clock has no three-digit slot"),
+                Slot::Arrow => unreachable!("clock has no arrow slot"),
             }
         }
         assert_eq!(line_text(&morning), "1月9日 周一 08:05 AM");
@@ -971,6 +1267,44 @@ mod tests {
             if piece.slot == Slot::Digits2 {
                 assert_eq!(piece_width(piece, &measure), measure("88"));
             }
+        }
+    }
+
+    #[test]
+    fn centered_offset_centres_a_fixed_width_line_in_the_band() {
+        // Exact centring when the leftover space is even.
+        assert_eq!(centered_offset(335, 1535, 600), 635);
+        assert_eq!(centered_offset(335, 1535, 600) - 335, 1535 - (635 + 600));
+        // Odd leftover space: half a pixel rounds down, never past the band.
+        assert_eq!(centered_offset(335, 1534, 600), 634);
+        // The two gaps differ by at most one pixel.
+        let start = centered_offset(335, 1534, 600);
+        assert!((start - 335 - (1534 - start - 600)).abs() <= 1);
+        // A line as wide as the band starts at the band's left edge.
+        assert_eq!(centered_offset(335, 1535, 1200), 335);
+        // A line wider than the band or a collapsed band never starts left of it.
+        assert_eq!(centered_offset(335, 1535, 1500), 335);
+        assert_eq!(centered_offset(500, 400, 100), 500);
+        // The centred origin is constant across value changes because the fixed
+        // slots keep the tier's total width unchanged.
+        let mut low = full_snapshot();
+        low.net.as_mut().unwrap().tx_bps = 0.0;
+        low.net.as_mut().unwrap().rx_bps = 0.0;
+        low.cpu_percent = Some(3.0);
+        let full = full_snapshot();
+        for snap in [&full, &low] {
+            let pieces = fit(&parts(snap), 1000, &measure);
+            let total = pieces_width(&pieces, &measure);
+            assert_eq!(
+                centered_offset(335, 1535, total),
+                centered_offset(
+                    335,
+                    1535,
+                    pieces_width(&fit(&parts(&full), 1000, &measure), &measure)
+                )
+            );
+            assert!(centered_offset(335, 1535, total) >= 335);
+            assert!(centered_offset(335, 1535, total) + total <= 1535);
         }
     }
 
@@ -1023,5 +1357,18 @@ mod tests {
             },
         ));
         assert_eq!(date_only, "12月18日 00:00");
+    }
+
+    #[test]
+    fn detailed_traffic_formats_rates_and_cumulative_bytes() {
+        assert_eq!(fmt_rate_detail(1_240_000.0), "1.2M/s");
+        assert_eq!(fmt_rate_detail(0.0), "0.0K/s");
+        assert_eq!(fmt_rate_detail(-5.0), "0.0K/s");
+        assert_eq!(fmt_bytes(0), "0 B");
+        assert_eq!(fmt_bytes(999), "999 B");
+        assert_eq!(fmt_bytes(1024), "1.0 KB");
+        assert_eq!(fmt_bytes(12_288), "12 KB");
+        assert_eq!(fmt_bytes(1_288_490_188), "1.2 GB");
+        assert_eq!(fmt_bytes(1_099_511_627_776), "1.0 TB");
     }
 }
