@@ -9,6 +9,8 @@
 //! All coordinates are DIPs relative to the settings window's client area; the
 //! UI scales them with [`scale_dip`] for the actual DPI.
 
+use crate::config::{SETTINGS_FONT_DEFAULT, SETTINGS_FONT_MAX, SETTINGS_FONT_MIN};
+
 /// Window size as created by `show_settings` (DIP).
 pub const WINDOW_WIDTH: i32 = 900;
 pub const WINDOW_HEIGHT: i32 = 640;
@@ -132,15 +134,90 @@ const fn combo(id: usize, x: i32, y: i32, w: i32, list_h: i32) -> Slot {
 
 /// Page ids, mirroring `SETTINGS_PAGE_*` in `windows_ui.rs`.
 pub const PAGE_GENERAL: usize = 0;
-pub const PAGE_PARTITIONS: usize = 1;
-pub const PAGE_TOPBAR: usize = 2;
-pub const PAGE_SEARCH: usize = 3;
-pub const PAGE_BACKUP: usize = 4;
-pub const PAGE_ABOUT: usize = 5;
-pub const PAGE_COUNT: usize = 6;
+pub const PAGE_UI: usize = 1;
+pub const PAGE_PARTITIONS: usize = 2;
+pub const PAGE_TOPBAR: usize = 3;
+pub const PAGE_SEARCH: usize = 4;
+pub const PAGE_BACKUP: usize = 5;
+pub const PAGE_ABOUT: usize = 6;
+pub const PAGE_COUNT: usize = 7;
 
 /// Section-label ids, kept inside the UI's 2000..2200 rebuild range.
 pub const SECTION_BASE: usize = 2080;
+
+/// Control ids that are drawn as muted hint/description text rather than body
+/// text (they use the hint font size).
+pub const HINT_IDS: &[usize] = &[
+    2017, 2021, 2042, 2055, 2060, 2062, 2065, 2068, 2078, 2094, 2095,
+];
+
+/// Section labels are `SECTION_BASE`, `SECTION_BASE + 1`, `SECTION_BASE + 2`
+/// on every page (some pages use only the first one or two).
+pub fn is_section_id(id: usize) -> bool {
+    (SECTION_BASE..=SECTION_BASE + 2).contains(&id)
+}
+
+/// Settings-page font sizes derived from the configurable body size (DIP).
+///
+/// At the default 13 DIP these reproduce the v2.9.1 design exactly
+/// (title 20, subtitle/section/hint 12, body 13). All values are kept inside
+/// the existing slot heights (title 30, subtitle 22, section 22, hint 22,
+/// body labels 22, controls 30–32) even at the 16 DIP maximum.
+pub fn settings_title_dip(body: i32) -> i32 {
+    (body.clamp(SETTINGS_FONT_MIN, SETTINGS_FONT_MAX) + 7).min(22)
+}
+pub fn settings_subtitle_dip(body: i32) -> i32 {
+    (body.clamp(SETTINGS_FONT_MIN, SETTINGS_FONT_MAX) - 1).max(10)
+}
+pub fn settings_section_dip(body: i32) -> i32 {
+    (body.clamp(SETTINGS_FONT_MIN, SETTINGS_FONT_MAX) - 1).max(11)
+}
+pub fn settings_hint_dip(body: i32) -> i32 {
+    (body.clamp(SETTINGS_FONT_MIN, SETTINGS_FONT_MAX) - 1).max(11)
+}
+
+/// Font size (DIP) of a settings control id at the given body size.
+pub fn font_size_for(id: usize, body: i32) -> i32 {
+    if id == 2000 {
+        settings_title_dip(body)
+    } else if id == 2001 {
+        settings_subtitle_dip(body)
+    } else if is_section_id(id) {
+        settings_section_dip(body)
+    } else if HINT_IDS.contains(&id) {
+        settings_hint_dip(body)
+    } else {
+        body.clamp(SETTINGS_FONT_MIN, SETTINGS_FONT_MAX)
+    }
+}
+
+/// Conservative line height of a DIP font size, matching Segoe UI's
+/// ~1.33 line spacing used by GDI; a slot shorter than this clips text.
+pub fn line_height_dip(font_dip: i32) -> i32 {
+    // ceil(font * 4 / 3); e.g. 16 -> 22, 13 -> 18.
+    (font_dip * 4 + 2) / 3
+}
+
+/// True when the settings font size is one of the offered presets.
+pub fn valid_settings_font(body: i32) -> bool {
+    (SETTINGS_FONT_MIN..=SETTINGS_FONT_MAX).contains(&body)
+}
+
+/// Default settings body font size re-exported for the UI.
+pub const SETTINGS_BODY_DEFAULT: i32 = SETTINGS_FONT_DEFAULT;
+
+const UI: &[Slot] = &[
+    label(2000, CONTENT_LEFT, TITLE_Y, 320, 30),
+    label(2001, CONTENT_LEFT, SUBTITLE_Y, CONTENT_WIDTH, 22),
+    label(2080, CONTENT_LEFT, 96, 220, 22),
+    label(2090, CONTENT_LEFT, 124, 300, 30),
+    combo(2091, 548, 124, 160, 250),
+    label(2094, CONTENT_LEFT, 162, CONTENT_WIDTH, 22),
+    label(2081, CONTENT_LEFT, 208, 220, 22),
+    label(2092, CONTENT_LEFT, 236, 300, 30),
+    combo(2093, 548, 236, 160, 190),
+    label(2095, CONTENT_LEFT, 274, CONTENT_WIDTH, 22),
+];
 
 const GENERAL: &[Slot] = &[
     label(2000, CONTENT_LEFT, TITLE_Y, 320, 30),
@@ -251,7 +328,7 @@ const ABOUT: &[Slot] = &[
     label(2078, CONTENT_LEFT, 246, CONTENT_WIDTH, 44),
 ];
 
-const PAGES: [&[Slot]; PAGE_COUNT] = [GENERAL, PARTITIONS, TOPBAR, SEARCH, BACKUP, ABOUT];
+const PAGES: [&[Slot]; PAGE_COUNT] = [GENERAL, UI, PARTITIONS, TOPBAR, SEARCH, BACKUP, ABOUT];
 
 /// Ordered controls of one settings page.
 pub fn page_slots(page: usize) -> &'static [Slot] {
@@ -263,7 +340,7 @@ pub fn slot(page: usize, id: usize) -> Option<&'static Slot> {
     page_slots(page).iter().find(|candidate| candidate.id == id)
 }
 
-/// Left-navigation button rectangle for page index 0..5.
+/// Left-navigation button rectangle for page index 0..PAGE_COUNT.
 pub fn nav_button_rect(page: usize) -> (i32, i32, i32, i32) {
     (
         NAV_BUTTON_X,
@@ -379,6 +456,19 @@ mod tests {
                     (2006, Check),
                     (2007, Label),
                     (2008, Edit),
+                ],
+            ),
+            (
+                PAGE_UI,
+                vec![
+                    (SECTION_BASE, Label),
+                    (2090, Label),
+                    (2091, Combo),
+                    (2094, Label),
+                    (SECTION_BASE + 1, Label),
+                    (2092, Label),
+                    (2093, Combo),
+                    (2095, Label),
                 ],
             ),
             (
@@ -502,11 +592,83 @@ mod tests {
 
     #[test]
     fn navigation_buttons_fit_the_sidebar() {
-        for page in 0..PAGE_COUNT {
-            let (x, y, w, h) = nav_button_rect(page);
-            assert!(x >= 0 && x + w <= NAV_WIDTH);
-            assert!(y >= NAV_BUTTON_Y && y + h <= CONTENT_BOTTOM_LIMIT);
+        for dpi in TEST_DPIS {
+            for page in 0..PAGE_COUNT {
+                let (x, y, w, h) = nav_button_rect(page);
+                assert!(x >= 0 && x + w <= NAV_WIDTH);
+                assert!(y >= NAV_BUTTON_Y && y + h <= CONTENT_BOTTOM_LIMIT);
+                let top = scale_dip(y, dpi);
+                let bottom = scale_dip(y + h, dpi);
+                let right = scale_dip(x + w, dpi);
+                assert!(right <= scale_dip(NAV_WIDTH, dpi));
+                assert!(bottom <= scale_dip(CONTENT_BOTTOM_LIMIT, dpi));
+                if page > 0 {
+                    let (_px, py, _pw, ph) = nav_button_rect(page - 1);
+                    assert!(
+                        top >= scale_dip(py + ph, dpi),
+                        "dpi {dpi}: nav buttons {} and {} overlap",
+                        page - 1,
+                        page
+                    );
+                }
+            }
         }
+    }
+
+    #[test]
+    fn seven_pages_include_the_ui_page_in_second_position() {
+        assert_eq!(PAGE_COUNT, 7);
+        assert_eq!(PAGE_UI, 1);
+        assert_eq!(PAGE_PARTITIONS, 2);
+        assert_eq!(PAGE_TOPBAR, 3);
+        assert_eq!(PAGE_SEARCH, 4);
+        assert_eq!(PAGE_BACKUP, 5);
+        assert_eq!(PAGE_ABOUT, 6);
+        // The UI page offers both font selectors as combos next to labels.
+        assert_eq!(slot(PAGE_UI, 2091).unwrap().kind, SlotKind::Combo);
+        assert_eq!(slot(PAGE_UI, 2093).unwrap().kind, SlotKind::Combo);
+        assert_eq!(slot(PAGE_UI, 2090).unwrap().kind, SlotKind::Label);
+        assert_eq!(slot(PAGE_UI, 2092).unwrap().kind, SlotKind::Label);
+    }
+
+    #[test]
+    fn max_settings_font_fits_every_slot_height_at_every_dpi() {
+        for dpi in TEST_DPIS {
+            for page in 0..PAGE_COUNT {
+                for slot in page_slots(page) {
+                    let font = font_size_for(slot.id, SETTINGS_FONT_MAX);
+                    let needed = scale_dip(line_height_dip(font), dpi);
+                    let available = scale_dip(slot.h, dpi);
+                    assert!(
+                        needed <= available,
+                        "dpi {dpi} page {page} slot {} font {font} needs {needed}px but slot is {available}px",
+                        slot.id
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn font_helpers_reproduce_defaults_and_stay_in_preset_range() {
+        assert_eq!(settings_title_dip(13), 20);
+        assert_eq!(settings_subtitle_dip(13), 12);
+        assert_eq!(settings_section_dip(13), 12);
+        assert_eq!(settings_hint_dip(13), 12);
+        assert_eq!(font_size_for(2000, 13), 20);
+        assert_eq!(font_size_for(2001, 13), 12);
+        assert_eq!(font_size_for(SECTION_BASE, 13), 12);
+        assert_eq!(font_size_for(2078, 13), 12);
+        assert_eq!(font_size_for(2002, 13), 13);
+        assert_eq!(font_size_for(2090, 16), 16);
+        assert_eq!(font_size_for(2094, 16), 15);
+        for body in SETTINGS_FONT_MIN..=SETTINGS_FONT_MAX {
+            assert!(valid_settings_font(body));
+            assert_eq!(font_size_for(2000, body), settings_title_dip(body));
+            assert!(font_size_for(2002, body) == body);
+        }
+        assert!(!valid_settings_font(SETTINGS_FONT_MIN - 1));
+        assert!(!valid_settings_font(SETTINGS_FONT_MAX + 1));
     }
 
     #[test]

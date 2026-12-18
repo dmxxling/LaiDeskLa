@@ -55,6 +55,18 @@ pub struct FenceDraft<'a> {
 
 const DEFAULT_BACKUP_COUNT: usize = 5;
 
+/// Status-bar font size bounds (DIP). The bar is 28 DIP tall, so 16 DIP is the
+/// largest size that still leaves room for the 1 DIP border and the 21 DIP
+/// arrow glyphs; 10 DIP is the smallest readable size.
+pub const TOPBAR_FONT_MIN: i32 = 10;
+pub const TOPBAR_FONT_MAX: i32 = 16;
+pub const TOPBAR_FONT_DEFAULT: i32 = 13;
+/// Settings-page body/control font size bounds (DIP). 13 DIP is the default
+/// inherited from v2.9.1 (`SETTINGS_BODY_DIP`).
+pub const SETTINGS_FONT_MIN: i32 = 12;
+pub const SETTINGS_FONT_MAX: i32 = 16;
+pub const SETTINGS_FONT_DEFAULT: i32 = 13;
+
 fn backup_path_for(path: &Path, index: usize) -> PathBuf {
     let file_name = path.file_name().unwrap_or_default().to_string_lossy();
     path.with_file_name(format!("{file_name}.bak{index}"))
@@ -526,6 +538,36 @@ impl ConfigDocument {
     }
     pub fn set_show_version(&mut self, value: bool) {
         self.set_bool_setting("showVersion", value);
+    }
+    /// Top-bar text size in DIP. Missing keys fall back to 13 DIP (the v2.9.1
+    /// design); out-of-range values stored by hand or by an older build are
+    /// clamped so the 28 DIP bar can never be overrun.
+    pub fn topbar_font_size(&self) -> i32 {
+        self.value
+            .get("topbarFontSize")
+            .and_then(Value::as_i64)
+            .map(|value| (value as i32).clamp(TOPBAR_FONT_MIN, TOPBAR_FONT_MAX))
+            .unwrap_or(TOPBAR_FONT_DEFAULT)
+    }
+    pub fn set_topbar_font_size(&mut self, value: i32) {
+        let clamped = value.clamp(TOPBAR_FONT_MIN, TOPBAR_FONT_MAX);
+        if let Some(object) = self.value.as_object_mut() {
+            object.insert("topbarFontSize".into(), json!(clamped));
+        }
+    }
+    /// Settings-page body/control text size in DIP (12–16, default 13).
+    pub fn settings_font_size(&self) -> i32 {
+        self.value
+            .get("settingsFontSize")
+            .and_then(Value::as_i64)
+            .map(|value| (value as i32).clamp(SETTINGS_FONT_MIN, SETTINGS_FONT_MAX))
+            .unwrap_or(SETTINGS_FONT_DEFAULT)
+    }
+    pub fn set_settings_font_size(&mut self, value: i32) {
+        let clamped = value.clamp(SETTINGS_FONT_MIN, SETTINGS_FONT_MAX);
+        if let Some(object) = self.value.as_object_mut() {
+            object.insert("settingsFontSize".into(), json!(clamped));
+        }
     }
     pub fn set_monitor_interval_ms(&mut self, value: u64) {
         self.set_u64_setting("monitorIntervalMs", value.clamp(250, 10_000));
@@ -1242,7 +1284,10 @@ fn string_positions(map: &Map<String, Value>) -> BTreeMap<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConfigDocument, FenceDraft};
+    use super::{
+        ConfigDocument, FenceDraft, SETTINGS_FONT_DEFAULT, SETTINGS_FONT_MAX, SETTINGS_FONT_MIN,
+        TOPBAR_FONT_DEFAULT, TOPBAR_FONT_MAX, TOPBAR_FONT_MIN,
+    };
     use serde_json::json;
     use std::collections::BTreeMap;
 
@@ -1543,6 +1588,49 @@ mod tests {
         document.save().unwrap();
         let reloaded = ConfigDocument::load_from_path(path);
         assert!(reloaded.watchdog_enabled());
+        assert_eq!(reloaded.as_value()["futureOption"], json!(7));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ui_font_sizes_default_clamp_and_persist() {
+        let mut document = ConfigDocument::from_value(json!({ "futureOption": 7 }));
+        assert_eq!(document.topbar_font_size(), TOPBAR_FONT_DEFAULT);
+        assert_eq!(document.settings_font_size(), SETTINGS_FONT_DEFAULT);
+        document.set_topbar_font_size(99);
+        assert_eq!(document.topbar_font_size(), TOPBAR_FONT_MAX);
+        document.set_topbar_font_size(-3);
+        assert_eq!(document.topbar_font_size(), TOPBAR_FONT_MIN);
+        document.set_settings_font_size(99);
+        assert_eq!(document.settings_font_size(), SETTINGS_FONT_MAX);
+        document.set_settings_font_size(1);
+        assert_eq!(document.settings_font_size(), SETTINGS_FONT_MIN);
+        document.set_topbar_font_size(11);
+        document.set_settings_font_size(15);
+        assert_eq!(document.as_value()["topbarFontSize"], json!(11));
+        assert_eq!(document.as_value()["settingsFontSize"], json!(15));
+        assert_eq!(document.as_value()["futureOption"], json!(7));
+        // Legacy / hand-edited out-of-range values are clamped on read.
+        let legacy = ConfigDocument::from_value(json!({
+            "topbarFontSize": 3,
+            "settingsFontSize": 40
+        }));
+        assert_eq!(legacy.topbar_font_size(), TOPBAR_FONT_MIN);
+        assert_eq!(legacy.settings_font_size(), SETTINGS_FONT_MAX);
+    }
+
+    #[test]
+    fn ui_font_sizes_survive_save_and_reload() {
+        let dir = temporary_config_dir("ui-fonts");
+        let path = dir.join("config.json");
+        std::fs::write(&path, br#"{"futureOption":7}"#).unwrap();
+        let mut document = ConfigDocument::load_from_path(path.clone());
+        document.set_topbar_font_size(16);
+        document.set_settings_font_size(12);
+        document.save().unwrap();
+        let reloaded = ConfigDocument::load_from_path(path);
+        assert_eq!(reloaded.topbar_font_size(), 16);
+        assert_eq!(reloaded.settings_font_size(), 12);
         assert_eq!(reloaded.as_value()["futureOption"], json!(7));
         std::fs::remove_dir_all(dir).unwrap();
     }

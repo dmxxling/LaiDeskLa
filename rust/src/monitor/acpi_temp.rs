@@ -8,6 +8,31 @@
 //!
 //! The query is isolated from the UI and monitor sampler, runs at most every 30 seconds,
 //! and is killed after three seconds. Dropping the probe signals the worker and joins it.
+//!
+//! The PowerShell child is started with `CREATE_NO_WINDOW` (`0x0800_0000`). Without
+//! it, this GUI process spawning a console-subsystem child made Windows flash a black
+//! console window every 30 seconds (reported 2026-12-18 as "一直跳终端"). Consecutive
+//! failures back off exponentially (30 s → 10 min) so a machine without ACPI thermal
+//! zones does not keep launching PowerShell forever.
+
+use std::time::Duration;
+
+/// Normal refresh cadence while readings succeed.
+const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+/// Longest wait after repeated failures (10 minutes).
+const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(600);
+
+/// Wait before the next ACPI probe: 30 s after a successful read, doubling after
+/// each consecutive failure up to 10 minutes.
+pub fn retry_delay(consecutive_failures: u32) -> Duration {
+    if consecutive_failures == 0 {
+        return REFRESH_INTERVAL;
+    }
+    let exponent = (consecutive_failures - 1).min(5);
+    REFRESH_INTERVAL
+        .saturating_mul(1u32 << exponent)
+        .min(MAX_RETRY_INTERVAL)
+}
 
 /// Convert WMI `CurrentTemperature` (tenths of Kelvin) to rounded Celsius.
 ///
@@ -20,14 +45,17 @@ pub fn celsius_from_tenths_kelvin(raw: i64) -> Option<i32> {
 
 #[cfg(windows)]
 mod windows {
-    use super::celsius_from_tenths_kelvin;
+    use super::{celsius_from_tenths_kelvin, retry_delay};
     use std::io::Read;
+    use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     use std::sync::{Arc, Condvar, Mutex};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
-    const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+    /// Windows `CREATE_NO_WINDOW`: the child gets a console without a window, so a
+    /// GUI process launching it never flashes a black console box.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
     const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
@@ -42,6 +70,7 @@ mod windows {
                 "-Command",
                 POWERSHELL_QUERY,
             ])
+            .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -88,21 +117,33 @@ mod windows {
             let latest_worker = Arc::clone(&latest);
             let stop = Arc::new((Mutex::new(false), Condvar::new()));
             let stop_worker = Arc::clone(&stop);
-            let worker = thread::spawn(move || loop {
-                let value = query_once();
-                if let Ok(mut current) = latest_worker.lock() {
-                    *current = value;
-                }
+            let worker = thread::spawn(move || {
+                let mut consecutive_failures = 0u32;
+                loop {
+                    let value = query_once();
+                    if value.is_some() {
+                        consecutive_failures = 0;
+                    } else {
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                    }
+                    if let Ok(mut current) = latest_worker.lock() {
+                        *current = value;
+                    }
 
-                let (flag, condvar) = &*stop_worker;
-                let Ok(stopping) = flag.lock() else {
-                    break;
-                };
-                let (stopping, _) = condvar
-                    .wait_timeout_while(stopping, REFRESH_INTERVAL, |stopping| !*stopping)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if *stopping {
-                    break;
+                    let (flag, condvar) = &*stop_worker;
+                    let Ok(stopping) = flag.lock() else {
+                        break;
+                    };
+                    let (stopping, _) = condvar
+                        .wait_timeout_while(
+                            stopping,
+                            retry_delay(consecutive_failures),
+                            |stopping| !*stopping,
+                        )
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if *stopping {
+                        break;
+                    }
                 }
             });
             Self {
@@ -140,7 +181,8 @@ pub use windows::Probe;
 
 #[cfg(test)]
 mod tests {
-    use super::celsius_from_tenths_kelvin;
+    use super::{celsius_from_tenths_kelvin, retry_delay};
+    use std::time::Duration;
 
     #[test]
     fn acpi_tenths_kelvin_converts_to_rounded_celsius() {
@@ -154,5 +196,17 @@ mod tests {
         assert_eq!(celsius_from_tenths_kelvin(0), None);
         assert_eq!(celsius_from_tenths_kelvin(2_000), None);
         assert_eq!(celsius_from_tenths_kelvin(5_000), None);
+    }
+
+    #[test]
+    fn failed_probes_back_off_and_stay_capped() {
+        assert_eq!(retry_delay(0), Duration::from_secs(30));
+        assert_eq!(retry_delay(1), Duration::from_secs(30));
+        assert_eq!(retry_delay(2), Duration::from_secs(60));
+        assert_eq!(retry_delay(3), Duration::from_secs(120));
+        assert_eq!(retry_delay(4), Duration::from_secs(240));
+        assert_eq!(retry_delay(5), Duration::from_secs(480));
+        assert_eq!(retry_delay(6), Duration::from_secs(600));
+        assert_eq!(retry_delay(50), Duration::from_secs(600));
     }
 }

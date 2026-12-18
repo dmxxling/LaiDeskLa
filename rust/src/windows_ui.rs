@@ -8,7 +8,7 @@ use crate::win32_system;
 use crate::VERSION_LABEL;
 use laideskla::config::{
     display_entry_name, list_workspace_entries, ConfigDocument, FenceDraft, FenceInfo,
-    WorkspaceEntry,
+    WorkspaceEntry, SETTINGS_FONT_MAX, SETTINGS_FONT_MIN, TOPBAR_FONT_MAX, TOPBAR_FONT_MIN,
 };
 use laideskla::file_ops;
 use laideskla::geometry::{GeometryGate, GeometryNotice, GeometrySnapshot};
@@ -22,11 +22,13 @@ use laideskla::recovery::{
     classify_taskbar_created, recovery_attempt_allowed, recovery_log_fields, RecoveryTrigger,
     TaskbarCreatedDisposition, MAX_RECOVERY_ATTEMPTS,
 };
+use laideskla::settings_layout;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::fs;
 use std::mem::zeroed;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -172,8 +174,8 @@ const FONT_SEMIBOLD: i32 = 600;
 const FONT_BOLD: i32 = 700;
 const FONT_BAR_DIP: i32 = 13;
 const FONT_SMALL_DIP: i32 = 12;
-const FONT_MONITOR_DIP: i32 = 14;
-const FONT_MONITOR_ARROW_DIP: i32 = 18;
+// Top-bar monitor/arrow sizes derive from `topbarFontSize` through
+// `monitor_bar::topbar_fonts` (14 DIP / 18 DIP at the default 13 DIP base).
 /// `(dpi, size DIP, weight, symbol face)` → cached `HFONT`.
 type FontKey = (u32, i32, i32, bool);
 static FONT_CACHE: OnceLock<Mutex<HashMap<FontKey, usize>>> = OnceLock::new();
@@ -248,38 +250,42 @@ const BAR_BTN_X: i32 = 95;
 const BAR_BTN_W: i32 = 76;
 const BAR_BTN_STEP: i32 = 78;
 const BAR_REVIEW_X: i32 = 357;
-const BAR_REVIEW_W: i32 = 92;
 const BAR_SEARCH_W: i32 = 210;
 // 82 DIP fit the bitmap font; real 13 DIP text + lock needs ~90.
 const BAR_WORK_W: i32 = 90;
-const BAR_CLOCK_W: i32 = 138;
-// Monitor line (scheme A): right-aligned in the middle column, ending 8 DIP before the
-// version slot (which starts 48 DIP left of the search box) and starting 8 DIP after
-// the shortcut-review button. Never taller than the existing 28 DIP bar.
+// Monitor line: fixed slots anchored at the left limit of the middle column
+// (just after the shortcut-review button) and ending 8 DIP before the version
+// slot (which sits left of the search box). The right-cluster widths (clock,
+// version, review button) scale with the configurable top-bar font size.
 const BAR_MONITOR_GAP_DIP: i32 = 8;
 fn bar_dip_width(screen_width: i32, dpi: u32) -> i32 {
     screen_width * 96 / dpi as i32
 }
-fn bar_clock_x(screen_width: i32, dpi: u32) -> i32 {
-    bar_dip_width(screen_width, dpi) - 12 - BAR_CLOCK_W
+fn bar_clock_x(screen_width: i32, dpi: u32, font_base: i32, twelve_hour: bool) -> i32 {
+    bar_dip_width(screen_width, dpi) - 12 - monitor_bar::topbar_clock_width(font_base, twelve_hour)
 }
-fn bar_work_x(screen_width: i32, dpi: u32) -> i32 {
-    bar_clock_x(screen_width, dpi) - 8 - BAR_WORK_W
+fn bar_work_x(screen_width: i32, dpi: u32, font_base: i32, twelve_hour: bool) -> i32 {
+    bar_clock_x(screen_width, dpi, font_base, twelve_hour) - 8 - BAR_WORK_W
 }
-fn bar_search_x(screen_width: i32, dpi: u32) -> i32 {
-    bar_work_x(screen_width, dpi) - 8 - BAR_SEARCH_W
+fn bar_search_x(screen_width: i32, dpi: u32, font_base: i32, twelve_hour: bool) -> i32 {
+    bar_work_x(screen_width, dpi, font_base, twelve_hour) - 8 - BAR_SEARCH_W
 }
-/// Right edge of the monitor line: the version label keeps its 48 DIP slot.
-fn bar_monitor_right(screen_width: i32, dpi: u32) -> i32 {
-    bar_search_x(screen_width, dpi) - 48 - BAR_MONITOR_GAP_DIP
+/// Right edge of the monitor line: the version label keeps its font-scaled slot.
+fn bar_monitor_right(screen_width: i32, dpi: u32, font_base: i32, twelve_hour: bool) -> i32 {
+    bar_search_x(screen_width, dpi, font_base, twelve_hour)
+        - monitor_bar::topbar_version_slot(font_base)
+        - BAR_MONITOR_GAP_DIP
 }
 /// Left limit of the monitor line: just right of the shortcut-review button.
-fn bar_monitor_left(_screen_width: i32, _dpi: u32) -> i32 {
-    BAR_REVIEW_X + BAR_REVIEW_W + BAR_MONITOR_GAP_DIP
+fn bar_monitor_left(_screen_width: i32, _dpi: u32, font_base: i32) -> i32 {
+    BAR_REVIEW_X + monitor_bar::topbar_review_width(font_base) + BAR_MONITOR_GAP_DIP
 }
-fn bar_block_at(x: i32, screen_width: i32, dpi: u32) -> u8 {
-    if x >= scale(bar_work_x(screen_width, dpi), dpi)
-        && x < scale(bar_work_x(screen_width, dpi) + BAR_WORK_W, dpi)
+fn bar_block_at(x: i32, screen_width: i32, dpi: u32, font_base: i32, twelve_hour: bool) -> u8 {
+    if x >= scale(bar_work_x(screen_width, dpi, font_base, twelve_hour), dpi)
+        && x < scale(
+            bar_work_x(screen_width, dpi, font_base, twelve_hour) + BAR_WORK_W,
+            dpi,
+        )
     {
         return 5;
     }
@@ -683,16 +689,22 @@ unsafe fn message_loop() -> Result<(), String> {
         );
     }
     log_error("stage: watcher done");
-    let (dpi, screen_width) = {
+    let (dpi, screen_width, font_base, twelve_hour) = {
         let s = state().lock().unwrap();
-        (s.dpi, s.screen_width)
+        (
+            s.dpi,
+            s.screen_width,
+            s.config.topbar_font_size(),
+            s.config.clock_format() == "12h",
+        )
     };
+    let bar_fonts = monitor_bar::topbar_fonts(font_base);
     let edit = CreateWindowExW(
         0,
         wide("EDIT").as_ptr(),
         wide("").as_ptr(),
         WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
-        scale(bar_search_x(screen_width, dpi), dpi),
+        scale(bar_search_x(screen_width, dpi, font_base, twelve_hour), dpi),
         scale(2, dpi),
         scale(BAR_SEARCH_W, dpi),
         scale(22, dpi),
@@ -713,13 +725,12 @@ unsafe fn message_loop() -> Result<(), String> {
         }
         let placeholder = wide("搜索桌面文件");
         SendMessageW(edit, 0x1501, 1, placeholder.as_ptr() as LPARAM);
-        // WM_SETFONT with the same 13 DIP UI font as the bar text (C#
-        // SearchBox FontSize 13); DEFAULT_GUI_FONT was smaller and a
-        // different face from everything around it.
+        // WM_SETFONT with the same UI font as the bar text; DEFAULT_GUI_FONT was
+        // smaller and a different face from everything around it.
         SendMessageW(
             edit,
             0x0030,
-            ui_font(dpi, FONT_BAR_DIP, FONT_NORMAL) as usize,
+            ui_font(dpi, bar_fonts.bar, FONT_NORMAL) as usize,
             1,
         );
         // EM_SETMARGINS: C# SearchBox Padding 24,2,6,2 (magnifier + hint
@@ -1209,11 +1220,19 @@ unsafe fn reconfigure_primary_geometry(
         );
     }
     let edit = state().lock().unwrap().search_hwnd;
+    let (font_base, twelve_hour) = {
+        let s = state().lock().unwrap();
+        (
+            s.config.topbar_font_size(),
+            s.config.clock_format() == "12h",
+        )
+    };
+    let bar_fonts = monitor_bar::topbar_fonts(font_base);
     if !edit.is_null() {
         SetWindowPos(
             edit,
             null_mut(),
-            scale(bar_search_x(width, dpi), dpi),
+            scale(bar_search_x(width, dpi, font_base, twelve_hour), dpi),
             scale(2, dpi),
             scale(BAR_SEARCH_W, dpi),
             scale(22, dpi),
@@ -1222,7 +1241,7 @@ unsafe fn reconfigure_primary_geometry(
         SendMessageW(
             edit,
             0x0030,
-            ui_font(dpi, FONT_BAR_DIP, FONT_NORMAL) as usize,
+            ui_font(dpi, bar_fonts.bar, FONT_NORMAL) as usize,
             1,
         );
         let left = scale(24, dpi) as isize;
@@ -1959,11 +1978,12 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_LBUTTONUP => {
             let x = (lp as u32 & 0xffff) as i16 as i32;
-            let (dpi, root) = {
+            let (dpi, root, font_base) = {
                 let s = state().lock().unwrap();
-                (s.dpi, s.root.clone())
+                (s.dpi, s.root.clone(), s.config.topbar_font_size())
             };
-            if x >= scale(BAR_REVIEW_X, dpi) && x < scale(BAR_REVIEW_X + BAR_REVIEW_W, dpi) {
+            let review_right = BAR_REVIEW_X + monitor_bar::topbar_review_width(font_base);
+            if x >= scale(BAR_REVIEW_X, dpi) && x < scale(review_right, dpi) {
                 if let Err(e) = win32_shortcut_review::review_shortcuts(hwnd, &root) {
                     log_error(&format!("shortcut review: {e}"));
                 }
@@ -2179,7 +2199,11 @@ unsafe extern "system" fn search_edit_proc(
             DefWindowProcW(hwnd, msg, wp, lp)
         };
         if GetWindowTextLengthW(hwnd) == 0 {
-            let dpi = state().lock().unwrap().dpi;
+            let (dpi, font_base) = {
+                let s = state().lock().unwrap();
+                (s.dpi, s.config.topbar_font_size())
+            };
+            let fonts = monitor_bar::topbar_fonts(font_base);
             let dc = GetDC(hwnd);
             if !dc.is_null() {
                 let mut cr: RECT = zeroed();
@@ -2212,7 +2236,7 @@ unsafe extern "system" fn search_edit_proc(
                     "搜索桌面文件",
                     TEXT_MUTED,
                     dpi,
-                    FONT_SMALL_DIP,
+                    fonts.small,
                     FONT_NORMAL,
                     DT_LEFT,
                 );
@@ -3629,6 +3653,7 @@ unsafe fn paint_topbar(hwnd: HWND) {
     let mut p: PAINTSTRUCT = zeroed();
     let dc = BeginPaint(hwnd, &mut p);
     let s = state().lock().unwrap();
+    let fonts = monitor_bar::topbar_fonts(s.config.topbar_font_size());
     fill(
         dc,
         RECT {
@@ -3661,15 +3686,15 @@ unsafe fn paint_topbar(hwnd: HWND) {
     text(
         dc,
         RECT {
-            left: scale(27, s.dpi),
+            left: scale(24, s.dpi),
             top: 0,
-            right: scale(BAR_BTN_X - 8, s.dpi),
+            right: scale(BAR_BTN_X - 4, s.dpi),
             bottom: s.bar_height,
         },
         "来桌面啦",
         TEXT_MAIN,
         s.dpi,
-        FONT_BAR_DIP,
+        fonts.bar,
         FONT_SEMIBOLD,
         DT_LEFT,
     );
@@ -3695,19 +3720,21 @@ unsafe fn paint_topbar(hwnd: HWND) {
             &label,
             s.boxes.get(block).map(|b| !b.fence.hidden).unwrap_or(false),
             s.dpi,
+            fonts.bar,
         );
     }
     draw_button(
         dc,
         scale(BAR_REVIEW_X, s.dpi),
         scale(3, s.dpi),
-        scale(BAR_REVIEW_W, s.dpi),
+        scale(monitor_bar::topbar_review_width(fonts.bar), s.dpi),
         scale(22, s.dpi),
         "快捷方式复查",
         false,
         s.dpi,
+        fonts.bar,
     );
-    // Scheme A monitor line: right-aligned in the middle column, same 28 DIP row.
+    // Monitor line: fixed slots anchored left of the middle column, same 28 DIP row.
     let monitor_items = s.config.monitor_items();
     paint_monitor(
         dc,
@@ -3716,23 +3743,30 @@ unsafe fn paint_topbar(hwnd: HWND) {
         s.bar_height,
         s.config.show_monitor(),
         &monitor_items,
+        fonts,
+        s.config.clock_format() == "12h",
     );
     // right cluster: version, search (EDIT child), work, date/time
-    // Version: 12 DIP muted, right-aligned 8 DIP before the search box
-    // (C# Margin 0,0,8,0); real-font width ~32 DIP fits the 48 DIP slot.
+    // Version: muted small font, right-aligned 8 DIP before the search box
+    // (C# Margin 0,0,8,0); the slot scales with the bar font.
+    let twelve_hour = s.config.clock_format() == "12h";
+    let search_x = bar_search_x(s.screen_width, s.dpi, fonts.bar, twelve_hour);
     if s.config.show_version() {
         text(
             dc,
             RECT {
-                left: scale(bar_search_x(s.screen_width, s.dpi) - 48, s.dpi),
+                left: scale(
+                    search_x - monitor_bar::topbar_version_slot(fonts.bar),
+                    s.dpi,
+                ),
                 top: 0,
-                right: scale(bar_search_x(s.screen_width, s.dpi) - 8, s.dpi),
+                right: scale(search_x - 8, s.dpi),
                 bottom: s.bar_height,
             },
             VERSION_LABEL,
             TEXT_MUTED,
             s.dpi,
-            FONT_SMALL_DIP,
+            fonts.small,
             FONT_NORMAL,
             DT_RIGHT,
         );
@@ -3749,33 +3783,61 @@ unsafe fn paint_topbar(hwnd: HWND) {
         .unwrap_or_else(|| "工作分区".into());
     draw_button(
         dc,
-        scale(bar_work_x(s.screen_width, s.dpi), s.dpi),
+        scale(
+            bar_work_x(s.screen_width, s.dpi, fonts.bar, twelve_hour),
+            s.dpi,
+        ),
         scale(3, s.dpi),
         scale(BAR_WORK_W, s.dpi),
         scale(22, s.dpi),
         &label,
         b5.map(|b| !b.fence.hidden).unwrap_or(false),
         s.dpi,
+        fonts.bar,
     );
-    // Clock: 13 DIP, right-aligned to the 12 DIP right margin; real-font
-    // width ~122 DIP fits the 138 DIP slot (bitmap font measured ~105).
-    let clock = chrono_like_clock(&s.config);
-    if !clock.is_empty() {
-        text(
-            dc,
-            RECT {
-                left: scale(bar_clock_x(s.screen_width, s.dpi), s.dpi),
-                top: 0,
-                right: s.screen_width - scale(12, s.dpi),
-                bottom: s.bar_height,
-            },
-            &clock,
-            TEXT_MAIN,
-            s.dpi,
-            FONT_BAR_DIP,
-            FONT_NORMAL,
-            DT_RIGHT,
-        );
+    // Clock/date: fixed sub-slots (2-digit right-aligned numbers, fixed units)
+    // right-aligned to the 12 DIP right margin inside a font-scaled slot.
+    let clock_pieces = monitor_bar::clock_pieces(&local_clock_input(), &clock_display(&s.config));
+    if !clock_pieces.is_empty() {
+        let clock_measure = |text: &str| {
+            let previous = SelectObject(dc, ui_font(s.dpi, fonts.bar, FONT_NORMAL) as _);
+            let width = text_width(dc, text);
+            SelectObject(dc, previous);
+            width
+        };
+        let clock_right = s.screen_width - scale(12, s.dpi);
+        let clock_slot_left = clock_right
+            - scale(
+                monitor_bar::topbar_clock_width(fonts.bar, twelve_hour),
+                s.dpi,
+            );
+        let total = monitor_bar::pieces_width(&clock_pieces, &clock_measure);
+        let mut x = (clock_right - total).max(clock_slot_left);
+        for piece in &clock_pieces {
+            let width = monitor_bar::piece_width(piece, &clock_measure);
+            if let Some(run) = &piece.run {
+                let align = match piece.slot {
+                    monitor_bar::Slot::Digits2 | monitor_bar::Slot::Digits3 => DT_RIGHT,
+                    _ => DT_LEFT,
+                };
+                text(
+                    dc,
+                    RECT {
+                        left: x,
+                        top: 0,
+                        right: x + width,
+                        bottom: s.bar_height,
+                    },
+                    &run.text,
+                    monitor_tone_color(run.tone),
+                    s.dpi,
+                    fonts.bar,
+                    FONT_NORMAL,
+                    align,
+                );
+            }
+            x += width;
+        }
     }
     fill(
         dc,
@@ -3789,12 +3851,23 @@ unsafe fn paint_topbar(hwnd: HWND) {
     );
     EndPaint(hwnd, &p);
 }
-/// Draw the single monitor line centered in the middle column. Network arrows
-/// are larger and bold; all text widths are measured with their actual fonts.
+fn monitor_tone_color(tone: monitor_bar::Tone) -> u32 {
+    match tone {
+        monitor_bar::Tone::Muted => TEXT_MUTED,
+        monitor_bar::Tone::Value => TEXT_MAIN,
+        monitor_bar::Tone::Alert => BAR_ACCENT,
+    }
+}
+
+/// Draw the single monitor line anchored at the fixed left limit of the middle
+/// column. Every field occupies a fixed-width slot (numbers right-aligned in a
+/// three-digit slot, units in their own fixed slots), so changing values only
+/// repaint digits: labels and neighbouring fields never move. Network arrows
+/// are larger and bold; all widths are measured with their actual fonts so the
+/// level of detail drops exactly where the space runs out.
 ///
 /// Called while `paint_topbar` holds the state lock, so it takes no lock of its own.
-/// Widths are measured with the real GDI font, so the level of detail drops exactly
-/// where the space runs out instead of overlapping the review button or the version.
+#[allow(clippy::too_many_arguments)]
 unsafe fn paint_monitor(
     dc: HDC,
     dpi: u32,
@@ -3802,6 +3875,8 @@ unsafe fn paint_monitor(
     bar_height: i32,
     enabled: bool,
     items: &BTreeMap<String, bool>,
+    fonts: monitor_bar::TopbarFonts,
+    twelve_hour: bool,
 ) {
     if !enabled {
         return;
@@ -3809,8 +3884,11 @@ unsafe fn paint_monitor(
     let Some(snapshot) = laideskla::monitor::latest() else {
         return;
     };
-    let left = scale(bar_monitor_left(screen_width, dpi), dpi);
-    let right = scale(bar_monitor_right(screen_width, dpi), dpi);
+    let left = scale(bar_monitor_left(screen_width, dpi, fonts.bar), dpi);
+    let right = scale(
+        bar_monitor_right(screen_width, dpi, fonts.bar, twelve_hour),
+        dpi,
+    );
     let available = right - left;
     if available <= 0 {
         return;
@@ -3822,7 +3900,12 @@ unsafe fn paint_monitor(
         items.get("networkDownload").copied().unwrap_or(true),
     );
     parts.retain_mut(|part| {
-        let metric = part.runs.first().map(|run| run.text.as_str()).unwrap_or("");
+        let metric = part
+            .pieces
+            .first()
+            .and_then(|piece| piece.run.as_ref())
+            .map(|run| run.text.as_str())
+            .unwrap_or("");
         let key = if metric == "↑" || metric == "↓" {
             "network"
         } else if metric.starts_with("CPU") {
@@ -3841,52 +3924,61 @@ unsafe fn paint_monitor(
             if metric.starts_with("CPU温度") {
                 return false;
             }
-            part.runs
-                .retain(|run| !run.text.trim().ends_with('C') && run.text != " --");
+            // The temperature sub-field is always the last three pieces
+            // (space + reserved number + reserved unit) added to disk/GPU.
+            if (metric.starts_with("GPU") || part.tier == monitor_bar::TIER_FULL)
+                && part.pieces.len() >= 4
+            {
+                let keep = part.pieces.len() - 3;
+                part.pieces.truncate(keep);
+            }
         }
-        !part.runs.is_empty()
+        !part.pieces.is_empty()
     });
     let measure = |text: &str| {
         let (size, weight) = if matches!(text, "↑" | "↓") {
-            (FONT_MONITOR_ARROW_DIP, FONT_BOLD)
+            (fonts.arrow, FONT_BOLD)
         } else {
-            (FONT_MONITOR_DIP, FONT_NORMAL)
+            (fonts.monitor, FONT_NORMAL)
         };
         let previous = SelectObject(dc, ui_font(dpi, size, weight) as _);
         let width = text_width(dc, text);
         SelectObject(dc, previous);
         width
     };
-    let runs = monitor_bar::fit(&parts, available, &measure);
-    let widths: Vec<i32> = runs.iter().map(|run| measure(&run.text)).collect();
-    let total_width: i32 = widths.iter().sum();
-    let mut x = left + (available - total_width).max(0) / 2;
-    for (run, width) in runs.iter().zip(widths.iter()) {
-        let color = match run.tone {
-            monitor_bar::Tone::Muted => TEXT_MUTED,
-            monitor_bar::Tone::Value => TEXT_MAIN,
-            monitor_bar::Tone::Alert => BAR_ACCENT,
-        };
-        let (size, weight) = if matches!(run.text.as_str(), "↑" | "↓") {
-            (FONT_MONITOR_ARROW_DIP, FONT_BOLD)
-        } else {
-            (FONT_MONITOR_DIP, FONT_NORMAL)
-        };
-        text(
-            dc,
-            RECT {
-                left: x,
-                top: 0,
-                right: x + width,
-                bottom: bar_height,
-            },
-            &run.text,
-            color,
-            dpi,
-            size,
-            weight,
-            DT_LEFT,
-        );
+    let pieces = monitor_bar::fit(&parts, available, &measure);
+    // Left anchor (not centred): the traffic field starts at the same pixel on
+    // every frame and the fields to its right follow in fixed-width slots.
+    let mut x = left;
+    for piece in &pieces {
+        let width = monitor_bar::piece_width(piece, &measure);
+        if let Some(run) = &piece.run {
+            let color = monitor_tone_color(run.tone);
+            let (size, weight) = if matches!(run.text.as_str(), "↑" | "↓") {
+                (fonts.arrow, FONT_BOLD)
+            } else {
+                (fonts.monitor, FONT_NORMAL)
+            };
+            let align = match piece.slot {
+                monitor_bar::Slot::Digits2 | monitor_bar::Slot::Digits3 => DT_RIGHT,
+                _ => DT_LEFT,
+            };
+            text(
+                dc,
+                RECT {
+                    left: x,
+                    top: 0,
+                    right: x + width,
+                    bottom: bar_height,
+                },
+                &run.text,
+                color,
+                dpi,
+                size,
+                weight,
+                align,
+            );
+        }
         x += width;
     }
 }
@@ -4593,11 +4685,16 @@ unsafe fn toggle_bar(hwnd: HWND) {
 }
 
 unsafe fn toggle_from_bar(hwnd: HWND, x: i32) {
-    let (dpi, width) = {
+    let (dpi, width, font_base, twelve_hour) = {
         let s = state().lock().unwrap();
-        (s.dpi, s.screen_width)
+        (
+            s.dpi,
+            s.screen_width,
+            s.config.topbar_font_size(),
+            s.config.clock_format() == "12h",
+        )
     };
-    let block = bar_block_at(x, width, dpi);
+    let block = bar_block_at(x, width, dpi, font_base, twelve_hour);
     if !(2..=5).contains(&block) {
         return;
     }
@@ -4622,11 +4719,17 @@ unsafe fn toggle_from_bar(hwnd: HWND, x: i32) {
     }
 }
 unsafe fn bar_menu(hwnd: HWND, x: i32, y: i32) {
-    let (dpi, width, root) = {
+    let (dpi, width, root, font_base, twelve_hour) = {
         let s = state().lock().unwrap();
-        (s.dpi, s.screen_width, s.root.clone())
+        (
+            s.dpi,
+            s.screen_width,
+            s.root.clone(),
+            s.config.topbar_font_size(),
+            s.config.clock_format() == "12h",
+        )
     };
-    let block = bar_block_at(x, width, dpi);
+    let block = bar_block_at(x, width, dpi, font_base, twelve_hour);
     if block == 0 {
         return;
     }
@@ -4981,42 +5084,25 @@ fn work_area_bottom(_width: i32) -> i32 {
         }
     }
 }
-fn chrono_like_clock(config: &ConfigDocument) -> String {
-    if !config.clock_visible() {
-        return String::new();
-    }
+fn local_clock_input() -> monitor_bar::ClockInput {
     let mut local: WinSystemTime = unsafe { zeroed() };
     unsafe { GetLocalTime(&mut local) };
-    let mut parts = Vec::new();
-    if config.show_date() {
-        parts.push(format!("{}月{}日", local.month, local.day));
+    monitor_bar::ClockInput {
+        month: local.month as u32,
+        day: local.day as u32,
+        weekday: (local.day_of_week % 7) as u8,
+        hour: local.hour as u32,
+        minute: local.minute as u32,
     }
-    if config.show_weekday() {
-        parts.push(
-            ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
-                [(local.day_of_week % 7) as usize]
-                .to_owned(),
-        );
+}
+
+fn clock_display(config: &ConfigDocument) -> monitor_bar::ClockDisplay {
+    monitor_bar::ClockDisplay {
+        visible: config.clock_visible(),
+        show_date: config.show_date(),
+        show_weekday: config.show_weekday(),
+        twelve_hour: config.clock_format() == "12h",
     }
-    let hour = if config.clock_format() == "12h" {
-        match local.hour % 12 {
-            0 => 12,
-            value => value,
-        }
-    } else {
-        local.hour
-    };
-    let suffix = if config.clock_format() == "12h" {
-        if local.hour < 12 {
-            " AM"
-        } else {
-            " PM"
-        }
-    } else {
-        ""
-    };
-    parts.push(format!("{hour:02}:{:02}{suffix}", local.minute));
-    parts.join(" ")
 }
 fn log_timestamp() -> String {
     let mut local: WinSystemTime = unsafe { zeroed() };
@@ -5045,6 +5131,7 @@ unsafe fn draw_button(
     label: &str,
     active: bool,
     dpi: u32,
+    size_dip: i32,
 ) {
     if active {
         fill(
@@ -5075,14 +5162,14 @@ unsafe fn draw_button(
         title,
         TEXT_MAIN,
         dpi,
-        FONT_BAR_DIP,
+        size_dip,
         weight,
         DT_LEFT,
     );
     if locked {
         // Measure the title, then draw the lock in Segoe UI Symbol
         // (WPF's fallback) instead of the double-width emoji advance.
-        let old_font = SelectObject(dc, ui_font(dpi, FONT_BAR_DIP, weight) as _);
+        let old_font = SelectObject(dc, ui_font(dpi, size_dip, weight) as _);
         let wide_title: Vec<u16> = title.encode_utf16().collect();
         let mut extent: SIZE = zeroed();
         GetTextExtentPoint32W(
@@ -5104,7 +5191,7 @@ unsafe fn draw_button(
             "🔒",
             TEXT_MAIN,
             dpi,
-            FONT_BAR_DIP,
+            size_dip,
             FONT_NORMAL,
             DT_LEFT,
             true,
@@ -5288,11 +5375,13 @@ use windows_sys::Win32::Foundation::POINT;
 const SETTINGS_NAV_BASE: usize = 1000;
 const SETTINGS_PAGE_BASE: usize = 2000;
 const SETTINGS_PAGE_GENERAL: usize = 0;
-const SETTINGS_PAGE_PARTITIONS: usize = 1;
-const SETTINGS_PAGE_TOPBAR: usize = 2;
-const SETTINGS_PAGE_SEARCH: usize = 3;
-const SETTINGS_PAGE_BACKUP: usize = 4;
-const SETTINGS_PAGE_ABOUT: usize = 5;
+const SETTINGS_PAGE_UI: usize = 1;
+const SETTINGS_PAGE_PARTITIONS: usize = 2;
+const SETTINGS_PAGE_TOPBAR: usize = 3;
+const SETTINGS_PAGE_SEARCH: usize = 4;
+const SETTINGS_PAGE_BACKUP: usize = 5;
+const SETTINGS_PAGE_ABOUT: usize = 6;
+const SETTINGS_PAGE_COUNT: usize = laideskla::settings_layout::PAGE_COUNT;
 const SETTINGS_CONTROL_LIMIT: usize = 2200;
 const BS_OWNERDRAW_STYLE: u32 = 0x000b;
 const CBS_DROPDOWNLIST_STYLE: u32 = 0x0003;
@@ -5321,11 +5410,13 @@ const SETTINGS_FIELD_BG: u32 = 0x0023_2a26;
 const SETTINGS_FIELD_BORDER: u32 = 0x0039_423c;
 const SETTINGS_NAV_BG: u32 = 0x0027_2f2a;
 const SETTINGS_SECTION: u32 = BAR_ACCENT;
-const SETTINGS_TITLE_DIP: i32 = 20;
-const SETTINGS_SUBTITLE_DIP: i32 = 12;
-const SETTINGS_SECTION_DIP: i32 = 12;
-const SETTINGS_BODY_DIP: i32 = 13;
-const SETTINGS_HINT_DIP: i32 = 12;
+// Settings font sizes now follow the configurable `settingsFontSize` (12–16
+// DIP, default 13) via `settings_layout::font_size_for`; the title/subtitle/
+// section/hint sizes are derived from it there.
+
+fn settings_body_font() -> i32 {
+    settings_state().config.settings_font_size()
+}
 
 #[link(name = "uxtheme")]
 unsafe extern "system" {
@@ -5464,17 +5555,18 @@ fn settings_is_check(id: usize) -> bool {
 }
 
 /// Text role by control id: title, subtitle, section, hint or body.
+/// Sizes derive from the user's `settingsFontSize` setting.
 fn settings_text_style(id: usize) -> (u32, i32, i32) {
-    match id {
-        2000 => (TEXT_MAIN, SETTINGS_TITLE_DIP, FONT_SEMIBOLD),
-        2001 => (TEXT_MUTED, SETTINGS_SUBTITLE_DIP, FONT_NORMAL),
-        laideskla::settings_layout::SECTION_BASE..=2099 => {
-            (SETTINGS_SECTION, SETTINGS_SECTION_DIP, FONT_SEMIBOLD)
-        }
-        2017 | 2021 | 2042 | 2055 | 2060 | 2062 | 2065 | 2068 | 2078 => {
-            (TEXT_MUTED, SETTINGS_HINT_DIP, FONT_NORMAL)
-        }
-        _ => (TEXT_MAIN, SETTINGS_BODY_DIP, FONT_NORMAL),
+    let body = settings_body_font();
+    let size = settings_layout::font_size_for(id, body);
+    if id == 2000 {
+        (TEXT_MAIN, size, FONT_SEMIBOLD)
+    } else if id == 2001 || settings_layout::HINT_IDS.contains(&id) {
+        (TEXT_MUTED, size, FONT_NORMAL)
+    } else if settings_layout::is_section_id(id) {
+        (SETTINGS_SECTION, size, FONT_SEMIBOLD)
+    } else {
+        (TEXT_MAIN, size, FONT_NORMAL)
     }
 }
 
@@ -5610,7 +5702,7 @@ unsafe fn settings_proc_dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             let id = wp & 0xffff;
             let notify = (wp >> 16) & 0xffff;
             settings_log(&format!("WM_COMMAND id={id} notify=0x{notify:04x}"));
-            if (SETTINGS_NAV_BASE..SETTINGS_NAV_BASE + 6).contains(&id) {
+            if (SETTINGS_NAV_BASE..SETTINGS_NAV_BASE + SETTINGS_PAGE_COUNT).contains(&id) {
                 let page = id - SETTINGS_NAV_BASE;
                 rebuild_settings_page(hwnd, page);
                 return 0;
@@ -5641,7 +5733,11 @@ unsafe fn settings_proc_dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             }
             // Rebuild at the new DPI so the 150 % layout is recomputed rather
             // than stretched.
-            clear_child_controls(hwnd, SETTINGS_NAV_BASE, SETTINGS_NAV_BASE + 6);
+            clear_child_controls(
+                hwnd,
+                SETTINGS_NAV_BASE,
+                SETTINGS_NAV_BASE + SETTINGS_PAGE_COUNT,
+            );
             build_settings_nav(hwnd);
             rebuild_settings_page(hwnd, SETTINGS_PAGE.load(Ordering::Relaxed));
             InvalidateRect(hwnd, null(), 1);
@@ -5689,6 +5785,7 @@ unsafe fn paint_settings_window(hwnd: HWND) {
     let mut client: RECT = zeroed();
     GetClientRect(hwnd, &mut client);
     let dpi = settings_dpi(hwnd);
+    let body = settings_body_font();
     fill(dc, client, BAR_BG);
     let nav_right = scale(laideskla::settings_layout::NAV_WIDTH, dpi);
     fill(
@@ -5719,7 +5816,7 @@ unsafe fn paint_settings_window(hwnd: HWND) {
         "设置",
         TEXT_MAIN,
         dpi,
-        17,
+        (body + 4).min(22),
         FONT_SEMIBOLD,
         DT_LEFT,
     );
@@ -5736,7 +5833,7 @@ unsafe fn paint_settings_window(hwnd: HWND) {
         VERSION_LABEL,
         TEXT_MUTED,
         dpi,
-        11,
+        (body - 2).max(9),
         FONT_NORMAL,
         DT_LEFT,
     );
@@ -5757,7 +5854,8 @@ unsafe fn paint_settings_window(hwnd: HWND) {
 
 unsafe fn build_settings_nav(hwnd: HWND) {
     settings_log("build_settings_nav begin");
-    for (index, label) in ["通用", "分区", "状态栏", "搜索", "备份", "关于"]
+    let body = settings_body_font();
+    for (index, label) in ["通用", "界面", "分区", "状态栏", "搜索", "备份", "关于"]
         .iter()
         .enumerate()
     {
@@ -5769,7 +5867,7 @@ unsafe fn build_settings_nav(hwnd: HWND) {
             SETTINGS_NAV_BASE + index,
             (x, y, w, h),
             BS_OWNERDRAW_STYLE,
-            SETTINGS_BODY_DIP,
+            body,
             FONT_NORMAL,
         );
     }
@@ -5783,6 +5881,7 @@ unsafe fn rebuild_settings_page(hwnd: HWND, page: usize) {
     SETTINGS_PAGE.store(page, Ordering::Relaxed);
     match page {
         SETTINGS_PAGE_GENERAL => build_general_page(hwnd),
+        SETTINGS_PAGE_UI => build_ui_page(hwnd),
         SETTINGS_PAGE_PARTITIONS => build_partitions_page(hwnd),
         SETTINGS_PAGE_TOPBAR => build_topbar_page(hwnd),
         SETTINGS_PAGE_SEARCH => build_search_page(hwnd),
@@ -5790,7 +5889,7 @@ unsafe fn rebuild_settings_page(hwnd: HWND, page: usize) {
         _ => build_about_page(hwnd),
     }
     // The navigation highlights the current page.
-    for index in 0..6 {
+    for index in 0..SETTINGS_PAGE_COUNT {
         let button = GetDlgItem(hwnd, (SETTINGS_NAV_BASE + index) as i32);
         if !button.is_null() {
             InvalidateRect(button, null(), 1);
@@ -5863,6 +5962,7 @@ unsafe fn setting_button(hwnd: HWND, page: usize, id: usize, label: &str) {
     let Some(rect) = setting_slot_rect(page, id) else {
         return;
     };
+    let body = settings_body_font();
     create_setting_control(
         hwnd,
         "BUTTON",
@@ -5870,7 +5970,7 @@ unsafe fn setting_button(hwnd: HWND, page: usize, id: usize, label: &str) {
         id,
         rect,
         BS_OWNERDRAW_STYLE,
-        SETTINGS_BODY_DIP,
+        body,
         FONT_NORMAL,
     );
 }
@@ -5880,6 +5980,7 @@ unsafe fn setting_check(hwnd: HWND, page: usize, id: usize, label: &str, checked
         return;
     };
     settings_set_check_state(id, checked);
+    let body = settings_body_font();
     create_setting_control(
         hwnd,
         "BUTTON",
@@ -5887,7 +5988,7 @@ unsafe fn setting_check(hwnd: HWND, page: usize, id: usize, label: &str, checked
         id,
         rect,
         BS_OWNERDRAW_STYLE,
-        SETTINGS_BODY_DIP,
+        body,
         FONT_NORMAL,
     );
 }
@@ -5896,6 +5997,7 @@ unsafe fn setting_edit(hwnd: HWND, page: usize, id: usize, value: &str) {
     let Some(rect) = setting_slot_rect(page, id) else {
         return;
     };
+    let body = settings_body_font();
     let control = create_setting_control(
         hwnd,
         "EDIT",
@@ -5903,7 +6005,7 @@ unsafe fn setting_edit(hwnd: HWND, page: usize, id: usize, value: &str) {
         id,
         rect,
         ES_AUTOHSCROLL as u32 | 0x0080_0000, // WS_BORDER
-        SETTINGS_BODY_DIP,
+        body,
         FONT_NORMAL,
     );
     if !control.is_null() {
@@ -5919,6 +6021,7 @@ unsafe fn setting_combo(hwnd: HWND, page: usize, id: usize) -> Option<HWND> {
         ));
     }
     let slot = slot?;
+    let body = settings_body_font();
     let control = create_setting_control(
         hwnd,
         "COMBOBOX",
@@ -5926,15 +6029,16 @@ unsafe fn setting_combo(hwnd: HWND, page: usize, id: usize) -> Option<HWND> {
         id,
         (slot.x, slot.y, slot.w, slot.list_h),
         CBS_DROPDOWNLIST_STYLE | CBS_OWNERDRAWFIXED_STYLE | CBS_HASSTRINGS_STYLE | 0x0020_0000, // WS_VSCROLL
-        SETTINGS_BODY_DIP,
+        body,
         FONT_NORMAL,
     );
     if !control.is_null() {
         // Owner-drawn items keep the closed box and the list dark even
-        // without a visual-styles manifest; the item heights are set here so
-        // the closed box matches the 30 DIP field row at every DPI.
+        // without a visual-styles manifest; the item height follows the
+        // configured body font (26 DIP at 13 DIP, up to 29 DIP at 16 DIP) so
+        // the closed box stays inside the 30 DIP field row at every DPI.
         let dpi = settings_dpi(hwnd);
-        let item_height = scale(26, dpi) as isize;
+        let item_height = scale((body + 13).clamp(24, 30), dpi) as isize;
         SendMessageW(control, CB_SETITEMHEIGHT, 0, item_height);
         SendMessageW(control, CB_SETITEMHEIGHT, usize::MAX, item_height);
         SetWindowTheme(control, wide("DarkMode_CFD").as_ptr(), null());
@@ -6024,7 +6128,7 @@ unsafe fn draw_settings_combo_item(
             TEXT_MAIN
         },
         dpi,
-        SETTINGS_BODY_DIP,
+        settings_body_font(),
         FONT_NORMAL,
         DT_LEFT,
     );
@@ -6051,8 +6155,9 @@ unsafe fn draw_settings_item(hwnd: HWND, item: &windows_sys::Win32::UI::Controls
         return;
     }
     SetBkMode(dc, TRANSPARENT as i32);
+    let body = settings_body_font();
     let label = settings_control_text(control);
-    if (SETTINGS_NAV_BASE..SETTINGS_NAV_BASE + 6).contains(&id) {
+    if (SETTINGS_NAV_BASE..SETTINGS_NAV_BASE + SETTINGS_PAGE_COUNT).contains(&id) {
         let page = SETTINGS_PAGE.load(Ordering::Relaxed);
         let selected = page == id - SETTINGS_NAV_BASE;
         let background = if selected {
@@ -6083,7 +6188,7 @@ unsafe fn draw_settings_item(hwnd: HWND, item: &windows_sys::Win32::UI::Controls
             &label,
             if selected { BAR_ACCENT } else { TEXT_MUTED },
             dpi,
-            SETTINGS_BODY_DIP,
+            body,
             if selected { FONT_SEMIBOLD } else { FONT_NORMAL },
             DT_LEFT,
         );
@@ -6120,7 +6225,7 @@ unsafe fn draw_settings_item(hwnd: HWND, item: &windows_sys::Win32::UI::Controls
             &label,
             if pressed { BAR_ACCENT } else { TEXT_MAIN },
             dpi,
-            SETTINGS_BODY_DIP,
+            body,
             FONT_NORMAL,
             DT_LEFT,
         );
@@ -6146,7 +6251,7 @@ unsafe fn draw_settings_item(hwnd: HWND, item: &windows_sys::Win32::UI::Controls
         &label,
         TEXT_MAIN,
         dpi,
-        SETTINGS_BODY_DIP,
+        body,
         FONT_NORMAL,
         DT_CENTER,
     );
@@ -6237,6 +6342,46 @@ unsafe fn build_general_page(hwnd: HWND) {
     setting_check(hwnd, page, 2006, "启用系统监控", monitor);
     setting_label(hwnd, page, 2007, "监控采样间隔（250–10000 毫秒）");
     setting_edit(hwnd, page, 2008, &interval.to_string());
+}
+
+unsafe fn build_ui_page(hwnd: HWND) {
+    let page = SETTINGS_PAGE_UI;
+    build_page_header(hwnd, page, "界面", "字号修改后立即应用并写入配置。");
+    let config = settings_state().config.clone();
+    setting_section(hwnd, page, 2080, "状态栏");
+    setting_label(hwnd, page, 2090, "状态栏字体大小（10–16 DIP）");
+    if let Some(combo) = setting_combo(hwnd, page, 2091) {
+        for size in TOPBAR_FONT_MIN..=TOPBAR_FONT_MAX {
+            let label = format!("{size} DIP");
+            SendMessageW(combo, CB_ADDSTRING, 0, wide(&label).as_ptr() as LPARAM);
+        }
+        let selected = (config.topbar_font_size() - TOPBAR_FONT_MIN)
+            .clamp(0, TOPBAR_FONT_MAX - TOPBAR_FONT_MIN);
+        SendMessageW(combo, CB_SETCURSEL, selected as usize, 0);
+    }
+    setting_label(
+        hwnd,
+        page,
+        2094,
+        "控制顶栏标题、分区按钮、监控、版本号与时钟的文字大小。",
+    );
+    setting_section(hwnd, page, 2081, "设置页");
+    setting_label(hwnd, page, 2092, "设置页字体大小（12–16 DIP）");
+    if let Some(combo) = setting_combo(hwnd, page, 2093) {
+        for size in SETTINGS_FONT_MIN..=SETTINGS_FONT_MAX {
+            let label = format!("{size} DIP");
+            SendMessageW(combo, CB_ADDSTRING, 0, wide(&label).as_ptr() as LPARAM);
+        }
+        let selected = (config.settings_font_size() - SETTINGS_FONT_MIN)
+            .clamp(0, SETTINGS_FONT_MAX - SETTINGS_FONT_MIN);
+        SendMessageW(combo, CB_SETCURSEL, selected as usize, 0);
+    }
+    setting_label(
+        hwnd,
+        page,
+        2095,
+        "控制设置页正文与控件文字；改动后设置页立即按新字号重绘。",
+    );
 }
 
 unsafe fn build_partitions_page(hwnd: HWND) {
@@ -6514,6 +6659,43 @@ unsafe fn settings_open_path(hwnd: HWND, path: &std::path::Path) -> Result<(), S
 }
 
 unsafe fn settings_command(hwnd: HWND, id: usize, notify: usize, _lp: LPARAM) {
+    if id == 2091 && notify == CBN_SELCHANGE {
+        let combo = GetDlgItem(hwnd, 2091);
+        let selected = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+        if selected >= 0 {
+            let size = (TOPBAR_FONT_MIN + selected as i32).clamp(TOPBAR_FONT_MIN, TOPBAR_FONT_MAX);
+            if let Err(error) = update_config(|document| document.set_topbar_font_size(size)) {
+                settings_error(hwnd, "设置状态栏字体大小", &error);
+                return;
+            }
+            refresh_topbar_fonts();
+        }
+        return;
+    }
+    if id == 2093 && notify == CBN_SELCHANGE {
+        let combo = GetDlgItem(hwnd, 2093);
+        let selected = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+        if selected >= 0 {
+            let size =
+                (SETTINGS_FONT_MIN + selected as i32).clamp(SETTINGS_FONT_MIN, SETTINGS_FONT_MAX);
+            if let Err(error) = update_config(|document| document.set_settings_font_size(size)) {
+                settings_error(hwnd, "设置设置页字体大小", &error);
+                return;
+            }
+            // Apply immediately: rebuild the navigation buttons and the current
+            // (UI) page at the new font size so every control is recreated with
+            // the new font rather than merely invalidated.
+            clear_child_controls(
+                hwnd,
+                SETTINGS_NAV_BASE,
+                SETTINGS_NAV_BASE + SETTINGS_PAGE_COUNT,
+            );
+            build_settings_nav(hwnd);
+            rebuild_settings_page(hwnd, SETTINGS_PAGE_UI);
+            InvalidateRect(hwnd, null(), 1);
+        }
+        return;
+    }
     if id == 2011 && notify == CBN_SELCHANGE {
         let selected = SendMessageW(GetDlgItem(hwnd, 2011), CB_GETCURSEL, 0, 0);
         if selected >= 0 {
@@ -6811,6 +6993,44 @@ unsafe fn set_topbar_option(hwnd: HWND, key: &str, enabled: bool) {
 
 unsafe fn invalidate_topbar() {
     let bar = settings_state().bar_hwnd;
+    if !bar.is_null() {
+        InvalidateRect(bar, null(), 0);
+    }
+}
+
+/// Re-applies the status-bar font to the search EDIT child (and its font-scaled
+/// position) and repaints the bar, so a `topbarFontSize` change is visible at once.
+unsafe fn refresh_topbar_fonts() {
+    let (bar, edit, dpi, width, font_base, twelve_hour) = {
+        let s = settings_state();
+        (
+            s.bar_hwnd,
+            s.search_hwnd,
+            s.dpi,
+            s.screen_width,
+            s.config.topbar_font_size(),
+            s.config.clock_format() == "12h",
+        )
+    };
+    let fonts = monitor_bar::topbar_fonts(font_base);
+    if !edit.is_null() {
+        SetWindowPos(
+            edit,
+            null_mut(),
+            scale(bar_search_x(width, dpi, font_base, twelve_hour), dpi),
+            scale(2, dpi),
+            scale(BAR_SEARCH_W, dpi),
+            scale(22, dpi),
+            0x0014, // SWP_NOZORDER | SWP_NOACTIVATE
+        );
+        SendMessageW(
+            edit,
+            0x0030,
+            ui_font(dpi, fonts.bar, FONT_NORMAL) as usize,
+            1,
+        );
+        InvalidateRect(edit, null(), 1);
+    }
     if !bar.is_null() {
         InvalidateRect(bar, null(), 0);
     }
@@ -7196,6 +7416,7 @@ unsafe fn run_settings_selftest(hwnd: HWND) {
         .and_then(|executable| {
             std::process::Command::new(executable)
                 .arg("--selftest")
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW: no console flash
                 .output()
                 .map_err(|error| error.to_string())
         });
@@ -7867,9 +8088,11 @@ mod settings_window_tests {
     }
 
     /// Opens the real settings window on Windows, forces WM_PAINT / WM_DRAWITEM
-    /// for the first page and walks all six pages, checking that every layout
+    /// for the first page and walks all seven pages, checking that every layout
     /// slot produced its control. Regression guard for the v2.9.1
-    /// "settings page crashes on open" (0xc000041d in USER32.dll).
+    /// "settings page crashes on open" (0xc000041d in USER32.dll), extended in
+    /// v2.9.2 with the UI page combos and a 150% DPI fit check at the largest
+    /// settings font size (16 DIP).
     #[test]
     fn settings_window_opens_paints_and_builds_every_page_control() {
         unsafe {
@@ -7894,13 +8117,103 @@ mod settings_window_tests {
                     );
                 }
             }
-            for index in 0..6 {
+            for index in 0..SETTINGS_PAGE_COUNT {
                 let nav = GetDlgItem(hwnd, (SETTINGS_NAV_BASE + index) as i32);
                 assert!(!nav.is_null(), "nav button {index} missing");
+            }
+            // UI page combos expose the documented font size presets.
+            rebuild_settings_page(hwnd, laideskla::settings_layout::PAGE_UI);
+            UpdateWindow(hwnd);
+            pump_messages(80);
+            const CB_GETCOUNT: u32 = 0x0146;
+            let topbar_combo = GetDlgItem(hwnd, 2091);
+            let settings_combo = GetDlgItem(hwnd, 2093);
+            assert_eq!(
+                SendMessageW(topbar_combo, CB_GETCOUNT, 0, 0),
+                (TOPBAR_FONT_MAX - TOPBAR_FONT_MIN + 1) as isize
+            );
+            assert_eq!(
+                SendMessageW(settings_combo, CB_GETCOUNT, 0, 0),
+                (SETTINGS_FONT_MAX - SETTINGS_FONT_MIN + 1) as isize
+            );
+            // Apply the largest sizes in memory, rebuild the navigation and every
+            // page, and verify each control's text still fits its slot when
+            // measured at 150% DPI (the layout itself stays in DIPs and scales
+            // linearly).
+            {
+                let mut s = settings_state();
+                s.config.set_settings_font_size(SETTINGS_FONT_MAX);
+                s.config.set_topbar_font_size(TOPBAR_FONT_MAX);
+            }
+            clear_child_controls(
+                hwnd,
+                SETTINGS_NAV_BASE,
+                SETTINGS_NAV_BASE + SETTINGS_PAGE_COUNT,
+            );
+            build_settings_nav(hwnd);
+            for index in 0..SETTINGS_PAGE_COUNT {
+                let nav = GetDlgItem(hwnd, (SETTINGS_NAV_BASE + index) as i32);
+                assert!(!nav.is_null(), "max-font nav button {index} missing");
+                let label = settings_control_text(nav);
+                let used = measure_text_px(144, SETTINGS_FONT_MAX, FONT_NORMAL, &label);
+                let available = scale(162 - 18, 144);
+                assert!(
+                    used <= available,
+                    "150% dpi nav button {index} text {label:?} needs {used}px > {available}px"
+                );
+            }
+            for page in 0..laideskla::settings_layout::PAGE_COUNT {
+                rebuild_settings_page(hwnd, page);
+                UpdateWindow(hwnd);
+                pump_messages(40);
+                for slot in laideskla::settings_layout::page_slots(page) {
+                    let control = GetDlgItem(hwnd, slot.id as i32);
+                    assert!(
+                        !control.is_null(),
+                        "max font page {page} slot {} missing after rebuild",
+                        slot.id
+                    );
+                    let label = settings_control_text(control);
+                    if label.is_empty() {
+                        continue;
+                    }
+                    // Edit fields hold user data (paths, intervals) and scroll
+                    // horizontally (ES_AUTOHSCROLL); their content is not a
+                    // layout label, so width overflow there is expected.
+                    if slot.kind == laideskla::settings_layout::SlotKind::Edit {
+                        continue;
+                    }
+                    let (_, size, weight) = settings_text_style(slot.id);
+                    let inset_dip = match slot.kind {
+                        laideskla::settings_layout::SlotKind::Check => 29,
+                        laideskla::settings_layout::SlotKind::Button => 12,
+                        laideskla::settings_layout::SlotKind::Combo => 10,
+                        laideskla::settings_layout::SlotKind::Edit => 8,
+                        laideskla::settings_layout::SlotKind::Label => 0,
+                    };
+                    let available_px = scale((slot.w - inset_dip).max(1), 144);
+                    let used_px = measure_text_px(144, size, weight, &label);
+                    assert!(
+                        used_px <= available_px,
+                        "150% dpi max font: page {page} slot {} text {label:?} needs {used_px}px > {available_px}px",
+                        slot.id
+                    );
+                }
             }
             DestroyWindow(hwnd);
             pump_messages(100);
             assert!(settings_state().settings_hwnd.is_null());
         }
+    }
+
+    /// Width in physical pixels of `label` drawn with Segoe UI at `dpi`.
+    unsafe fn measure_text_px(dpi: u32, size_dip: i32, weight: i32, label: &str) -> i32 {
+        let dc = GetDC(null_mut_hwnd());
+        assert!(!dc.is_null(), "screen DC unavailable");
+        let old = SelectObject(dc, ui_font(dpi, size_dip, weight) as _);
+        let width = text_width(dc, label);
+        SelectObject(dc, old);
+        ReleaseDC(null_mut_hwnd(), dc);
+        width
     }
 }

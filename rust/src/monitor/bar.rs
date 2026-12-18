@@ -1,10 +1,17 @@
 //! The single monitor line for the 28 DIP top bar, and its width-based degradation.
 //!
+//! Every field is laid out in fixed-width slots so a value change only redraws the
+//! digits: numeric values live in a slot as wide as three digits (`"888"`) and are
+//! right-aligned inside it, units sit in their own fixed slots (`K`/`M`/`G`/`T`,
+//! `%`, `C`), and labels never move. Because a tier's total width is constant
+//! regardless of the values, the same tier stays selected from frame to frame.
+//!
 //! Full width (`↑1.2M ↓8.0M  CPU 12%  CPU温度 54C  MEM 58%  C:63% 45C  GPU 23% 56C`),
 //! then narrower screens drop the drive first, then GPU/temperature detail, and finally
-//! everything if even network plus CPU and memory does not fit. Widths are measured by the caller (GDI in the app,
-//! an estimate in tests), so this file stays pure.
+//! everything if even network plus CPU and memory does not fit. Widths are measured by
+//! the caller (GDI in the app, an estimate in tests), so this file stays pure.
 
+use crate::config::{TOPBAR_FONT_MAX, TOPBAR_FONT_MIN};
 use crate::monitor::model::Snapshot;
 
 /// Text colour class; the caller maps it to a bar colour.
@@ -33,6 +40,102 @@ impl Run {
     }
 }
 
+/// How wide a [`Piece`]'s slot is and how its text is aligned inside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    /// Natural width of the run's own text (constant labels and separators).
+    Natural,
+    /// Fixed width of two digits (`"88"`), right-aligned (date/time fields).
+    Digits2,
+    /// Fixed width of three digits (`"888"`), right-aligned (all monitor values).
+    Digits3,
+    /// Fixed width of the widest candidate string, left-aligned (units whose
+    /// glyph changes with the value: `K`/`M`/`G`/`T`, `AM`/`PM`, or a unit that
+    /// must reserve space even when the value is missing: `%`, `C`).
+    Widest(&'static [&'static str]),
+}
+
+/// One drawable piece of a line. `run: None` reserves the slot's width without
+/// drawing anything (an optional value such as a missing drive temperature).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Piece {
+    pub run: Option<Run>,
+    pub slot: Slot,
+}
+
+impl Piece {
+    /// Constant label or separator text, drawn at its natural width.
+    pub fn label(text: impl Into<String>, tone: Tone) -> Self {
+        Self {
+            run: Some(Run::new(text, tone)),
+            slot: Slot::Natural,
+        }
+    }
+
+    /// Numeric monitor value, right-aligned in a fixed three-digit slot.
+    pub fn number(text: impl Into<String>, tone: Tone) -> Self {
+        Self {
+            run: Some(Run::new(text, tone)),
+            slot: Slot::Digits3,
+        }
+    }
+
+    /// Empty three-digit slot (missing optional value).
+    pub fn blank_number() -> Self {
+        Self {
+            run: None,
+            slot: Slot::Digits3,
+        }
+    }
+
+    /// Two-digit numeric field (date/time), right-aligned in a fixed slot.
+    pub fn digits2(text: impl Into<String>, tone: Tone) -> Self {
+        Self {
+            run: Some(Run::new(text, tone)),
+            slot: Slot::Digits2,
+        }
+    }
+
+    /// Unit in a fixed-width slot sized by the widest candidate glyph.
+    pub fn unit(text: impl Into<String>, tone: Tone, candidates: &'static [&'static str]) -> Self {
+        Self {
+            run: Some(Run::new(text, tone)),
+            slot: Slot::Widest(candidates),
+        }
+    }
+
+    /// Empty unit slot (missing optional value).
+    pub fn blank_unit(candidates: &'static [&'static str]) -> Self {
+        Self {
+            run: None,
+            slot: Slot::Widest(candidates),
+        }
+    }
+}
+
+/// Wide pixel grid: width of one slot under the caller's `measure` function.
+pub fn piece_width(piece: &Piece, measure: &dyn Fn(&str) -> i32) -> i32 {
+    match piece.slot {
+        Slot::Natural => piece
+            .run
+            .as_ref()
+            .map(|run| measure(&run.text))
+            .unwrap_or(0),
+        Slot::Digits2 => measure("88"),
+        Slot::Digits3 => measure("888"),
+        Slot::Widest(candidates) => candidates
+            .iter()
+            .map(|text| measure(text))
+            .max()
+            .unwrap_or(0),
+    }
+}
+
+/// Total pixel width of a piece list under `measure`.
+pub fn pieces_width(pieces: &[Piece], measure: &dyn Fn(&str) -> i32) -> i32 {
+    pieces.iter().map(|piece| piece_width(piece, measure)).sum()
+}
+
 /// One metric of the line and the narrowest tier that still shows it.
 ///
 /// Tiers are cumulative: at `level` everything with `tier <= level` is drawn, so a
@@ -43,12 +146,12 @@ impl Run {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Part {
     pub tier: u8,
-    pub runs: Vec<Run>,
+    pub pieces: Vec<Piece>,
 }
 
 /// Tier of the always-visible items.
 pub const TIER_NARROW: u8 = 2;
-/// Tier where GPU joins.
+/// Tier where GPU and CPU temperature join.
 pub const TIER_MEDIUM: u8 = 3;
 /// Tier where the drive joins.
 pub const TIER_FULL: u8 = 4;
@@ -61,22 +164,54 @@ const ALERT_PERCENT: f64 = 90.0;
 /// GPU above this percentage switches to the accent colour.
 const ALERT_GPU_PERCENT: f64 = 95.0;
 
-/// Compact network rate for the bar: always at least K and always one decimal
-/// (`2.2K`, `13.3K`, `8.0M`). The bar omits `/s` to save width.
-pub fn fmt_rate_compact(value: f64) -> String {
-    let units = ["K", "M", "G", "T"];
+const RATE_UNITS: &[&str] = &["K", "M", "G", "T"];
+const PERCENT_GLYPHS: &[&str] = &["%"];
+const TEMPERATURE_GLYPHS: &[&str] = &["C"];
+const AM_PM_GLYPHS: &[&str] = &["AM", "PM"];
+
+/// Compact network rate split into a numeric string and its unit.
+///
+/// The numeric part is never wider than three characters so it fits the fixed
+/// three-digit slot: `0.0`–`9.9` keep one decimal (`2.2K`, `8.0M`), `10`–`999`
+/// are integers (`13K`, `146K`, `999K`). Values at or above 999.5 promote to
+/// the next unit (so `1024K` becomes `1.0M`) and the scaled value is always
+/// below 999.5, keeping the integer form within three digits.
+pub fn fmt_rate_parts(value: f64) -> (String, &'static str) {
     let mut scaled = value.abs() / 1024.0;
     let mut unit = 0;
-    while scaled >= 1024.0 && unit < units.len() - 1 {
+    while scaled >= 999.5 && unit < RATE_UNITS.len() - 1 {
         scaled /= 1024.0;
         unit += 1;
     }
-    format!("{scaled:.1}{}", units[unit])
+    let number = if scaled < 9.95 {
+        format!("{scaled:.1}")
+    } else {
+        format!("{scaled:.0}")
+    };
+    (number, RATE_UNITS[unit])
 }
 
-fn pct0(value: Option<f64>) -> String {
+/// Compact network rate for the bar (`2.2K`, `13K`, `8.0M`).
+pub fn fmt_rate_compact(value: f64) -> String {
+    let (number, unit) = fmt_rate_parts(value);
+    format!("{number}{unit}")
+}
+
+/// Percentage number text (`0`–`100`) or `--` when unavailable.
+fn pct_number(value: Option<f64>) -> String {
     match value {
-        Some(number) => format!("{number:.0}%"),
+        Some(number) if number.is_finite() => {
+            format!("{}", number.round().clamp(0.0, 100.0) as i32)
+        }
+        Some(_) => "--".to_owned(),
+        None => "--".to_owned(),
+    }
+}
+
+/// Temperature number text (up to three digits) or `--` when unavailable.
+fn temp_number(value: Option<i32>) -> String {
+    match value {
+        Some(number) => format!("{}", number.clamp(-99, 999)),
         None => "--".to_owned(),
     }
 }
@@ -97,6 +232,30 @@ fn drive_label(mount: &str) -> String {
     }
 }
 
+fn percent_pieces(value: Option<f64>, tone: Tone) -> Vec<Piece> {
+    vec![
+        Piece::number(pct_number(value), tone),
+        Piece::unit("%", tone, PERCENT_GLYPHS),
+    ]
+}
+
+/// Optional temperature sub-field with a reserved slot: a missing value leaves
+/// the same blank space so the fields after it never move.
+fn temperature_pieces(value: Option<i32>) -> Vec<Piece> {
+    match value {
+        Some(number) => vec![
+            Piece::label(" ", Tone::Muted),
+            Piece::number(temp_number(Some(number)), Tone::Muted),
+            Piece::unit("C", Tone::Muted, TEMPERATURE_GLYPHS),
+        ],
+        None => vec![
+            Piece::label(" ", Tone::Muted),
+            Piece::blank_number(),
+            Piece::blank_unit(TEMPERATURE_GLYPHS),
+        ],
+    }
+}
+
 /// All metrics the line can show, with their tier. Order is left-to-right.
 pub fn parts(snapshot: &Snapshot) -> Vec<Part> {
     parts_with_network_directions(snapshot, true, true, true)
@@ -112,78 +271,81 @@ pub fn parts_with_network_directions(
 ) -> Vec<Part> {
     let mut parts = Vec::new();
     if network_enabled && (upload_enabled || download_enabled) {
-        let mut net_runs = Vec::new();
+        let mut net_pieces = Vec::new();
+        let mut first_direction = true;
         if upload_enabled {
-            let rate = snapshot
-                .net
-                .as_ref()
-                .map(|net| fmt_rate_compact(net.tx_bps))
-                .unwrap_or_else(|| "--".to_owned());
-            net_runs.extend([Run::new("↑", Tone::Muted), Run::new(rate, Tone::Value)]);
+            net_pieces.push(Piece::label("↑", Tone::Muted));
+            match snapshot.net.as_ref() {
+                Some(net) => {
+                    let (number, unit) = fmt_rate_parts(net.tx_bps);
+                    net_pieces.push(Piece::number(number, Tone::Value));
+                    net_pieces.push(Piece::unit(unit, Tone::Value, RATE_UNITS));
+                }
+                None => {
+                    net_pieces.push(Piece::number("--", Tone::Value));
+                    net_pieces.push(Piece::blank_unit(RATE_UNITS));
+                }
+            }
+            first_direction = false;
         }
         if download_enabled {
-            if upload_enabled {
-                net_runs.push(Run::new(" ", Tone::Muted));
+            if !first_direction {
+                net_pieces.push(Piece::label(" ", Tone::Muted));
             }
-            let rate = snapshot
-                .net
-                .as_ref()
-                .map(|net| fmt_rate_compact(net.rx_bps))
-                .unwrap_or_else(|| "--".to_owned());
-            net_runs.extend([Run::new("↓", Tone::Muted), Run::new(rate, Tone::Value)]);
+            net_pieces.push(Piece::label("↓", Tone::Muted));
+            match snapshot.net.as_ref() {
+                Some(net) => {
+                    let (number, unit) = fmt_rate_parts(net.rx_bps);
+                    net_pieces.push(Piece::number(number, Tone::Value));
+                    net_pieces.push(Piece::unit(unit, Tone::Value, RATE_UNITS));
+                }
+                None => {
+                    net_pieces.push(Piece::number("--", Tone::Value));
+                    net_pieces.push(Piece::blank_unit(RATE_UNITS));
+                }
+            }
         }
         parts.push(Part {
             tier: TIER_NARROW,
-            runs: net_runs,
+            pieces: net_pieces,
         });
     }
 
     let cpu_tone = snapshot.cpu_percent.map(tone_for).unwrap_or(Tone::Value);
+    let mut cpu_pieces = vec![Piece::label("CPU ", Tone::Muted)];
+    cpu_pieces.extend(percent_pieces(snapshot.cpu_percent, cpu_tone));
     parts.push(Part {
         tier: TIER_NARROW,
-        runs: vec![
-            Run::new("CPU ", Tone::Muted),
-            Run::new(pct0(snapshot.cpu_percent), cpu_tone),
-        ],
+        pieces: cpu_pieces,
     });
+
     parts.push(Part {
         tier: TIER_MEDIUM,
-        runs: vec![
-            Run::new("CPU温度 ", Tone::Muted),
-            Run::new(
-                snapshot
-                    .cpu_temp_c
-                    .map(|temperature| format!("{temperature}C"))
-                    .unwrap_or_else(|| "--".to_owned()),
-                Tone::Muted,
-            ),
+        pieces: vec![
+            Piece::label("CPU温度 ", Tone::Muted),
+            Piece::number(temp_number(snapshot.cpu_temp_c), Tone::Muted),
+            Piece::unit("C", Tone::Muted, TEMPERATURE_GLYPHS),
         ],
     });
 
     if let Some(memory) = &snapshot.mem {
+        let tone = tone_for(memory.percent);
+        let mut memory_pieces = vec![Piece::label("MEM ", Tone::Muted)];
+        memory_pieces.extend(percent_pieces(Some(memory.percent), tone));
         parts.push(Part {
             tier: TIER_NARROW,
-            runs: vec![
-                Run::new("MEM ", Tone::Muted),
-                Run::new(format!("{:.0}%", memory.percent), tone_for(memory.percent)),
-            ],
+            pieces: memory_pieces,
         });
     }
 
     if let Some(disk) = snapshot.primary_disk() {
-        let mut runs = vec![
-            Run::new(drive_label(&disk.mount), Tone::Muted),
-            Run::new(
-                format!("{:.0}%", disk.used_percent),
-                tone_for(disk.used_percent),
-            ),
-        ];
-        if let Some(temp) = disk.temp_c {
-            runs.push(Run::new(format!(" {temp}C"), Tone::Muted));
-        }
+        let tone = tone_for(disk.used_percent);
+        let mut disk_pieces = vec![Piece::label(drive_label(&disk.mount), Tone::Muted)];
+        disk_pieces.extend(percent_pieces(Some(disk.used_percent), tone));
+        disk_pieces.extend(temperature_pieces(disk.temp_c));
         parts.push(Part {
             tier: TIER_FULL,
-            runs,
+            pieces: disk_pieces,
         });
     }
 
@@ -192,61 +354,193 @@ pub fn parts_with_network_directions(
         Some(percent) if percent >= ALERT_GPU_PERCENT => Tone::Alert,
         _ => Tone::Value,
     };
-    let mut gpu_runs = vec![
-        Run::new("GPU ", Tone::Muted),
-        Run::new(pct0(gpu_percent), gpu_tone),
-    ];
-    if let Some(temp) = snapshot.gpu.temp_c {
-        gpu_runs.push(Run::new(format!(" {temp}C"), Tone::Muted));
-    }
+    let mut gpu_pieces = vec![Piece::label("GPU ", Tone::Muted)];
+    gpu_pieces.extend(percent_pieces(gpu_percent, gpu_tone));
+    gpu_pieces.extend(temperature_pieces(
+        snapshot.gpu.temp_c.map(|temp| temp.min(999) as i32),
+    ));
     parts.push(Part {
         tier: TIER_MEDIUM,
-        runs: gpu_runs,
+        pieces: gpu_pieces,
     });
 
     parts
 }
 
-/// Flatten the runs of one tier, with separators between metrics.
-fn flatten(parts: &[Part], level: u8) -> Vec<Run> {
-    let mut runs: Vec<Run> = Vec::new();
+/// Flatten the pieces of one tier, with separators between metrics.
+fn flatten(parts: &[Part], level: u8) -> Vec<Piece> {
+    let mut pieces: Vec<Piece> = Vec::new();
     let mut first = true;
     for part in parts.iter().filter(|part| part.tier <= level) {
         if !first {
-            runs.push(Run::new(SEPARATOR, Tone::Muted));
+            pieces.push(Piece::label(SEPARATOR, Tone::Muted));
         }
         first = false;
-        runs.extend(part.runs.iter().cloned());
+        pieces.extend(part.pieces.iter().cloned());
     }
-    runs
-}
-
-fn width_of(runs: &[Run], measure: &dyn Fn(&str) -> i32) -> i32 {
-    runs.iter().map(|run| measure(&run.text)).sum()
+    pieces
 }
 
 /// Pick the widest tier that fits `available_px`, measured by `measure`. Returns an
 /// empty vector when even network + CPU + memory does not fit (the bar then shows
-/// nothing rather than an ellipsised fragment).
-pub fn fit(parts: &[Part], available_px: i32, measure: &dyn Fn(&str) -> i32) -> Vec<Run> {
+/// nothing rather than an ellipsised fragment). Because numeric slots are fixed
+/// width, the chosen tier never changes just because a value gained a digit.
+pub fn fit(parts: &[Part], available_px: i32, measure: &dyn Fn(&str) -> i32) -> Vec<Piece> {
     if available_px <= 0 {
         return Vec::new();
     }
     for level in (TIER_NARROW..=TIER_FULL).rev() {
-        let runs = flatten(parts, level);
-        if runs.is_empty() {
+        let pieces = flatten(parts, level);
+        if pieces.is_empty() {
             continue;
         }
-        if width_of(&runs, measure) <= available_px {
-            return runs;
+        if pieces_width(&pieces, measure) <= available_px {
+            return pieces;
         }
     }
     Vec::new()
 }
 
-/// Plain text of a run list, used by tests and the debug log.
-pub fn line_text(runs: &[Run]) -> String {
-    runs.iter().map(|run| run.text.as_str()).collect()
+/// Plain text of a piece list (values concatenated without slot padding), used
+/// by tests and the debug log.
+pub fn line_text(pieces: &[Piece]) -> String {
+    pieces
+        .iter()
+        .filter_map(|piece| piece.run.as_ref())
+        .map(|run| run.text.as_str())
+        .collect()
+}
+
+/// Top-bar font sizes (DIP) derived from the user's `topbarFontSize` setting.
+///
+/// At the default 13 DIP this reproduces the v2.9.1 design exactly:
+/// bar/title/clock 13, version/hint 12, monitor 14, arrows 18.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TopbarFonts {
+    /// Title, partition buttons, shortcut-review button, clock, search box.
+    pub bar: i32,
+    /// Version label and search-box hint.
+    pub small: i32,
+    /// Monitor labels and numeric values.
+    pub monitor: i32,
+    /// Monitor ↑/↓ arrows (bold).
+    pub arrow: i32,
+}
+
+pub fn topbar_fonts(base: i32) -> TopbarFonts {
+    let base = base.clamp(TOPBAR_FONT_MIN, TOPBAR_FONT_MAX);
+    TopbarFonts {
+        bar: base,
+        small: (base - 1).max(8),
+        monitor: base + 1,
+        // Capped at 20 DIP so the bold arrow glyph still fits the 28 DIP bar.
+        arrow: (base + 5).min(20),
+    }
+}
+
+/// Width (DIP) of the shortcut-review button at the given bar font size.
+/// 6 CJK glyphs plus the 9 DIP left padding fit at every size; at the default
+/// 13 DIP the width stays 92 DIP (unchanged from v2.9.1).
+pub fn topbar_review_width(base: i32) -> i32 {
+    let base = base.clamp(TOPBAR_FONT_MIN, TOPBAR_FONT_MAX);
+    (92 * base + 6) / 13
+}
+
+/// Width (DIP) of the clock/date slot at the given bar font size. In 24-hour
+/// form it stays 138 DIP at the default 13 DIP (unchanged from v2.9.1); the
+/// 12-hour form adds room for the ` AM`/` PM` suffix so the longest clock
+/// (`12月18日 周五 08:18 PM`) fits at every size.
+pub fn topbar_clock_width(base: i32, twelve_hour: bool) -> i32 {
+    let base = base.clamp(TOPBAR_FONT_MIN, TOPBAR_FONT_MAX);
+    let base_width = (138 * base + 6) / 13;
+    if twelve_hour {
+        base_width + (12 * base + 6) / 13
+    } else {
+        base_width
+    }
+}
+
+/// Width (DIP) reserved before the search box for the version label (the label
+/// itself ends 8 DIP before the box). 48 DIP at the default 13 DIP.
+pub fn topbar_version_slot(base: i32) -> i32 {
+    let base = base.clamp(TOPBAR_FONT_MIN, TOPBAR_FONT_MAX);
+    (48 * base + 6) / 13
+}
+
+/// Local clock fields passed to [`clock_pieces`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockInput {
+    pub month: u32,
+    pub day: u32,
+    /// 0 = 周日 … 6 = 周六 (Win32 `SYSTEMTIME.wDayOfWeek`).
+    pub weekday: u8,
+    pub hour: u32,
+    pub minute: u32,
+}
+
+/// Which clock parts the user enabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockDisplay {
+    pub visible: bool,
+    pub show_date: bool,
+    pub show_weekday: bool,
+    pub twelve_hour: bool,
+}
+
+/// Build the clock/date cluster with fixed sub-slots so that minute, hour, day,
+/// month and weekday changes never move the `月`/`日`/`:`/`AM`/`PM` labels or
+/// any neighbouring field.
+pub fn clock_pieces(input: &ClockInput, display: &ClockDisplay) -> Vec<Piece> {
+    if !display.visible {
+        return Vec::new();
+    }
+    let mut pieces = Vec::new();
+    if display.show_date {
+        pieces.push(Piece::digits2(
+            input.month.clamp(1, 12).to_string(),
+            Tone::Value,
+        ));
+        pieces.push(Piece::label("月", Tone::Value));
+        pieces.push(Piece::digits2(
+            input.day.clamp(1, 31).to_string(),
+            Tone::Value,
+        ));
+        pieces.push(Piece::label("日", Tone::Value));
+    }
+    if display.show_weekday {
+        if !pieces.is_empty() {
+            pieces.push(Piece::label(" ", Tone::Value));
+        }
+        const WEEKDAYS: [&str; 7] = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+        pieces.push(Piece::label(
+            WEEKDAYS[(input.weekday as usize) % WEEKDAYS.len()],
+            Tone::Value,
+        ));
+    }
+    if !pieces.is_empty() {
+        pieces.push(Piece::label(" ", Tone::Value));
+    }
+    let hour24 = input.hour.min(23);
+    let (hour, suffix) = if display.twelve_hour {
+        let hour12 = match hour24 % 12 {
+            0 => 12,
+            value => value,
+        };
+        (hour12, Some(if hour24 < 12 { "AM" } else { "PM" }))
+    } else {
+        (hour24, None)
+    };
+    pieces.push(Piece::digits2(format!("{hour:02}"), Tone::Value));
+    pieces.push(Piece::label(":", Tone::Value));
+    pieces.push(Piece::digits2(
+        format!("{:02}", input.minute.min(59)),
+        Tone::Value,
+    ));
+    if let Some(suffix) = suffix {
+        pieces.push(Piece::label(" ", Tone::Value));
+        pieces.push(Piece::unit(suffix, Tone::Value, AM_PM_GLYPHS));
+    }
+    pieces
 }
 
 #[cfg(test)]
@@ -295,10 +589,17 @@ mod tests {
             .sum()
     }
 
+    fn widths(pieces: &[Piece]) -> Vec<i32> {
+        pieces
+            .iter()
+            .map(|piece| piece_width(piece, &measure))
+            .collect()
+    }
+
     #[test]
     fn full_line_matches_the_designed_shape() {
-        let runs = fit(&parts(&full_snapshot()), 1000, &measure);
-        let line = line_text(&runs);
+        let pieces = fit(&parts(&full_snapshot()), 1000, &measure);
+        let line = line_text(&pieces);
         assert!(line.contains("CPU 12%"), "got {line}");
         assert!(line.contains("MEM 58%"), "got {line}");
         assert!(line.contains("C:63% 45C"), "got {line}");
@@ -310,9 +611,9 @@ mod tests {
     #[test]
     fn medium_width_drops_the_drive_first() {
         let parts = parts(&full_snapshot());
-        let full = width_of(&flatten(&parts, TIER_FULL), &measure);
-        let runs = fit(&parts, full - 1, &measure);
-        let line = line_text(&runs);
+        let full = pieces_width(&flatten(&parts, TIER_FULL), &measure);
+        let pieces = fit(&parts, full - 1, &measure);
+        let line = line_text(&pieces);
         assert!(!line.contains("C:"), "drive should be gone: {line}");
         assert!(line.contains("GPU 23% 56C"), "GPU stays: {line}");
         assert!(line.contains("CPU 12%"), "got {line}");
@@ -321,7 +622,7 @@ mod tests {
     #[test]
     fn narrow_width_keeps_only_network_cpu_and_memory() {
         let parts = parts(&full_snapshot());
-        let medium = width_of(&flatten(&parts, TIER_MEDIUM), &measure);
+        let medium = pieces_width(&flatten(&parts, TIER_MEDIUM), &measure);
         let line = line_text(&fit(&parts, medium - 1, &measure));
         assert!(!line.contains("GPU"), "GPU should be gone: {line}");
         assert!(line.contains("MEM 58%"), "got {line}");
@@ -332,7 +633,7 @@ mod tests {
     #[test]
     fn too_narrow_shows_nothing() {
         let parts = parts(&full_snapshot());
-        let narrow = width_of(&flatten(&parts, TIER_NARROW), &measure);
+        let narrow = pieces_width(&flatten(&parts, TIER_NARROW), &measure);
         assert!(fit(&parts, narrow - 1, &measure).is_empty());
         assert!(fit(&parts, 0, &measure).is_empty());
         assert_eq!(
@@ -345,18 +646,40 @@ mod tests {
     fn missing_sources_render_placeholders_instead_of_panicking() {
         let snapshot = Snapshot::default();
         let line = line_text(&fit(&parts(&snapshot), 1000, &measure));
-        assert!(line.contains("CPU --"), "got {line}");
+        assert!(line.contains("CPU --%"), "got {line}");
+        assert!(line.contains("CPU温度 --C"), "got {line}");
         assert!(!line.contains("MEM"), "no memory, no item: {line}");
         assert!(!line.contains("C:"), "no disk, no item: {line}");
     }
 
     #[test]
-    fn a_drive_without_temperature_has_no_trailing_c() {
+    fn a_drive_without_temperature_reserves_the_slot_but_draws_no_unit() {
         let mut snapshot = full_snapshot();
         snapshot.disks[0].temp_c = None;
-        let line = line_text(&fit(&parts(&snapshot), 1000, &measure));
+        let pieces = fit(&parts(&snapshot), 1000, &measure);
+        let line = line_text(&pieces);
         assert!(line.contains("C:63%"), "got {line}");
         assert!(!line.contains("45C"), "got {line}");
+        // No stray "C" after the percent sign, and the GPU field keeps the same
+        // pixel position as when the temperature is present.
+        let with_temp = fit(&parts(&full_snapshot()), 1000, &measure);
+        assert_eq!(widths(&pieces), widths(&with_temp));
+        let gpu_x_without = start_x_of(&pieces, "GPU ");
+        let gpu_x_with = start_x_of(&with_temp, "GPU ");
+        assert_eq!(gpu_x_without, gpu_x_with);
+        let last_label = line.trim_end();
+        assert!(last_label.ends_with("56C"), "got {line}");
+    }
+
+    fn start_x_of(pieces: &[Piece], label: &str) -> i32 {
+        let mut x = 0;
+        for piece in pieces {
+            if piece.run.as_ref().is_some_and(|run| run.text == label) {
+                return x;
+            }
+            x += piece_width(piece, &measure);
+        }
+        -1
     }
 
     #[test]
@@ -365,23 +688,124 @@ mod tests {
         snapshot.cpu_percent = Some(96.0);
         snapshot.disks[0].used_percent = 93.0;
         snapshot.gpu.util_percent = Some(99.0);
-        let runs = flatten(&parts(&snapshot), TIER_FULL);
-        let alert: Vec<&str> = runs
+        let pieces = flatten(&parts(&snapshot), TIER_FULL);
+        let alert: Vec<&str> = pieces
             .iter()
+            .filter_map(|piece| piece.run.as_ref())
             .filter(|run| run.tone == Tone::Alert)
             .map(|run| run.text.as_str())
             .collect();
-        assert_eq!(alert, vec!["96%", "93%", "99%"]);
+        // Value and its unit share the alert tone so "96%" stays one coloured run.
+        assert_eq!(alert, vec!["96", "%", "93", "%", "99", "%"]);
     }
 
     #[test]
-    fn compact_rates_use_k_minimum_and_one_decimal() {
+    fn compact_rates_use_k_minimum_and_at_most_three_numeric_characters() {
         assert_eq!(fmt_rate_compact(2_284.0), "2.2K");
-        assert_eq!(fmt_rate_compact(13_619.2), "13.3K");
+        assert_eq!(fmt_rate_compact(13_619.2), "13K");
         assert_eq!(fmt_rate_compact(8_410_000.0), "8.0M");
         assert_eq!(fmt_rate_compact(0.0), "0.0K");
-        assert_eq!(fmt_rate_compact(150_000.0), "146.5K");
+        assert_eq!(fmt_rate_compact(150_000.0), "146K");
         assert_eq!(fmt_rate_compact(5_000_000_000.0), "4.7G");
+        assert_eq!(fmt_rate_compact(1024.0 * 999.0), "999K");
+        assert_eq!(fmt_rate_compact(1024.0 * 999.0 * 1.5), "1.5M");
+        assert_eq!(fmt_rate_compact(1024.0 * 9.94), "9.9K");
+        assert_eq!(fmt_rate_compact(1024.0 * 9.96), "10K");
+        // Every numeric part is at most three characters and never wider than
+        // the three-digit slot ("888").
+        let slot = measure("888");
+        for value in [
+            0.0,
+            1.0,
+            2_284.0,
+            9_000.0,
+            13_619.2,
+            150_000.0,
+            500_000.0,
+            1_000_000.0,
+            8_410_000.0,
+            500_000_000.0,
+            5_000_000_000.0,
+            9_999_999_999.0,
+        ] {
+            let (number, unit) = fmt_rate_parts(value);
+            assert!(number.chars().count() <= 3, "{value} -> {number}{unit}");
+            assert!(
+                measure(&number) <= slot,
+                "{value} -> {number}{unit} wider than 3 digits"
+            );
+            assert!(["K", "M", "G", "T"].contains(&unit));
+        }
+    }
+
+    #[test]
+    fn changing_values_never_moves_labels_units_or_neighbouring_fields() {
+        let mut low = full_snapshot();
+        low.net.as_mut().unwrap().tx_bps = 0.0;
+        low.net.as_mut().unwrap().rx_bps = 900.0;
+        low.cpu_percent = Some(5.0);
+        low.mem.as_mut().unwrap().percent = 4.0;
+        low.disks[0].used_percent = 9.0;
+        low.disks[0].temp_c = Some(9);
+        low.gpu.util_percent = Some(3.0);
+        low.gpu.temp_c = Some(9);
+        low.cpu_temp_c = Some(9);
+
+        let mut high = full_snapshot();
+        high.net.as_mut().unwrap().tx_bps = 1_500_000.0;
+        high.net.as_mut().unwrap().rx_bps = 999.0 * 1024.0;
+        high.cpu_percent = Some(100.0);
+        high.mem.as_mut().unwrap().percent = 100.0;
+        high.disks[0].used_percent = 100.0;
+        high.disks[0].temp_c = Some(100);
+        high.gpu.util_percent = Some(100.0);
+        high.gpu.temp_c = Some(100);
+        high.cpu_temp_c = Some(100);
+
+        let low_pieces = flatten(&parts(&low), TIER_FULL);
+        let high_pieces = flatten(&parts(&high), TIER_FULL);
+        assert_eq!(low_pieces.len(), high_pieces.len());
+        // Same slots, identical widths, identical fixed text at every index.
+        assert_eq!(widths(&low_pieces), widths(&high_pieces));
+        for (a, b) in low_pieces.iter().zip(high_pieces.iter()) {
+            assert_eq!(a.slot, b.slot);
+            match (&a.run, &b.run) {
+                (Some(left), Some(right)) => match a.slot {
+                    Slot::Digits2 | Slot::Digits3 => {
+                        assert!(left.text != right.text, "expected changing value");
+                    }
+                    Slot::Natural => {
+                        assert_eq!(left.text, right.text, "label moved or changed");
+                        assert_eq!(left.tone, right.tone);
+                    }
+                    // Units keep their slot width; the glyph itself may change
+                    // (K → M), and the next field still starts at the same x.
+                    Slot::Widest(_) => {}
+                },
+                (None, None) => {}
+                other => panic!("optional slot presence changed: {other:?}"),
+            }
+        }
+        // Every numeric slot is exactly as wide as three digits.
+        let digit_slot = measure("888");
+        for piece in &low_pieces {
+            if piece.slot == Slot::Digits3 {
+                assert_eq!(piece_width(piece, &measure), digit_slot);
+            }
+        }
+    }
+
+    #[test]
+    fn missing_optional_values_keep_the_same_field_positions() {
+        let with_values = full_snapshot();
+        let mut without_temp = full_snapshot();
+        without_temp.cpu_temp_c = None;
+        without_temp.disks[0].temp_c = None;
+        without_temp.gpu.temp_c = None;
+        let a = flatten(&parts(&with_values), TIER_FULL);
+        let b = flatten(&parts(&without_temp), TIER_FULL);
+        assert_eq!(widths(&a), widths(&b));
+        assert_eq!(start_x_of(&a, "GPU "), start_x_of(&b, "GPU "));
     }
 
     #[test]
@@ -416,7 +840,7 @@ mod tests {
         assert!(narrow.contains("CPU 12%"), "got {narrow}");
         assert!(!narrow.contains("CPU温度"), "got {narrow}");
         let line = line_text(&fit(&parts(&snapshot), 1000, &measure));
-        assert!(line.contains("CPU温度 --"), "got {line}");
+        assert!(line.contains("CPU温度 --C"), "got {line}");
         snapshot.cpu_temp_c = Some(54);
         let line = line_text(&fit(&parts(&snapshot), 1000, &measure));
         assert!(line.contains("CPU温度 54C"), "got {line}");
@@ -427,5 +851,177 @@ mod tests {
         assert_eq!(drive_label("C:\\"), "C:");
         assert_eq!(drive_label("D:"), "D:");
         assert_eq!(drive_label("\\\\server\\share\\"), "\\\\server\\share");
+    }
+
+    #[test]
+    fn topbar_fonts_scale_from_the_configured_base() {
+        let default = topbar_fonts(13);
+        assert_eq!(
+            default,
+            TopbarFonts {
+                bar: 13,
+                small: 12,
+                monitor: 14,
+                arrow: 18
+            }
+        );
+        let small = topbar_fonts(10);
+        assert_eq!(
+            small,
+            TopbarFonts {
+                bar: 10,
+                small: 9,
+                monitor: 11,
+                arrow: 15
+            }
+        );
+        let large = topbar_fonts(16);
+        assert_eq!(
+            large,
+            TopbarFonts {
+                bar: 16,
+                small: 15,
+                monitor: 17,
+                arrow: 20
+            }
+        );
+        assert_eq!(topbar_fonts(99), large);
+        assert_eq!(topbar_fonts(-5), small);
+        // The arrow glyph stays inside the 28 DIP bar at every offered size.
+        for base in TOPBAR_FONT_MIN..=TOPBAR_FONT_MAX {
+            let fonts = topbar_fonts(base);
+            assert!(fonts.arrow <= 20);
+            assert!(fonts.monitor <= 17);
+        }
+    }
+
+    #[test]
+    fn topbar_geometry_widths_grow_with_the_font() {
+        assert_eq!(topbar_review_width(13), 92);
+        assert_eq!(topbar_clock_width(13, false), 138);
+        assert_eq!(topbar_clock_width(13, true), 150);
+        assert_eq!(topbar_version_slot(13), 48);
+        // 6 CJK characters plus 9 DIP left padding fit the review button at 16.
+        assert!(topbar_review_width(16) >= 9 + 6 * 16);
+        let mut previous = 0;
+        for base in TOPBAR_FONT_MIN..=TOPBAR_FONT_MAX {
+            assert!(topbar_review_width(base) > previous);
+            assert!(topbar_clock_width(base, false) > topbar_review_width(base));
+            assert!(topbar_clock_width(base, true) > topbar_clock_width(base, false));
+            previous = topbar_review_width(base);
+        }
+        assert_eq!(topbar_review_width(99), topbar_review_width(16));
+        assert_eq!(topbar_clock_width(99, true), topbar_clock_width(16, true));
+    }
+
+    #[test]
+    fn clock_pieces_keep_every_label_fixed_when_the_time_changes() {
+        let display = ClockDisplay {
+            visible: true,
+            show_date: true,
+            show_weekday: true,
+            twelve_hour: true,
+        };
+        let morning = clock_pieces(
+            &ClockInput {
+                month: 1,
+                day: 9,
+                weekday: 1,
+                hour: 8,
+                minute: 5,
+            },
+            &display,
+        );
+        let evening = clock_pieces(
+            &ClockInput {
+                month: 12,
+                day: 31,
+                weekday: 6,
+                hour: 23,
+                minute: 59,
+            },
+            &display,
+        );
+        assert_eq!(widths(&morning), widths(&evening));
+        const WEEKDAYS: [&str; 7] = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+        for (a, b) in morning.iter().zip(evening.iter()) {
+            assert_eq!(a.slot, b.slot);
+            let left = a.run.as_ref().unwrap();
+            let right = b.run.as_ref().unwrap();
+            match a.slot {
+                Slot::Digits2 => assert!(left.text != right.text, "expected changing digit"),
+                Slot::Widest(_) => {
+                    // AM/PM keeps its fixed slot width.
+                    assert!(left.text != right.text);
+                }
+                Slot::Natural => {
+                    if !(WEEKDAYS.contains(&left.text.as_str())
+                        && WEEKDAYS.contains(&right.text.as_str()))
+                    {
+                        assert_eq!(left.text, right.text, "fixed label changed");
+                    }
+                }
+                Slot::Digits3 => unreachable!("clock has no three-digit slot"),
+            }
+        }
+        assert_eq!(line_text(&morning), "1月9日 周一 08:05 AM");
+        assert_eq!(line_text(&evening), "12月31日 周六 11:59 PM");
+        // The two-digit slots are exactly as wide as "88".
+        for piece in &morning {
+            if piece.slot == Slot::Digits2 {
+                assert_eq!(piece_width(piece, &measure), measure("88"));
+            }
+        }
+    }
+
+    #[test]
+    fn clock_respects_visibility_and_hour_format() {
+        let input = ClockInput {
+            month: 12,
+            day: 18,
+            weekday: 5,
+            hour: 0,
+            minute: 0,
+        };
+        let hidden = clock_pieces(
+            &input,
+            &ClockDisplay {
+                visible: false,
+                show_date: true,
+                show_weekday: true,
+                twelve_hour: false,
+            },
+        );
+        assert!(hidden.is_empty());
+        let midnight12 = line_text(&clock_pieces(
+            &input,
+            &ClockDisplay {
+                visible: true,
+                show_date: false,
+                show_weekday: false,
+                twelve_hour: true,
+            },
+        ));
+        assert_eq!(midnight12, "12:00 AM");
+        let midnight24 = line_text(&clock_pieces(
+            &input,
+            &ClockDisplay {
+                visible: true,
+                show_date: false,
+                show_weekday: false,
+                twelve_hour: false,
+            },
+        ));
+        assert_eq!(midnight24, "00:00");
+        let date_only = line_text(&clock_pieces(
+            &input,
+            &ClockDisplay {
+                visible: true,
+                show_date: true,
+                show_weekday: false,
+                twelve_hour: false,
+            },
+        ));
+        assert_eq!(date_only, "12月18日 00:00");
     }
 }
