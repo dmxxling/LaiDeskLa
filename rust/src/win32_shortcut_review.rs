@@ -15,24 +15,40 @@ use std::ptr::null_mut;
 use std::sync::OnceLock;
 use std::{mem::size_of, mem::zeroed};
 
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{GetSysColorBrush, UpdateWindow, COLOR_BTNFACE};
+use windows_sys::Win32::Foundation::{
+    HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
+    InvalidateRect, RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow,
+    CLEARTYPE_QUALITY, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+    HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
-    InitCommonControlsEx, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, LVCF_TEXT, LVCF_WIDTH,
-    LVCOLUMNW, LVIF_TEXT, LVIS_STATEIMAGEMASK, LVITEMW, LVM_GETITEMSTATE, LVM_INSERTCOLUMNW,
-    LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE, LVS_EX_CHECKBOXES, LVS_REPORT,
-    LVS_SHOWSELALWAYS,
+    InitCommonControlsEx, SetWindowTheme, HDITEMW, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX,
+    LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVIS_STATEIMAGEMASK, LVITEMW, LVM_GETHEADER,
+    LVM_GETITEMSTATE, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETBKCOLOR,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVM_SETTEXTBKCOLOR,
+    LVM_SETTEXTCOLOR, LVS_EX_CHECKBOXES, LVS_REPORT, LVS_SHOWSELALWAYS, ODS_DISABLED, ODS_SELECTED,
+    ODT_BUTTON, DRAWITEMSTRUCT,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
-use windows_sys::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE};
+use windows_sys::Win32::UI::Shell::{
+    DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, SHFILEINFOW, SHGFI_ICON,
+    SHGFI_LARGEICON,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, GetMessageW,
-    IsDialogMessageW, IsWindow, LoadCursorW, RegisterClassW, SendMessageW, SetWindowLongPtrW,
-    ShowWindow, TranslateMessage, BN_CLICKED, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, HMENU, IDC_ARROW, MSG, SW_SHOW, WM_CLOSE, WM_COMMAND, WNDCLASSW,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_HSCROLL,
-    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
+    DispatchMessageW, GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextW, IsDialogMessageW, IsWindow, LoadCursorW, RegisterClassW, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, BN_CLICKED, CS_HREDRAW,
+    CS_VREDRAW, GWLP_USERDATA, HMENU, IDC_ARROW, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WM_CLOSE,
+    WM_COMMAND, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN, WM_NCDESTROY,
+    WM_PAINT, WM_SETFONT, WM_THEMECHANGED, WNDCLASSW,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_HSCROLL, WS_OVERLAPPED,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use laideskla::partitions::scan_block;
@@ -41,9 +57,6 @@ use laideskla::shortcuts::{duplicate_groups, ShortcutRecord};
 const RPC_E_CHANGED_MODE: i32 = -2147417850i32;
 const CLSCTX_INPROC_SERVER: u32 = 1;
 const STGM_READ: u32 = 0;
-const CHECKLIST_ID_ACCEPT: u16 = 4101;
-const CHECKLIST_ID_CANCEL: u16 = 4102;
-const CHECKLIST_CLASS_NAME: &str = "LaiDeskLaShortcutChecklistV220";
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -157,7 +170,6 @@ unsafe extern "system" {
 
 #[link(name = "user32")]
 unsafe extern "system" {
-    fn MessageBoxW(hwnd: HWND, text: *const u16, caption: *const u16, typ: u32) -> i32;
     fn GetIconInfo(icon: *mut c_void, info: *mut IconInfo) -> i32;
     fn CreateIconIndirect(info: *mut IconInfo) -> *mut c_void;
     fn PrivateExtractIconsW(
@@ -196,7 +208,6 @@ struct Bitmap {
 unsafe extern "system" {
     fn GetObjectW(object: *mut c_void, size: i32, data: *mut c_void) -> i32;
     fn GetBitmapBits(bitmap: *mut c_void, count: i32, data: *mut c_void) -> i32;
-    fn DeleteObject(object: *mut c_void) -> i32;
     fn CreateBitmap(
         width: i32,
         height: i32,
@@ -213,7 +224,6 @@ unsafe extern "system" {
         section: *mut c_void,
         offset: u32,
     ) -> *mut c_void;
-    fn SelectObject(dc: *mut c_void, object: *mut c_void) -> *mut c_void;
     fn DeleteDC(dc: *mut c_void) -> i32;
 }
 
@@ -607,7 +617,7 @@ pub fn icon_opaque_pixels(icon: usize) -> Option<usize> {
 /// SHGetFileInfo(SHGFI_PIDL) instead returns the generic white
 /// document icon for these targets -- non-transparent, so the blank
 /// check passed and it got cached (2026-12-17: only PWA icons came
-/// back, some apps stayed blank documents).
+/// back, App/App/ChatGPT/App stayed blank documents).
 unsafe fn pidl_image_factory_icon(pidl: *mut c_void, size_px: i32) -> Option<usize> {
     pidl_image_factory_icon_flags(pidl, size_px, 0x4 | 0x1)
 }
@@ -655,7 +665,7 @@ unsafe fn pidl_image_factory_icon_flags(
         // CreateBitmap with NULL bits leaves the mask undefined; the
         // garbage mask made DrawIconEx render store icons as blank
         // white documents even though the color bitmap held the real
-        // logo (2026-12-17, some apps). Monochrome
+        // logo (2026-12-17, App/App/ChatGPT/App). Monochrome
         // scan lines are WORD-aligned.
         let mask_row_bytes = ((info.width + 15) / 16) * 2;
         let mask_bits = vec![0u8; (mask_row_bytes * info.height.abs()) as usize];
@@ -1055,11 +1065,158 @@ fn desktop_roots() -> impl Iterator<Item = (PathBuf, bool)> {
     roots.into_iter()
 }
 
-struct ChecklistState {
+// ---------------------------------------------------------------------------
+// v2.10.15: dark native Win32 dialog layer (checklist / message / confirm)
+// ---------------------------------------------------------------------------
+
+/// One row of the dark checklist dialog: name, status and detail columns.
+#[derive(Clone, Debug)]
+pub struct DialogRow {
+    pub name: String,
+    pub status: String,
+    pub detail: String,
+    pub checked: bool,
+}
+
+/// Outcome of one `checklist_dialog` run: which button was clicked (0 = the
+/// close button / Esc / window X) and the checkbox state of every row.
+#[derive(Clone, Debug)]
+pub struct ChecklistOutcome {
+    pub button_id: u16,
+    pub checked: Vec<bool>,
+}
+
+pub const DIALOG_BUTTON_CLOSE: u16 = 0;
+pub const DIALOG_BUTTON_PRIMARY: u16 = 1;
+pub const DIALOG_BUTTON_DELETE: u16 = 2;
+
+const REVIEW_CLASS_NAME: &str = "LaiDeskLaReviewDialogV21015";
+const REVIEW_ID_LIST: u16 = 4300;
+const REVIEW_ID_LABEL: u16 = 4301;
+const REVIEW_BTN_BASE: u16 = 4310;
+const SS_NOPREFIX_STYLE: u32 = 0x0080;
+const BS_OWNERDRAW_STYLE: u32 = 0x000b;
+
+#[derive(Clone, Copy)]
+struct DialogColors {
+    bg: u32,
+    panel: u32,
+    text: u32,
+    muted: u32,
+    button: u32,
+    button_border: u32,
+    button_pressed: u32,
+    button_text: u32,
+}
+
+/// v2.10.15: deep dark palette requested by the work order — panel `#202020`,
+/// list `#282828`, light grey-white text. The light theme keeps the same
+/// layout with a light surface so the dialog still belongs to the app.
+fn dialog_colors() -> DialogColors {
+    if crate::theme::is_dark() {
+        DialogColors {
+            bg: 0x0020_2020,
+            panel: 0x0028_2828,
+            text: 0x00ed_eded,
+            muted: 0x00a8_a8a8,
+            button: 0x0032_3232,
+            button_border: 0x0050_5050,
+            button_pressed: 0x0048_4848,
+            button_text: 0x00f2_f2f2,
+        }
+    } else {
+        DialogColors {
+            bg: 0x00f3_f3f3,
+            panel: 0x00ff_ffff,
+            text: 0x001c_1c1c,
+            muted: 0x005c_5c5c,
+            button: 0x00e8_e8e8,
+            button_border: 0x00b8_b8b8,
+            button_pressed: 0x00d4_d4d4,
+            button_text: 0x001c_1c1c,
+        }
+    }
+}
+
+fn scale_px(dip: i32, dpi: u32) -> i32 {
+    ((dip as i64 * dpi.max(96) as i64 + 48) / 96) as i32
+}
+
+fn normalize_crlf(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: HWND,
+        attribute: u32,
+        value: *const c_void,
+        size: u32,
+    ) -> i32;
+}
+
+/// v2.10.15: dark title bar + dark caption/text via DWM (Win10 1809+ attr 20,
+/// older 19; caption colour attr 35 / text colour 36 on Win11). Best effort.
+unsafe fn apply_dark_frame(hwnd: HWND) {
+    let dark = crate::theme::is_dark();
+    let enabled: i32 = if dark { 1 } else { 0 };
+    for attribute in [20u32, 19u32] {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            attribute,
+            &enabled as *const i32 as *const c_void,
+            size_of::<i32>() as u32,
+        );
+    }
+    let colors = dialog_colors();
+    let caption: u32 = colors.bg;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        35, // DWMWA_CAPTION_COLOR
+        &caption as *const u32 as *const c_void,
+        size_of::<u32>() as u32,
+    );
+    let text: u32 = colors.text;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        36, // DWMWA_TEXT_COLOR
+        &text as *const u32 as *const c_void,
+        size_of::<u32>() as u32,
+    );
+}
+
+unsafe fn make_dialog_font(pixel_height: i32, weight: i32) -> HFONT {
+    let face = wide(OsStr::new("Segoe UI"));
+    CreateFontW(
+        -pixel_height.max(8),
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        1, // DEFAULT_CHARSET
+        0,
+        0,
+        CLEARTYPE_QUALITY as u32,
+        0,
+        face.as_ptr(),
+    )
+}
+
+struct ReviewDialogState {
+    hwnd: HWND,
     list: HWND,
+    font: HFONT,
+    bg_brush: HBRUSH,
+    colors: DialogColors,
+    result_button: u16,
+    checked: Option<Vec<bool>>,
+    row_count: usize,
     done: bool,
-    selected: Option<Vec<bool>>,
-    item_count: usize,
+    buttons: Vec<u16>,
 }
 
 fn initialize_list_view() -> Result<(), String> {
@@ -1074,70 +1231,158 @@ fn initialize_list_view() -> Result<(), String> {
     }
 }
 
-unsafe extern "system" fn checklist_window_proc(
+unsafe fn draw_dark_button(state: &ReviewDialogState, item: &DRAWITEMSTRUCT) {
+    let colors = state.colors;
+    let hdc = item.hDC;
+    if hdc.is_null() {
+        return;
+    }
+    FillRect(hdc, &item.rcItem, state.bg_brush);
+    let pressed = item.itemState & ODS_SELECTED != 0;
+    let disabled = item.itemState & ODS_DISABLED != 0;
+    let fill = if disabled {
+        colors.bg
+    } else if pressed {
+        colors.button_pressed
+    } else {
+        colors.button
+    };
+    let brush = CreateSolidBrush(fill);
+    let pen = CreatePen(PS_SOLID, 1, colors.button_border);
+    let old_brush = SelectObject(hdc, brush as HGDIOBJ);
+    let old_pen = SelectObject(hdc, pen as HGDIOBJ);
+    let radius = 10;
+    RoundRect(
+        hdc,
+        item.rcItem.left,
+        item.rcItem.top,
+        item.rcItem.right,
+        item.rcItem.bottom,
+        radius,
+        radius,
+    );
+    SelectObject(hdc, old_pen);
+    SelectObject(hdc, old_brush);
+    DeleteObject(pen as HGDIOBJ);
+    DeleteObject(brush as HGDIOBJ);
+    let mut buffer = [0u16; 128];
+    let len = GetWindowTextW(item.hwndItem, buffer.as_mut_ptr(), buffer.len() as i32);
+    let old_font = SelectObject(hdc, state.font as HGDIOBJ);
+    let old_mode = SetBkMode(hdc, TRANSPARENT as i32);
+    SetTextColor(
+        hdc,
+        if disabled {
+            colors.muted
+        } else {
+            colors.button_text
+        },
+    );
+    let mut rc = item.rcItem;
+    DrawTextW(
+        hdc,
+        buffer.as_ptr(),
+        len.max(0),
+        &mut rc,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    SetBkMode(hdc, old_mode);
+    SelectObject(hdc, old_font);
+}
+
+unsafe extern "system" fn review_window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if message == WM_COMMAND && ((wparam >> 16) & 0xffff) as u16 == BN_CLICKED as u16 {
-        let id = (wparam & 0xffff) as u16;
-        let state_ptr =
-            windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWLP_USERDATA)
-                as *mut ChecklistState;
-        if !state_ptr.is_null() && (id == CHECKLIST_ID_ACCEPT || id == CHECKLIST_ID_CANCEL) {
-            let state = &mut *state_ptr;
-            if id == CHECKLIST_ID_ACCEPT {
-                state.selected = Some(
-                    (0..state.item_count)
-                        .map(|index| {
-                            (SendMessageW(
-                                state.list,
-                                LVM_GETITEMSTATE,
-                                index,
-                                LVIS_STATEIMAGEMASK as LPARAM,
-                            ) as u32
-                                & LVIS_STATEIMAGEMASK)
-                                >> 12
-                                == 2
-                        })
-                        .collect(),
-                );
+    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ReviewDialogState;
+    match message {
+        WM_ERASEBKGND => {
+            if !state_ptr.is_null() {
+                let state = &*state_ptr;
+                let mut rc: RECT = zeroed();
+                GetClientRect(hwnd, &mut rc);
+                FillRect(wparam as HDC, &rc, state.bg_brush);
+                return 1;
             }
-            state.done = true;
+        }
+        WM_CTLCOLORSTATIC => {
+            if !state_ptr.is_null() {
+                let state = &*state_ptr;
+                let hdc = wparam as HDC;
+                SetTextColor(hdc, state.colors.text);
+                SetBkColor(hdc, state.colors.bg);
+                return state.bg_brush as LRESULT;
+            }
+        }
+        WM_DRAWITEM => {
+            if !state_ptr.is_null() && lparam != 0 {
+                let item = &*(lparam as *const DRAWITEMSTRUCT);
+                if item.CtlType == ODT_BUTTON {
+                    draw_dark_button(&*state_ptr, item);
+                    return 1;
+                }
+            }
+        }
+        WM_COMMAND => {
+            let id = (wparam & 0xffff) as u16;
+            let code = ((wparam >> 16) & 0xffff) as u16;
+            if !state_ptr.is_null() && code == BN_CLICKED as u16 && id >= REVIEW_BTN_BASE {
+                let state = &mut *state_ptr;
+                let button_id = id - REVIEW_BTN_BASE;
+                if state.buttons.contains(&button_id) {
+                    state.result_button = button_id;
+                    if state.row_count > 0 && !state.list.is_null() {
+                        let checked: Vec<bool> = (0..state.row_count)
+                            .map(|index| {
+                                let bits = SendMessageW(
+                                    state.list,
+                                    LVM_GETITEMSTATE,
+                                    index as WPARAM,
+                                    LVIS_STATEIMAGEMASK as LPARAM,
+                                ) as u32;
+                                (bits & LVIS_STATEIMAGEMASK) >> 12 == 2
+                            })
+                            .collect();
+                        state.checked = Some(checked);
+                    }
+                    state.done = true;
+                    DestroyWindow(hwnd);
+                    return 0;
+                }
+            }
+        }
+        WM_CLOSE => {
+            if !state_ptr.is_null() {
+                let state = &mut *state_ptr;
+                state.result_button = DIALOG_BUTTON_CLOSE;
+                state.done = true;
+            }
             DestroyWindow(hwnd);
             return 0;
         }
-    } else if message == WM_CLOSE {
-        let state_ptr =
-            windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWLP_USERDATA)
-                as *mut ChecklistState;
-        if !state_ptr.is_null() {
-            (*state_ptr).done = true;
-        }
-        DestroyWindow(hwnd);
-        return 0;
+        _ => {}
     }
     DefWindowProcW(hwnd, message, wparam, lparam)
 }
 
-fn register_checklist_class() -> Result<(), String> {
+fn register_review_class() -> Result<(), String> {
     static REGISTERED: OnceLock<Result<(), String>> = OnceLock::new();
     REGISTERED
         .get_or_init(|| unsafe {
-            let class_name = wide(OsStr::new(CHECKLIST_CLASS_NAME));
+            let class_name = wide(OsStr::new(REVIEW_CLASS_NAME));
             let instance = GetModuleHandleW(std::ptr::null());
             let class = WNDCLASSW {
                 style: CS_HREDRAW | CS_VREDRAW,
-                lpfnWndProc: Some(checklist_window_proc),
+                lpfnWndProc: Some(review_window_proc),
                 hInstance: instance,
                 hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-                hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
+                hbrBackground: null_mut(),
                 lpszClassName: class_name.as_ptr(),
                 ..Default::default()
             };
             if RegisterClassW(&class) == 0 {
-                Err("无法注册快捷方式复查清单窗口".to_owned())
+                Err("无法注册快捷方式复查窗口".to_owned())
             } else {
                 Ok(())
             }
@@ -1145,11 +1390,254 @@ fn register_checklist_class() -> Result<(), String> {
         .clone()
 }
 
+/// v2.10.17: dark custom paint of the list-view column header (`SysHeader32`).
+/// `SetWindowTheme("DarkMode_Explorer")` still left a white header background
+/// on some Win11 builds, so the header is subclassed and painted directly:
+/// background `#282828`, bottom + column separators `#3D3D3D`, text `#EDEDED`
+/// in `TRANSPARENT` mode.
+const HEADER_DARK_BG: u32 = 0x0028_2828;
+const HEADER_DARK_LINE: u32 = 0x003d_3d3d;
+const HEADER_DARK_TEXT: u32 = 0x00ed_eded;
+const HEADER_SUBCLASS_UID: usize = 0x4850_3231;
+const WM_GETFONT_MSG: u32 = 0x0031;
+const HDM_GETITEMCOUNT_MSG: u32 = 0x1200;
+const HDM_GETITEMRECT_MSG: u32 = 0x1207;
+const HDM_GETITEMW_MSG: u32 = 0x120B;
+const HDI_TEXT_MASK: u32 = 0x0002;
+
+unsafe fn paint_dark_header(hwnd: HWND, hdc: HDC) {
+    let mut cr: RECT = zeroed();
+    if GetClientRect(hwnd, &mut cr) == 0 {
+        return;
+    }
+    let full = CreateSolidBrush(HEADER_DARK_BG);
+    if !full.is_null() {
+        FillRect(hdc, &cr, full);
+        DeleteObject(full as HGDIOBJ);
+    }
+    let line_brush = CreateSolidBrush(HEADER_DARK_LINE);
+    let font = SendMessageW(hwnd, WM_GETFONT_MSG, 0, 0) as HFONT;
+    let old_font = if !font.is_null() {
+        Some(SelectObject(hdc, font as HGDIOBJ))
+    } else {
+        None
+    };
+    let old_mode = SetBkMode(hdc, TRANSPARENT as i32);
+    let old_color = SetTextColor(hdc, HEADER_DARK_TEXT);
+    let count = SendMessageW(hwnd, HDM_GETITEMCOUNT_MSG, 0, 0) as i32;
+    let mut buf = vec![0u16; 260];
+    for index in 0..count.max(0) {
+        let mut item_rc: RECT = zeroed();
+        let ok = SendMessageW(
+            hwnd,
+            HDM_GETITEMRECT_MSG,
+            index as usize,
+            &mut item_rc as *mut RECT as isize,
+        );
+        if ok == 0 {
+            continue;
+        }
+        buf.fill(0);
+        let mut item: HDITEMW = zeroed();
+        item.mask = HDI_TEXT_MASK;
+        item.pszText = buf.as_mut_ptr();
+        item.cchTextMax = buf.len() as i32;
+        let got = SendMessageW(
+            hwnd,
+            HDM_GETITEMW_MSG,
+            index as usize,
+            &mut item as *mut HDITEMW as isize,
+        );
+        if got != 0 && !line_brush.is_null() {
+            let sep = RECT {
+                left: item_rc.right - 1,
+                top: item_rc.top,
+                right: item_rc.right,
+                bottom: item_rc.bottom,
+            };
+            FillRect(hdc, &sep, line_brush);
+        }
+        if got != 0 {
+            let len = buf.iter().position(|unit| *unit == 0).unwrap_or(0);
+            if len > 0 {
+                let mut text_rc = RECT {
+                    left: item_rc.left + 8,
+                    top: item_rc.top,
+                    right: item_rc.right - 8,
+                    bottom: item_rc.bottom,
+                };
+                DrawTextW(
+                    hdc,
+                    buf.as_ptr(),
+                    len as i32,
+                    &mut text_rc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            }
+        }
+    }
+    if !line_brush.is_null() {
+        // Bottom rule #3D3D3D across the full header width.
+        let bottom = RECT {
+            left: cr.left,
+            top: (cr.bottom - 1).max(cr.top),
+            right: cr.right,
+            bottom: cr.bottom,
+        };
+        FillRect(hdc, &bottom, line_brush);
+        DeleteObject(line_brush as HGDIOBJ);
+    }
+    SetTextColor(hdc, old_color);
+    SetBkMode(hdc, old_mode);
+    if let Some(old) = old_font {
+        SelectObject(hdc, old);
+    }
+}
+
+unsafe extern "system" fn header_dark_subclass(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid: usize,
+    _data: usize,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if !hdc.is_null() {
+                paint_dark_header(hwnd, hdc);
+            }
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_THEMECHANGED | WM_SETFONT => {
+            let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+            InvalidateRect(hwnd, std::ptr::null(), 1);
+            result
+        }
+        WM_NCDESTROY => {
+            RemoveWindowSubclass(hwnd, Some(header_dark_subclass), uid);
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
+        _ => DefSubclassProc(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn populate_list(
+    state: &mut ReviewDialogState,
+    columns: &[(&str, i32)],
+    rows: &[DialogRow],
+    dpi: u32,
+) -> Result<(), String> {
+    let list = state.list;
+    let colors = state.colors;
+    SendMessageW(list, LVM_SETBKCOLOR, 0, colors.panel as LPARAM);
+    SendMessageW(list, LVM_SETTEXTCOLOR, 0, colors.text as LPARAM);
+    SendMessageW(list, LVM_SETTEXTBKCOLOR, 0, colors.panel as LPARAM);
+    if crate::theme::is_dark() {
+        let theme = wide(OsStr::new("DarkMode_Explorer"));
+        SetWindowTheme(list, theme.as_ptr(), std::ptr::null());
+        let header = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
+        if !header.is_null() {
+            SetWindowTheme(header, theme.as_ptr(), std::ptr::null());
+            // v2.10.17: SysHeader32 ignores DarkMode_Explorer on some Win11
+            // builds and still paints a white background — subclass it and
+            // paint #282828 / #3D3D3D / #EDEDED ourselves.
+            SetWindowSubclass(
+                header,
+                Some(header_dark_subclass),
+                HEADER_SUBCLASS_UID,
+                0,
+            );
+        }
+    }
+    SendMessageW(list, WM_SETFONT, state.font as WPARAM, 1);
+    SendMessageW(
+        list,
+        LVM_SETEXTENDEDLISTVIEWSTYLE,
+        LVS_EX_CHECKBOXES as usize,
+        LVS_EX_CHECKBOXES as LPARAM,
+    );
+    let mut inner = 0i32;
+    for (index, (title, width_dip)) in columns.iter().enumerate() {
+        let mut title_w = wide(OsStr::new(*title));
+        let mut column = LVCOLUMNW {
+            mask: LVCF_TEXT | LVCF_WIDTH,
+            cx: scale_px(*width_dip, dpi),
+            pszText: title_w.as_mut_ptr(),
+            ..Default::default()
+        };
+        inner += column.cx;
+        SendMessageW(
+            list,
+            LVM_INSERTCOLUMNW,
+            index,
+            &mut column as *mut LVCOLUMNW as LPARAM,
+        );
+    }
+    let _ = inner;
+    for (index, row) in rows.iter().enumerate() {
+        let cells = [&row.name, &row.status, &row.detail];
+        for (sub, text) in cells.iter().enumerate() {
+            if sub >= columns.len() {
+                break;
+            }
+            let safe = safe_line(text);
+            let mut text_w = wide(OsStr::new(&safe));
+            let mut item = LVITEMW {
+                mask: LVIF_TEXT,
+                iItem: index as i32,
+                iSubItem: sub as i32,
+                pszText: text_w.as_mut_ptr(),
+                cchTextMax: text_w.len() as i32,
+                ..Default::default()
+            };
+            let result = if sub == 0 {
+                SendMessageW(list, LVM_INSERTITEMW, 0, &mut item as *mut LVITEMW as LPARAM)
+            } else {
+                SendMessageW(
+                    list,
+                    LVM_SETITEMTEXTW,
+                    index as WPARAM,
+                    &mut item as *mut LVITEMW as LPARAM,
+                )
+            };
+            if result < 0 {
+                return Err("无法加入快捷方式复查列表项".to_owned());
+            }
+        }
+        let mut check_state = LVITEMW {
+            state: (if row.checked { 2u32 } else { 1u32 }) << 12,
+            stateMask: LVIS_STATEIMAGEMASK,
+            ..Default::default()
+        };
+        SendMessageW(
+            list,
+            LVM_SETITEMSTATE,
+            index as WPARAM,
+            &mut check_state as *mut LVITEMW as LPARAM,
+        );
+    }
+    Ok(())
+}
+
+struct DialogRequest<'a> {
+    title: &'a str,
+    subtitle: &'a str,
+    buttons: &'a [(u16, &'a str)],
+    columns: &'a [(&'a str, i32)],
+    rows: &'a [DialogRow],
+    has_list: bool,
+}
+
 fn safe_line(value: &str) -> String {
     value
         .chars()
         .map(|character| {
-            if character == '\r' || character == '\n' {
+            if character == '\r' || character == '\n' || character == '\t' {
                 ' '
             } else {
                 character
@@ -1158,79 +1646,141 @@ fn safe_line(value: &str) -> String {
         .collect()
 }
 
-fn show_duplicate_checklist(
-    owner: HWND,
-    duplicates: &[ShortcutRecord],
-) -> Result<Option<Vec<bool>>, String> {
-    if duplicates.is_empty() {
-        return Ok(Some(Vec::new()));
+unsafe fn run_dialog(owner: HWND, req: &DialogRequest) -> Result<ChecklistOutcome, String> {
+    if req.has_list {
+        initialize_list_view()?;
     }
-    register_checklist_class()?;
-    initialize_list_view()?;
-    let mut state = Box::new(ChecklistState {
-        list: null_mut(),
-        done: false,
-        selected: None,
-        item_count: duplicates.len(),
-    });
-    let class_name = wide(OsStr::new(CHECKLIST_CLASS_NAME));
-    let title = wide(OsStr::new("快捷方式复查"));
-    let instance: HINSTANCE = unsafe { GetModuleHandleW(std::ptr::null()) };
-    unsafe { EnableWindow(owner, 0) };
-    let window = unsafe {
-        CreateWindowExW(
-            WS_EX_DLGMODALFRAME,
-            class_name.as_ptr(),
-            title.as_ptr(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
-            100,
-            100,
-            920,
-            650,
-            owner,
-            null_mut(),
-            instance,
-            null_mut(),
-        )
+    register_review_class()?;
+    let dpi = {
+        let d = GetDpiForWindow(owner);
+        if d >= 96 {
+            d
+        } else {
+            96
+        }
     };
+    let colors = dialog_colors();
+    let (client_w_dip, client_h_dip) = if req.has_list {
+        (760, 560)
+    } else {
+        (440, 190)
+    };
+    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    let mut client_w = scale_px(client_w_dip, dpi);
+    let mut client_h = scale_px(client_h_dip, dpi);
+    let screen_w = GetSystemMetrics(SM_CXSCREEN).max(640);
+    let screen_h = GetSystemMetrics(SM_CYSCREEN).max(480);
+    let max_client_w = screen_w - scale_px(48, dpi);
+    let max_client_h = screen_h - scale_px(96, dpi);
+    if client_w > max_client_w {
+        client_w = max_client_w;
+    }
+    if client_h > max_client_h {
+        client_h = max_client_h;
+    }
+    let mut frame = RECT {
+        left: 0,
+        top: 0,
+        right: client_w,
+        bottom: client_h,
+    };
+    AdjustWindowRectEx(&mut frame, style, 0, 0);
+    let win_w = frame.right - frame.left;
+    let win_h = frame.bottom - frame.top;
+    let mut owner_rc: RECT = zeroed();
+    let (mut px, mut py) = (100, 100);
+    if GetWindowRect(owner, &mut owner_rc) != 0 {
+        px = owner_rc.left + ((owner_rc.right - owner_rc.left) - win_w) / 2;
+        py = owner_rc.top + ((owner_rc.bottom - owner_rc.top) - win_h) / 2;
+    }
+    if px < 0 {
+        px = 0;
+    }
+    if py < 0 {
+        py = 0;
+    }
+    let font = make_dialog_font(scale_px(13, dpi), 400);
+    let bg_brush = CreateSolidBrush(colors.bg);
+    let mut state = Box::new(ReviewDialogState {
+        hwnd: null_mut(),
+        list: null_mut(),
+        font,
+        bg_brush,
+        colors,
+        result_button: DIALOG_BUTTON_CLOSE,
+        checked: None,
+        row_count: req.rows.len(),
+        done: false,
+        buttons: Vec::new(),
+    });
+    let class_name = wide(OsStr::new(REVIEW_CLASS_NAME));
+    let title = wide(OsStr::new(req.title));
+    let instance: HINSTANCE = GetModuleHandleW(std::ptr::null());
+    let window = CreateWindowExW(
+        WS_EX_DLGMODALFRAME,
+        class_name.as_ptr(),
+        title.as_ptr(),
+        style,
+        px,
+        py,
+        win_w,
+        win_h,
+        owner,
+        null_mut(),
+        instance,
+        null_mut(),
+    );
     if window.is_null() {
-        unsafe { EnableWindow(owner, 1) };
-        return Err("无法创建快捷方式复查清单窗口".to_owned());
+        DeleteObject(state.bg_brush as HGDIOBJ);
+        DeleteObject(state.font as HGDIOBJ);
+        return Err("无法创建快捷方式复查窗口".to_owned());
     }
-    unsafe {
-        SetWindowLongPtrW(
-            window,
-            GWLP_USERDATA,
-            (&mut *state as *mut ChecklistState) as isize,
-        );
-    }
+    state.hwnd = window;
+    SetWindowLongPtrW(
+        window,
+        GWLP_USERDATA,
+        (&mut *state as *mut ReviewDialogState) as isize,
+    );
+    apply_dark_frame(window);
 
-    let instruction = wide(OsStr::new(
-        "默认勾选要删除的多余副本（每组保留桌面副本）。取消勾选即可保留该项。",
-    ));
     let static_class = wide(OsStr::new("STATIC"));
     let list_class = wide(OsStr::new("SysListView32"));
     let button_class = wide(OsStr::new("BUTTON"));
-    let ok_label = wide(OsStr::new("删除勾选项"));
-    let cancel_label = wide(OsStr::new("取消"));
-    let column_text = wide(OsStr::new("重复快捷方式（勾选要删除）"));
-    unsafe {
-        let label_control = CreateWindowExW(
-            0,
-            static_class.as_ptr(),
-            instruction.as_ptr(),
-            WS_CHILD | WS_VISIBLE,
-            16,
-            14,
-            875,
-            38,
-            window,
-            null_mut(),
-            instance,
-            null_mut(),
-        );
+    let margin = scale_px(16, dpi);
+    let btn_h = scale_px(32, dpi);
+    let btn_w = scale_px(112, dpi);
+    let gap = scale_px(10, dpi);
+    let n_buttons = req.buttons.len() as i32;
+    let by = client_h - margin - btn_h;
+    let subtitle = wide(OsStr::new(&normalize_crlf(req.subtitle)));
+    let label_y = scale_px(12, dpi);
+    let label_h = if req.has_list {
+        scale_px(48, dpi)
+    } else {
+        (by - scale_px(8, dpi) - label_y).max(scale_px(40, dpi))
+    };
+    let label = CreateWindowExW(
+        0,
+        static_class.as_ptr(),
+        subtitle.as_ptr(),
+        WS_CHILD | WS_VISIBLE | SS_NOPREFIX_STYLE,
+        margin,
+        label_y,
+        client_w - 2 * margin,
+        label_h,
+        window,
+        REVIEW_ID_LABEL as usize as HMENU,
+        instance,
+        null_mut(),
+    );
+    if !label.is_null() {
+        SendMessageW(label, WM_SETFONT, state.font as WPARAM, 1);
+    }
+    if req.has_list {
+        let list_y = label_y + label_h + scale_px(8, dpi);
+        let list_h = (by - scale_px(10, dpi) - list_y).max(scale_px(80, dpi));
         state.list = CreateWindowExW(
-            WS_EX_CLIENTEDGE,
+            0,
             list_class.as_ptr(),
             std::ptr::null(),
             WS_CHILD
@@ -1240,140 +1790,157 @@ fn show_duplicate_checklist(
                 | WS_HSCROLL
                 | LVS_REPORT
                 | LVS_SHOWSELALWAYS,
-            16,
-            58,
-            875,
-            520,
+            margin,
+            list_y,
+            client_w - 2 * margin,
+            list_h,
             window,
-            4200usize as HMENU,
+            REVIEW_ID_LIST as usize as HMENU,
             instance,
             null_mut(),
         );
-        let accept_button = CreateWindowExW(
-            0,
-            button_class.as_ptr(),
-            ok_label.as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-            650,
-            588,
-            145,
-            30,
-            window,
-            CHECKLIST_ID_ACCEPT as usize as HMENU,
-            instance,
-            null_mut(),
-        );
-        let cancel_button = CreateWindowExW(
-            0,
-            button_class.as_ptr(),
-            cancel_label.as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
-            806,
-            588,
-            85,
-            30,
-            window,
-            CHECKLIST_ID_CANCEL as usize as HMENU,
-            instance,
-            null_mut(),
-        );
-        if label_control.is_null()
-            || state.list.is_null()
-            || accept_button.is_null()
-            || cancel_button.is_null()
-        {
+        if state.list.is_null() {
             DestroyWindow(window);
-            EnableWindow(owner, 1);
-            return Err("无法创建快捷方式复查清单控件".to_owned());
+            return Err("无法创建快捷方式复查列表控件".to_owned());
         }
-        SendMessageW(
-            state.list,
-            LVM_SETEXTENDEDLISTVIEWSTYLE,
-            LVS_EX_CHECKBOXES as usize,
-            LVS_EX_CHECKBOXES as LPARAM,
-        );
-        let mut column = LVCOLUMNW {
-            mask: LVCF_TEXT | LVCF_WIDTH,
-            cx: 1600,
-            pszText: column_text.as_ptr() as *mut u16,
-            ..Default::default()
-        };
-        SendMessageW(
-            state.list,
-            LVM_INSERTCOLUMNW,
-            0,
-            &mut column as *mut LVCOLUMNW as LPARAM,
-        );
-        for (index, item) in duplicates.iter().enumerate() {
-            let label = format!(
-                "{} — 目标：{} — 参数：{} — 路径：{}",
-                safe_line(&item.display),
-                safe_line(&item.target),
-                safe_line(&item.arguments),
-                safe_line(&item.path.to_string_lossy())
-            );
-            let mut label_wide = wide(OsStr::new(&label));
-            let mut native_item = LVITEMW {
-                mask: LVIF_TEXT,
-                iItem: index as i32,
-                pszText: label_wide.as_mut_ptr(),
-                cchTextMax: label_wide.len() as i32,
-                ..Default::default()
-            };
-            if SendMessageW(
-                state.list,
-                LVM_INSERTITEMW,
-                0,
-                &mut native_item as *mut LVITEMW as LPARAM,
-            ) < 0
-            {
-                DestroyWindow(window);
-                EnableWindow(owner, 1);
-                return Err("无法加入快捷方式复查列表项".to_owned());
-            }
-            let mut check_state = LVITEMW {
-                state: 2 << 12,
-                stateMask: LVIS_STATEIMAGEMASK,
-                ..Default::default()
-            };
-            SendMessageW(
-                state.list,
-                LVM_SETITEMSTATE,
-                index,
-                &mut check_state as *mut LVITEMW as LPARAM,
-            );
+        let populate = populate_list(&mut state, req.columns, req.rows, dpi);
+        if let Err(error) = populate {
+            DestroyWindow(window);
+            return Err(error);
         }
-        ShowWindow(window, SW_SHOW);
-        UpdateWindow(window);
     }
-
+    let mut bx = client_w - margin - (n_buttons * btn_w + (n_buttons - 1).max(0) * gap);
+    if bx < margin {
+        bx = margin;
+    }
+    for (button_id, label_text) in req.buttons {
+        let text_w = wide(OsStr::new(*label_text));
+        let button = CreateWindowExW(
+            0,
+            button_class.as_ptr(),
+            text_w.as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW_STYLE,
+            bx,
+            by,
+            btn_w,
+            btn_h,
+            window,
+            (REVIEW_BTN_BASE + *button_id) as usize as HMENU,
+            instance,
+            null_mut(),
+        );
+        if button.is_null() {
+            DestroyWindow(window);
+            return Err("无法创建快捷方式复查按钮".to_owned());
+        }
+        SendMessageW(button, WM_SETFONT, state.font as WPARAM, 1);
+        state.buttons.push(*button_id);
+        bx += btn_w + gap;
+    }
+    EnableWindow(owner, 0);
+    ShowWindow(window, SW_SHOW);
+    UpdateWindow(window);
+    SetForegroundWindow(window);
+    if !state.list.is_null() {
+        SetFocus(state.list);
+    } else {
+        SetFocus(window);
+    }
     while !state.done {
         let mut message = MSG::default();
-        let received = unsafe { GetMessageW(&mut message, null_mut(), 0, 0) };
+        let received = GetMessageW(&mut message, null_mut(), 0, 0);
         if received <= 0 {
             state.done = true;
             break;
         }
-        let is_dialog_message = unsafe { IsDialogMessageW(window, &message) };
-        if is_dialog_message == 0 {
-            unsafe {
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
-        }
-    }
-    unsafe {
-        if IsWindow(window) != 0 {
+        if message.message == WM_KEYDOWN && message.wParam as u16 == VK_ESCAPE {
+            state.result_button = DIALOG_BUTTON_CLOSE;
+            state.done = true;
             DestroyWindow(window);
+            break;
         }
-        EnableWindow(owner, 1);
+        if IsDialogMessageW(window, &message) == 0 {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
     }
-    Ok(state.selected.take())
+    if IsWindow(window) != 0 {
+        DestroyWindow(window);
+    }
+    EnableWindow(owner, 1);
+    let checked = state
+        .checked
+        .clone()
+        .unwrap_or_else(|| req.rows.iter().map(|row| row.checked).collect());
+    let result_button = state.result_button;
+    DeleteObject(state.bg_brush as HGDIOBJ);
+    DeleteObject(state.font as HGDIOBJ);
+    Ok(ChecklistOutcome {
+        button_id: result_button,
+        checked,
+    })
+}
+
+/// v2.10.15: shows the dark checklist dialog (name / status / detail columns,
+/// checkbox per row, owner-drawn rounded dark buttons). Returns the clicked
+/// button id (0 = closed / Esc) together with the checkbox state of each row.
+pub fn checklist_dialog(
+    owner: HWND,
+    title: &str,
+    subtitle: &str,
+    buttons: &[(u16, &str)],
+    columns: &[(&str, i32)],
+    rows: &[DialogRow],
+) -> Result<ChecklistOutcome, String> {
+    let request = DialogRequest {
+        title,
+        subtitle,
+        buttons,
+        columns,
+        rows,
+        has_list: true,
+    };
+    unsafe { run_dialog(owner, &request) }
+}
+
+/// v2.10.15: dark message box replacement (Esc / X / Close button → 0).
+pub fn message_dialog(
+    owner: HWND,
+    title: &str,
+    message: &str,
+    buttons: &[(u16, &str)],
+) -> Result<u16, String> {
+    let request = DialogRequest {
+        title,
+        subtitle: message,
+        buttons,
+        columns: &[],
+        rows: &[],
+        has_list: false,
+    };
+    Ok(unsafe { run_dialog(owner, &request) }?.button_id)
+}
+
+/// v2.10.15: dark confirmation prompt; true only when the primary (OK) button
+/// was clicked (Esc / X / Cancel → false).
+pub fn confirm_dialog(
+    owner: HWND,
+    title: &str,
+    message: &str,
+    ok_label: &str,
+) -> Result<bool, String> {
+    let buttons = [
+        (DIALOG_BUTTON_PRIMARY, ok_label),
+        (DIALOG_BUTTON_CLOSE, "取消"),
+    ];
+    let id = message_dialog(owner, title, message, &buttons)?;
+    Ok(id == DIALOG_BUTTON_PRIMARY)
 }
 
 /// Scan desktop/public desktop and top-level .lnk files in all 2–5 numbered
-/// partition folders below `root`, then present one native prechecked checkbox list.
-/// Deletions always go to the recycle bin through `win32_shell`.
+/// partition folders below `root`, then present the dark duplicate checklist.
+/// Deletions always go to the recycle bin through `win32_shell`, after a dark
+/// confirmation prompt — never silently and never automatically.
 pub fn review_shortcuts(owner: HWND, root: &Path) -> Result<usize, String> {
     unsafe {
         let init = CoInitializeEx(null_mut(), 2);
@@ -1408,11 +1975,12 @@ fn review_shortcuts_initialized(owner: HWND, root: &Path) -> Result<usize, Strin
 
     let groups = duplicate_groups(records);
     if groups.is_empty() {
-        let text = wide(OsStr::new("没有找到重复快捷方式"));
-        let title = wide(OsStr::new("快捷方式复查"));
-        unsafe {
-            MessageBoxW(owner, text.as_ptr(), title.as_ptr(), 0);
-        }
+        let _ = message_dialog(
+            owner,
+            "快捷方式复查",
+            "没有找到重复快捷方式。",
+            &[(DIALOG_BUTTON_CLOSE, "关闭")],
+        );
         return Ok(0);
     }
 
@@ -1420,17 +1988,117 @@ fn review_shortcuts_initialized(owner: HWND, root: &Path) -> Result<usize, Strin
     for group in &groups {
         duplicates.extend(group.iter().skip(1).cloned());
     }
-    let Some(checked) = show_duplicate_checklist(owner, &duplicates)? else {
-        return Ok(0);
-    };
-
+    // v2.10.16: never pre-check anything — duplicate copies stay UNchecked so
+    // the user picks exactly which items to send to the recycle bin; nothing
+    // is ever deleted by default.
+    let mut checked: Vec<bool> = vec![false; duplicates.len()];
     let mut deleted = 0usize;
-    let mut errors = Vec::new();
-    for (item, should_delete) in duplicates.iter().zip(checked) {
-        if should_delete {
-            match crate::win32_shell::delete_to_recycle_bin(&item.path) {
-                Ok(()) => deleted += 1,
-                Err(error) => errors.push(format!("{}: {error}", item.path.display())),
+    let mut errors: Vec<String> = Vec::new();
+    loop {
+        if checked.len() != duplicates.len() {
+            checked.resize(duplicates.len(), false);
+        }
+        let rows: Vec<DialogRow> = duplicates
+            .iter()
+            .enumerate()
+            .map(|(index, item)| DialogRow {
+                name: safe_line(&item.display),
+                status: "重复副本".to_owned(),
+                detail: format!(
+                    "目标：{} 参数：{} 路径：{}",
+                    safe_line(&item.target),
+                    safe_line(&item.arguments),
+                    safe_line(&item.path.to_string_lossy())
+                ),
+                checked: checked[index],
+            })
+            .collect();
+        let outcome = checklist_dialog(
+            owner,
+            "快捷方式复查",
+            "请勾选要移入回收站的快捷方式（默认不勾选，不会自动删除）。删除前会再确认一次。",
+            &[
+                (DIALOG_BUTTON_DELETE, "删除选中"),
+                (DIALOG_BUTTON_CLOSE, "关闭"),
+            ],
+            &[("名称", 200), ("状态", 90), ("详情", 420)],
+            &rows,
+        )?;
+        checked = outcome.checked;
+        if outcome.button_id != DIALOG_BUTTON_DELETE {
+            break;
+        }
+        let chosen: Vec<usize> = checked
+            .iter()
+            .enumerate()
+            .filter(|(_, is_checked)| **is_checked)
+            .map(|(index, _)| index)
+            .collect();
+        if chosen.is_empty() {
+            let _ = message_dialog(
+                owner,
+                "快捷方式复查",
+                "请先勾选要删除的项",
+                &[(DIALOG_BUTTON_CLOSE, "关闭")],
+            );
+            continue;
+        }
+        // v2.10.16: the dark second confirmation lists the count AND names of
+        // the checked shortcuts before anything is moved to the recycle bin.
+        let mut name_lines = String::new();
+        for (position, index) in chosen.iter().enumerate() {
+            if position >= 8 {
+                name_lines.push_str(&format!("…另有 {} 个\n", chosen.len() - position));
+                break;
+            }
+            name_lines.push_str(&format!("• {}\n", safe_line(&duplicates[*index].display)));
+        }
+        let confirmed = confirm_dialog(
+            owner,
+            "移入回收站确认",
+            &format!(
+                "将选中的 {} 个快捷方式移入回收站？\n\n{}\n它们会移到回收站，可在回收站中还原；不会永久删除。",
+                chosen.len(),
+                name_lines
+            ),
+            "移入回收站",
+        )?;
+        if !confirmed {
+            continue;
+        }
+        let paths: Vec<PathBuf> = chosen
+            .iter()
+            .map(|index| duplicates[*index].path.clone())
+            .collect();
+        match crate::win32_shell::delete_items_to_recycle_bin(&paths) {
+            Ok(()) => {
+                deleted += paths.len();
+                let mut removed = vec![false; duplicates.len()];
+                for index in &chosen {
+                    removed[*index] = true;
+                }
+                let mut new_duplicates = Vec::new();
+                let mut new_checked = Vec::new();
+                for (index, item) in duplicates.into_iter().enumerate() {
+                    if !removed[index] {
+                        new_duplicates.push(item);
+                        new_checked.push(checked.get(index).copied().unwrap_or(false));
+                    }
+                }
+                duplicates = new_duplicates;
+                checked = new_checked;
+                if duplicates.is_empty() {
+                    break;
+                }
+            }
+            Err(error) => {
+                errors.push(format!("{error}"));
+                let _ = message_dialog(
+                    owner,
+                    "删除失败",
+                    &format!("移入回收站失败：{error}"),
+                    &[(DIALOG_BUTTON_CLOSE, "关闭")],
+                );
             }
         }
     }

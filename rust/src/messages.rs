@@ -27,17 +27,22 @@ pub const WM_DEFER_EMBED: u32 = WM_APP_BASE + 32;
 pub const WM_MONITOR_UPDATE: u32 = WM_APP_BASE + 33;
 /// Posted after a genuine `TaskbarCreated` to run Explorer restart recovery.
 pub const WM_DEFER_SHELL_RECOVERY: u32 = WM_APP_BASE + 34;
+/// v2.10.18: posted by the background icon-fallback worker to the zone list
+/// view when a cached HICON became ready (or failed); the list view subclass
+/// only invalidates its client area so `WM_PAINT` redraws from memory cache.
+pub const WM_APP_ICON_READY: u32 = WM_APP_BASE + 35;
 /// Tray icon callback (`NOTIFYICONDATAW.uCallbackMessage`).
 pub const TRAY_MESSAGE: u32 = WM_APP_BASE + 41;
 /// Posted by a second instance to ask the running one to refresh.
 pub const WAKE_MESSAGE: u32 = WM_APP_BASE + 42;
 
 /// Every private message id; keep in sync with the constants above.
-pub const ALL_PRIVATE_MESSAGES: [u32; 6] = [
+pub const ALL_PRIVATE_MESSAGES: [u32; 7] = [
     WM_DIRECTORY_CHANGED,
     WM_DEFER_EMBED,
     WM_MONITOR_UPDATE,
     WM_DEFER_SHELL_RECOVERY,
+    WM_APP_ICON_READY,
     TRAY_MESSAGE,
     WAKE_MESSAGE,
 ];
@@ -47,6 +52,9 @@ pub const ALL_PRIVATE_MESSAGES: [u32; 6] = [
 const _: () = assert!(WM_DEFER_SHELL_RECOVERY != WM_MONITOR_UPDATE);
 const _: () = assert!(WM_DEFER_SHELL_RECOVERY != WM_DEFER_EMBED);
 const _: () = assert!(WM_DEFER_EMBED != WM_MONITOR_UPDATE);
+const _: () = assert!(WM_APP_ICON_READY != WM_MONITOR_UPDATE);
+const _: () = assert!(WM_APP_ICON_READY != WM_DEFER_SHELL_RECOVERY);
+const _: () = assert!(WM_APP_ICON_READY != TRAY_MESSAGE);
 
 #[cfg(test)]
 mod tests {

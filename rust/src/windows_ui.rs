@@ -3,6 +3,7 @@
 use crate::bounded_cache::BoundedCache;
 use crate::theme;
 use crate::win32_host;
+use crate::win32_icon_repair;
 use crate::win32_menu::{self, MenuEntry, MenuPlacement};
 use crate::win32_shell;
 use crate::win32_shortcut_review;
@@ -19,12 +20,17 @@ use laideskla::messages::{
     WM_DEFER_EMBED, WM_DEFER_SHELL_RECOVERY, WM_DIRECTORY_CHANGED, WM_MONITOR_UPDATE,
 };
 use laideskla::monitor::bar as monitor_bar;
+use laideskla::monitor::chart as monitor_chart;
+use laideskla::monitor::repaint::{monitor_update_plan, BackBufferState};
+use laideskla::native_zone::{self as nz, shell_host};
 use laideskla::partitions::{scan_block, scan_blocks};
+use laideskla::pill_board;
 use laideskla::recovery::{
     classify_taskbar_created, recovery_attempt_allowed, recovery_log_fields, RecoveryTrigger,
     TaskbarCreatedDisposition, MAX_RECOVERY_ATTEMPTS,
 };
 use laideskla::settings_layout;
+use laideskla::ui_watchdog;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::fs;
@@ -33,7 +39,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -41,15 +47,21 @@ use windows_sys::Win32::Foundation::{
     GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW,
-    Ellipse, EndPaint, FillRect, GetDC, GetSysColor, GetTextExtentPoint32W, InvalidateRect,
-    Polygon, ReleaseDC, RoundRect, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
-    CLEARTYPE_QUALITY, COLOR_DESKTOP, DEFAULT_CHARSET, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, PAINTSTRUCT, TRANSPARENT,
+    BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
+    CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW,
+    Ellipse, EndPaint, FillRect, GdiFlush, GetDC, GetGlyphOutlineW, GetSysColor,
+    GetTextExtentPoint32W, GetTextMetricsW, InvalidateRect, Polygon, ReleaseDC, RoundRect,
+    ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER,
+    ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLEARTYPE_QUALITY,
+    COLOR_DESKTOP, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, GGO_METRICS, GLYPHMETRICS, HBITMAP, HBRUSH,
+    HDC, HFONT, HGDIOBJ, PAINTSTRUCT, SRCCOPY, TEXTMETRICW, TRANSPARENT,
 };
+use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::Controls::{
     InitCommonControlsEx, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, NMTTDISPINFOW, TOOLTIPS_CLASSW,
     TTF_SUBCLASS, TTM_ADDTOOLW, TTM_DELTOOLW, TTM_SETMAXTIPWIDTH, TTN_GETDISPINFOW, TTS_ALWAYSTIP,
@@ -64,32 +76,39 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{
-    SHGetFileInfoW, SHGetFolderPathW, ShellExecuteW, ABN_POSCHANGED, CSIDL_DESKTOPDIRECTORY,
-    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFP_TYPE_CURRENT,
+    SHBrowseForFolderW, SHGetFileInfoW, SHGetFolderPathW, SHGetPathFromIDListW, ShellExecuteW,
+    ABN_POSCHANGED, BFFM_INITIALIZED, BFFM_SETSELECTIONW, BIF_EDITBOX, BIF_NEWDIALOGSTYLE,
+    BIF_RETURNONLYFSDIRS, BROWSEINFOW, CSIDL_DESKTOPDIRECTORY, SHFILEINFOW, SHGFI_ICON,
+    SHGFI_LARGEICON, SHGFP_TYPE_CURRENT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW,
-    DrawIconEx, GetClassNameW, GetClientRect, GetCursorPos, GetDlgCtrlID, GetDlgItem,
-    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, IsChild, IsWindow, IsWindowVisible, KillTimer,
-    MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, DI_NORMAL, ES_AUTOHSCROLL,
-    GWLP_WNDPROC, GWL_EXSTYLE, LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LWA_ALPHA,
-    MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO, MSG, SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOZORDER,
-    SW_HIDE, SW_SHOW, SW_SHOWNA, SW_SHOWNORMAL, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
-    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DISPLAYCHANGE, WM_DRAWITEM,
-    WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_NOTIFY, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    DrawIconEx, EnumChildWindows, FindWindowW, GetClassNameW, GetClientRect, GetCursorPos,
+    GetDlgCtrlID, GetDlgItem, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsChild, IsWindow,
+    IsWindowVisible, KillTimer, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage,
+    RegisterClassW, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, CS_DBLCLKS,
+    CS_HREDRAW, CS_VREDRAW, DI_NORMAL, ES_AUTOHSCROLL, EVENT_OBJECT_REORDER,
+    EVENT_SYSTEM_FOREGROUND, GWLP_WNDPROC, GWL_EXSTYLE, GW_HWNDPREV, HTCLIENT, HWND_TOPMOST,
+    LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LWA_ALPHA, MB_ICONERROR, MB_ICONWARNING,
+    MB_OK, MB_YESNO, MINMAXINFO, MSG, SM_CXSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOREDRAW, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNA,
+    SW_SHOWNORMAL, ULW_ALPHA, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE,
+    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DISPLAYCHANGE, WM_DRAWITEM, WM_ENDSESSION, WM_ERASEBKGND,
+    WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_NOTIFY, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED, WS_CAPTION, WS_CHILD,
+    WS_EX_CLIENTEDGE, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
 #[link(name = "user32")]
 unsafe extern "system" {
     fn SetCapture(hwnd: HWND) -> HWND;
+    fn GetCapture() -> HWND;
     fn ReleaseCapture() -> i32;
     fn GetKeyState(key: i32) -> i16;
     fn RegisterHotKey(hwnd: HWND, id: i32, modifiers: u32, key: u32) -> i32;
@@ -154,6 +173,15 @@ const BAR_HEIGHT_DIP: i32 = 28;
 /// OLE drop-target registration; OLE initialization is deferred so it never
 /// blocks the first frame (v2.9.3 startup audit).
 static DEFER_DROP_REGISTRATION: AtomicBool = AtomicBool::new(true);
+/// Set once the top bar's first frame is on screen; only then are the native
+/// Shell views attached inside their host windows, so the cold start never
+/// blocks the status bar's first paint (v2.10.0).
+static NATIVE_VIEWS_READY: AtomicBool = AtomicBool::new(false);
+/// Solid/fallback background colour of the native zone hosts; follows the
+/// active dark/light palette (dark keeps the accepted #252c28 tint).
+fn zone_color() -> u32 {
+    pal().box_bg.unwrap_or(0x0028_2c25)
+}
 /// Active dark/light palette (v2.9.3 themeMode). Colour roles live in
 /// `theme::DARK` / `theme::LIGHT`; every paint path reads them through `pal()`.
 fn pal() -> &'static theme::Palette {
@@ -211,6 +239,37 @@ unsafe fn ui_font_face(dpi: u32, size_dip: i32, weight: i32, symbol: bool) -> HF
     cache.insert((dpi, size_dip, weight, symbol), font as usize);
     font
 }
+/// v2.10.19: grayscale-antialiased font cache keyed by physical pixel height
+/// (the taskbar-left layered canvas fills the real taskbar rows). ClearType is
+/// never used: glyph masks are composited into the premultiplied ARGB canvas.
+type FontAaKey = (i32, i32);
+static FONT_AA_CACHE: OnceLock<Mutex<HashMap<FontAaKey, usize>>> = OnceLock::new();
+unsafe fn ui_font_aa_px(font_px: i32, weight: i32) -> HFONT {
+    let font_px = font_px.max(1);
+    let cache = FONT_AA_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut cache = cache.lock().unwrap();
+    if let Some(font) = cache.get(&(font_px, weight)) {
+        return *font as HFONT;
+    }
+    let font = CreateFontW(
+        -font_px,
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        0,
+        0,
+        ANTIALIASED_QUALITY as u32,
+        0,
+        wide(FONT_FACE).as_ptr(),
+    );
+    cache.insert((font_px, weight), font as usize);
+    font
+}
 const TIMER_REFRESH: usize = 1;
 const TIMER_DEBOUNCE: usize = 2;
 const TIMER_RECONFIGURE: usize = 4;
@@ -227,6 +286,12 @@ const WTS_SESSION_UNLOCK: usize = 0x0008;
 const DBT_DEVICEARRIVAL: usize = 0x8000;
 const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
 const WM_CONTEXTMENU: u32 = 0x007b;
+const WM_CAPTURECHANGED: u32 = 0x0215;
+/// v2.10.18: activation / z-order re-assert trigger for the taskbar-left bar.
+const WM_ACTIVATEAPP: u32 = 0x001c;
+/// `WM_INITMENUPOPUP` (0x0117): sent to the owner window right before a popup
+/// menu is shown; v2.10.5 themes the `#32768` menu window on this message.
+const WM_INITMENUPOPUP: u32 = 0x0117;
 const MK_SHIFT: usize = 0x0004;
 const MK_CONTROL: usize = 0x0008;
 const CLASS_BAR: &str = "LaiDeskLaRustTopBarV22";
@@ -237,6 +302,7 @@ const CLASS_OVERFLOW: &str = "LaiDeskLaRustOverflowV27";
 const CLASS_TRAFFIC: &str = "LaiDeskLaRustTrafficV294";
 const CLASS_GPU: &str = "LaiDeskLaRustGpuV294";
 const CLASS_DISK: &str = "LaiDeskLaRustDiskV296";
+const CLASS_CPU: &str = "LaiDeskLaRustCpuV21025";
 const GLOBAL_SEARCH_HOTKEY_ID: i32 = 0x7f26;
 const SEARCH_EDIT_ID: usize = 3001;
 const SEARCH_LIST_ID: usize = 3002;
@@ -266,7 +332,7 @@ const BAR_WORK_W: i32 = 112;
 /// Left padding, badge size and badge-to-title gap (DIP) inside a top-bar button.
 const BAR_BADGE_LEFT_DIP: i32 = 5;
 const BAR_BADGE_SIZE_DIP: i32 = 15;
-const BAR_BADGE_GAP_DIP: i32 = 4; 
+const BAR_BADGE_GAP_DIP: i32 = 4;
 // Monitor line: fixed slots centred horizontally inside the empty middle band,
 // which starts 8 DIP right of the last partition button (block 4) and ends 8
 // DIP before the version slot (which sits left of the search box). The band
@@ -300,7 +366,14 @@ fn bar_work_x(
     date_format: monitor_bar::DateFormat,
     show_seconds: bool,
 ) -> i32 {
-    bar_clock_x(screen_width, dpi, font_base, twelve_hour, date_format, show_seconds) - 8
+    bar_clock_x(
+        screen_width,
+        dpi,
+        font_base,
+        twelve_hour,
+        date_format,
+        show_seconds,
+    ) - 8
         - BAR_WORK_W
 }
 fn bar_search_x(
@@ -311,7 +384,14 @@ fn bar_search_x(
     date_format: monitor_bar::DateFormat,
     show_seconds: bool,
 ) -> i32 {
-    bar_work_x(screen_width, dpi, font_base, twelve_hour, date_format, show_seconds) - 8
+    bar_work_x(
+        screen_width,
+        dpi,
+        font_base,
+        twelve_hour,
+        date_format,
+        show_seconds,
+    ) - 8
         - BAR_SEARCH_W
 }
 /// Right edge (DIP) of the right-cluster slot that sits left of the version
@@ -328,9 +408,23 @@ fn bar_cluster_anchor(
     show_search: bool,
 ) -> i32 {
     if show_search {
-        bar_search_x(screen_width, dpi, font_base, twelve_hour, date_format, show_seconds)
+        bar_search_x(
+            screen_width,
+            dpi,
+            font_base,
+            twelve_hour,
+            date_format,
+            show_seconds,
+        )
     } else {
-        bar_work_x(screen_width, dpi, font_base, twelve_hour, date_format, show_seconds)
+        bar_work_x(
+            screen_width,
+            dpi,
+            font_base,
+            twelve_hour,
+            date_format,
+            show_seconds,
+        )
     }
 }
 /// Left edge (DIP) of the font-scaled version label slot.
@@ -391,11 +485,24 @@ fn bar_block_at(
     show_seconds: bool,
 ) -> u8 {
     if x >= scale(
-        bar_work_x(screen_width, dpi, font_base, twelve_hour, date_format, show_seconds),
+        bar_work_x(
+            screen_width,
+            dpi,
+            font_base,
+            twelve_hour,
+            date_format,
+            show_seconds,
+        ),
         dpi,
     ) && x < scale(
-        bar_work_x(screen_width, dpi, font_base, twelve_hour, date_format, show_seconds)
-            + BAR_WORK_W,
+        bar_work_x(
+            screen_width,
+            dpi,
+            font_base,
+            twelve_hour,
+            date_format,
+            show_seconds,
+        ) + BAR_WORK_W,
         dpi,
     ) {
         return 5;
@@ -493,6 +600,8 @@ struct AppState {
     gpu_popup_hwnd: HWND,
     /// Disk details popup (left click on the top-bar DISK/硬盘 field, v2.9.6).
     disk_popup_hwnd: HWND,
+    /// v2.10.25: CPU details popup (CPU usage, temperature and curve).
+    cpu_popup_hwnd: HWND,
     settings_hwnd: HWND,
     /// Background sampling thread; `None` when the monitor line is switched off.
     monitor: Option<laideskla::monitor::MonitorThread>,
@@ -601,6 +710,24 @@ pub fn run(
         win32_system::system_prefers_dark(),
     ));
     let callback = unsafe { win32_host::register_appbar_message()? };
+    // v2.10.0 native Shell zones: the UI thread needs OLE initialized before
+    // any IShellView is created (the owner-drawn boxes used to do this through
+    // their drop target; native views skip that path).
+    let _ = win32_shell::initialize_probe_com();
+    shell_host::configure(
+        config.zone_alpha(),
+        zone_color(),
+        theme::is_dark(),
+        log_error,
+        startup_origin,
+    );
+    laideskla::native_zone::shell_menu::load_overrides(config.shell_context_menu_overrides());
+    log_error(&format!(
+        "native zones: configured alpha={} color=0x{:08x} positions=\"{}\"",
+        config.zone_alpha(),
+        zone_color(),
+        unsafe { shell_host::positions_path() }.display()
+    ));
     // One directory pass for all four blocks instead of four full root scans.
     let scan_started = Instant::now();
     let scans = scan_blocks(&root, &[2, 3, 4, 5]).unwrap_or_else(|error| {
@@ -632,6 +759,7 @@ pub fn run(
                     sub: part.id.sub,
                     path: part.path.clone(),
                     title: part.title.clone(),
+                    short_title: String::new(),
                     hidden: block != 5,
                     locked: false,
                     item_positions: BTreeMap::new(),
@@ -673,7 +801,12 @@ pub fn run(
         "startup: initialized {} box state(s)",
         boxes.len()
     ));
-    let layout = DesktopLayout::primary(width, bar_height, bottom, dpi);
+    let initial_top_reserve = if config.show_topbar() && !config.top_bar_on_taskbar_left() {
+        bar_height
+    } else {
+        0
+    };
+    let layout = DesktopLayout::primary(width, initial_top_reserve, bottom, dpi);
     for (block, box_state) in &mut boxes {
         sort_entries_by_positions(
             &mut box_state.entries,
@@ -716,6 +849,7 @@ pub fn run(
             traffic_popup_hwnd: null_mut(),
             gpu_popup_hwnd: null_mut(),
             disk_popup_hwnd: null_mut(),
+            cpu_popup_hwnd: null_mut(),
             settings_hwnd: null_mut(),
             monitor: None,
             tray_registered: false,
@@ -789,6 +923,74 @@ unsafe extern "system" fn shellmenu_probe_proc(
 /// Runs a menu action chosen from either the tray icon's right-click menu or
 /// the top bar's「来桌面啦」right-click menu. Both entry points share the same
 /// menu definition (`win32_system::tray_menu_entries`) and land here.
+/// v2.10.18: shared tray/top-bar context menu for the taskbar-left bar
+/// (used by `WM_RBUTTONUP` and `WM_CONTEXTMENU`). The state mutex is NOT held
+/// while the modal menu loop runs; stage + slow timing are logged.
+unsafe fn show_taskbar_left_menu(
+    hwnd: HWND,
+    screen_x: i32,
+    screen_y: i32,
+    dividers_shown: bool,
+    monitor_shown: bool,
+    watchdog_enabled: bool,
+) {
+    ui_watchdog::stage_enter(ui_watchdog::STAGE_TRAY_MENU);
+    let started = Instant::now();
+    let anchor = POINT {
+        x: screen_x,
+        y: screen_y,
+    };
+    log_error(&format!(
+        "tray-menu source=taskbar-left anchor=({},{}) enter=1",
+        anchor.x, anchor.y
+    ));
+    let action = win32_system::show_tray_menu_below(
+        hwnd,
+        anchor.x,
+        anchor.y,
+        dividers_shown,
+        monitor_shown,
+        watchdog_enabled,
+    );
+    ui_stage_log_exit(
+        ui_watchdog::STAGE_TRAY_MENU,
+        &format!("ms={}", started.elapsed().as_millis()),
+    );
+    log_error(&format!(
+        "tray-menu source=taskbar-left exit=1 ms={} action={:?}",
+        started.elapsed().as_millis(),
+        action
+    ));
+    dispatch_tray_action(hwnd, action);
+}
+
+/// v2.10.23 / v2.10.24: right-click on a taskbar-left zone chip / full-height
+/// zone button opens the exact same partition menu as the top-bar partition
+/// buttons (sub-partitions, 锁定/解锁, 选择文件夹…, zone-name toggle) — one
+/// shared implementation, so wording and behaviour can never drift apart.
+unsafe fn show_taskbar_left_zone_menu(hwnd: HWND, screen_x: i32, screen_y: i32, block: u8) {
+    ui_watchdog::stage_enter(ui_watchdog::STAGE_TRAY_MENU);
+    let started = Instant::now();
+    log_error(&format!(
+        "tray-menu source=taskbar-left-zone block={block} anchor=({screen_x},{screen_y}) enter=1"
+    ));
+    show_partition_menu(
+        hwnd,
+        block,
+        POINT {
+            x: screen_x,
+            y: screen_y,
+        },
+    );
+    ui_stage_log_exit(
+        ui_watchdog::STAGE_TRAY_MENU,
+        &format!(
+            "ms={} source=taskbar-left-zone block={block}",
+            started.elapsed().as_millis()
+        ),
+    );
+}
+
 unsafe fn dispatch_tray_action(hwnd: HWND, action: win32_system::TrayAction) {
     match action {
         win32_system::TrayAction::ToggleBar => toggle_bar(hwnd),
@@ -841,9 +1043,28 @@ unsafe fn dispatch_tray_action(hwnd: HWND, action: win32_system::TrayAction) {
                 log_error(&format!("shortcut review: {e}"));
             }
         }
+        win32_system::TrayAction::RepairBrokenIcons => {
+            let root = state().lock().unwrap().root.clone();
+            match win32_icon_repair::repair_broken_icons(hwnd, &root, log_error) {
+                Ok(outcome) => log_error(&format!(
+                    "icon-repair outcome scanned={} fixed={} ambiguous={} not_found={} skipped={}",
+                    outcome.scanned,
+                    outcome.fixed.len(),
+                    outcome.ambiguous.len(),
+                    outcome.not_found.len(),
+                    outcome.skipped.len()
+                )),
+                Err(error) => log_error(&format!("icon repair: {error}")),
+            }
+        }
         win32_system::TrayAction::OpenSettings => show_settings(hwnd),
         win32_system::TrayAction::OpenAbout => open_settings_page(hwnd, SETTINGS_PAGE_ABOUT),
+        win32_system::TrayAction::ToggleZoneName => toggle_zone_name_mode(),
         win32_system::TrayAction::Exit => {
+            // v2.10.5: persist all four zones right before the top bar (and
+            // with it WM_DESTROY -> shell_host::shutdown) is destroyed; the
+            // shutdown save remains as the final safety net.
+            shell_host::save_all("tray-exit");
             DestroyWindow(hwnd);
         }
         win32_system::TrayAction::None => {}
@@ -977,6 +1198,7 @@ unsafe fn message_loop(startup_origin: Instant) -> Result<(), String> {
     register_class(instance, CLASS_TRAFFIC, Some(traffic_popup_proc))?;
     register_class(instance, CLASS_GPU, Some(gpu_popup_proc))?;
     register_class(instance, CLASS_DISK, Some(disk_popup_proc))?;
+    register_class(instance, CLASS_CPU, Some(cpu_popup_proc))?;
     let bar = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
         wide(CLASS_BAR).as_ptr(),
@@ -1022,7 +1244,11 @@ unsafe fn message_loop(startup_origin: Instant) -> Result<(), String> {
         let mut s = state().lock().unwrap();
         s.layout = DesktopLayout::primary(
             width,
-            if show_bar { height } else { 0 },
+            if show_bar && !s.config.top_bar_on_taskbar_left() {
+                height
+            } else {
+                0
+            },
             s.work_bottom,
             s.dpi,
         );
@@ -1088,7 +1314,7 @@ unsafe fn message_loop(startup_origin: Instant) -> Result<(), String> {
         );
         // EM_SETMARGINS: C# SearchBox Padding 24,2,6,2 (magnifier + hint
         // overlay on the left, drawn in search_edit_proc WM_PAINT because
-        // the EDIT cue banner does not render without a comctl32 v6
+        // the EDIT App banner does not render without a comctl32 v6
         // manifest).
         let left = scale(24, dpi) as isize;
         let right = scale(6, dpi) as isize;
@@ -1098,11 +1324,20 @@ unsafe fn message_loop(startup_origin: Instant) -> Result<(), String> {
     startup_log(startup_origin, "search edit created");
     log_error("stage: create_boxes");
     // Only boxes visible on the first frame are created before ShowWindow;
+    // v2.10.18: start the background icon-fallback worker pool and cache the
+    // generic white-paper reference BEFORE any zone is painted, so
+    // NM_CUSTOMDRAW never calls Shell/COM extraction (v2.10.17 hang risk).
+    nz::icon_fallback::warm_icon_fallback();
+    startup_log(startup_origin, "icon-fallback workers started");
     // hidden blocks are deferred until after the first frame is painted.
     create_boxes(instance, false)?;
     startup_log(startup_origin, "visible partition boxes created");
+    let (taskbar_left, _) = {
+        let s = state().lock().unwrap();
+        (s.config.top_bar_on_taskbar_left(), s.config.show_search())
+    };
     log_error("stage: before appbar");
-    if show_bar {
+    if show_bar && !taskbar_left {
         win32_host::register_appbar(bar, width, height, callback)?;
         state().lock().unwrap().appbar_registered = true;
         let snapshot = current_geometry(bar);
@@ -1111,6 +1346,19 @@ unsafe fn message_loop(startup_origin: Instant) -> Result<(), String> {
             .unwrap()
             .geometry
             .note_applied(snapshot, Instant::now());
+    } else if show_bar && taskbar_left {
+        // v2.10.17 §8: embed in the taskbar's left blank area, no top AppBar.
+        let placed = place_bar_taskbar_left(bar, dpi);
+        if !placed {
+            // Graceful fallback: classic top AppBar so the bar is never lost.
+            win32_host::register_appbar(bar, width, height, callback)?;
+            state().lock().unwrap().appbar_registered = true;
+            let work_bottom = state().lock().unwrap().work_bottom;
+            state().lock().unwrap().layout =
+                DesktopLayout::primary(width, height, work_bottom, dpi);
+        }
+        let snapshot = current_geometry(bar);
+        state().lock().unwrap().geometry.note_layout(snapshot);
     } else {
         let snapshot = current_geometry(bar);
         state().lock().unwrap().geometry.note_layout(snapshot);
@@ -1122,11 +1370,24 @@ unsafe fn message_loop(startup_origin: Instant) -> Result<(), String> {
         "startup: Explorer desktop view embedded={embedded}"
     ));
     startup_log(startup_origin, "partition boxes embedded in desktop view");
-    ShowWindow(bar, if show_bar { SW_SHOW } else { SW_HIDE });
+    ShowWindow(bar, if show_bar { SW_SHOWNA } else { SW_HIDE });
     InvalidateRect(bar, null(), 1);
     if !edit.is_null() {
-        let show_search = state().lock().unwrap().config.show_search();
-        ShowWindow(edit, if show_search { SW_SHOW } else { SW_HIDE });
+        let (show_search, taskbar_left_now) = {
+            let s = state().lock().unwrap();
+            (
+                s.config.show_search(),
+                s.config.top_bar_on_taskbar_left() && !s.appbar_registered,
+            )
+        };
+        ShowWindow(
+            edit,
+            if show_search && !taskbar_left_now {
+                SW_SHOW
+            } else {
+                SW_HIDE
+            },
+        );
         InvalidateRect(edit, null(), 1);
     }
     // Force the first paint now so the bar (and visible boxes) appear before
@@ -1145,6 +1406,25 @@ unsafe fn message_loop(startup_origin: Instant) -> Result<(), String> {
     startup_log(
         startup_origin,
         "first frame visible (bar + visible boxes painted)",
+    );
+    // v2.10.0: now that the status bar has its first frame on screen, attach
+    // the native Shell views inside the visible hosts (cold start stays fast;
+    // item enumeration itself is asynchronous and polled from the 1 s tick).
+    NATIVE_VIEWS_READY.store(true, Ordering::Relaxed);
+    let visible_blocks = {
+        let s = state().lock().unwrap();
+        s.boxes
+            .iter()
+            .filter_map(|(&block, b)| (!b.hwnd.is_null() && !b.fence.hidden).then_some(block))
+            .collect::<Vec<_>>()
+    };
+    let visible_block_count = visible_blocks.len();
+    for block in visible_blocks {
+        attach_native_view(block);
+    }
+    startup_log(
+        startup_origin,
+        &format!("native zone views attached for {visible_block_count} visible block(s)"),
     );
     // Deferred: list entries and create windows/tooltips/drop targets for the
     // hidden boxes after the first frame is already on screen.
@@ -1208,8 +1488,25 @@ unsafe fn message_loop(startup_origin: Instant) -> Result<(), String> {
     SetTimer(bar, TIMER_FULLSCREEN, 250, None);
     log_error("stage: message loop");
     startup_log(startup_origin, "entering message loop");
+    // v2.10.18: diagnostics-only UI heartbeat watchdog (logs only; never kills,
+    // never shows a dialog). A hang now leaves `ui-watchdog stalled=1 ...`
+    // naming the blocked stage right after the last normal log line.
+    ui_watchdog::beat();
+    ui_watchdog::spawn_watchdog(log_error);
+    log_error(&format!(
+        "ui-watchdog started=1 stall_threshold_ms={} report_interval_ms={} stages={}",
+        ui_watchdog::STALL_THRESHOLD_MS,
+        ui_watchdog::STALL_REPORT_INTERVAL_MS,
+        ui_watchdog::STAGES.len()
+    ));
     let mut msg: MSG = zeroed();
     while GetMessageW(&mut msg, null_mut_hwnd(), 0, 0) > 0 {
+        // v2.10.0: route keyboard input through the armed zone's Shell view
+        // (IShellView::TranslateAccelerator) before normal dispatch; a
+        // consumed key never reaches TranslateMessage/DispatchMessage.
+        if shell_host::handle_key_message(&mut msg) {
+            continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -1277,7 +1574,26 @@ unsafe fn create_deferred_boxes(instance: HINSTANCE) {
     }
 }
 
+unsafe fn attach_native_view(block: u8) {
+    let info = {
+        let s = state().lock().unwrap();
+        s.boxes
+            .get(&block)
+            .map(|b| (b.hwnd, b.fence.path.clone(), b.fence.locked))
+    };
+    let Some((hwnd, path, locked)) = info else {
+        return;
+    };
+    if hwnd.is_null() || IsWindow(hwnd) == 0 {
+        return;
+    }
+    if let Err(error) = shell_host::attach_view(block, &path, locked) {
+        log_error(&format!("native zone attach block {block}: {error}"));
+    }
+}
+
 unsafe fn create_box_for_block(instance: HINSTANCE, block: u8) -> Result<(), String> {
+    let _ = instance;
     if state()
         .lock()
         .unwrap()
@@ -1287,52 +1603,34 @@ unsafe fn create_box_for_block(instance: HINSTANCE, block: u8) -> Result<(), Str
     {
         return Ok(());
     }
-    let hwnd = CreateWindowExW(
-        WS_EX_TOOLWINDOW,
-        wide(CLASS_BOX).as_ptr(),
-        wide("").as_ptr(),
-        WS_POPUP,
-        0,
-        0,
-        1,
-        1,
-        null_mut_hwnd(),
-        null_mut(),
-        instance,
-        null(),
-    );
-    if hwnd.is_null() {
-        return Err(format!("block {block} window creation failed"));
-    }
-    let visible = {
+    let alpha = state().lock().unwrap().config.zone_alpha();
+    // v2.10.0: blocks 2–5 are real Shell views hosted in a layered host
+    // window. Only the (cheap) host window is created here; the Shell view
+    // itself is attached after the first bar frame (or immediately for hosts
+    // created after startup / on Explorer recovery).
+    let hwnd = shell_host::create_host(block, alpha)
+        .map_err(|error| format!("block {block} native host creation failed: {error}"))?;
+    let (visible, path, locked) = {
         let mut s = state().lock().unwrap();
         let Some(b) = s.boxes.get_mut(&block) else {
             drop(s);
-            DestroyWindow(hwnd);
             return Err(format!("block {block} has no state"));
         };
         b.hwnd = hwnd;
-        !b.fence.hidden
+        b.tooltip_hwnd = null_mut();
+        b.tooltip_tool_ids.clear();
+        (!b.fence.hidden, b.fence.path.clone(), b.fence.locked)
     };
-    if visible {
-        // Hidden boxes skip tooltip creation until they are first shown.
-        match create_box_tooltip(hwnd, instance) {
-            Ok(tooltip_hwnd) => {
-                if let Some(b) = state().lock().unwrap().boxes.get_mut(&block) {
-                    b.tooltip_hwnd = tooltip_hwnd;
-                }
-                sync_box_tooltips(block);
-            }
-            Err(error) => log_error(&format!("block {block} tooltip: {error}")),
-        }
-    }
-    ShowWindow(hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
+    shell_host::set_host_visible(hwnd, visible, false);
     log_error(&format!(
-        "box window: block {block} hwnd={hwnd:p} visible={visible}"
+        "native zone host: block {block} hwnd={hwnd:p} visible={visible}"
     ));
-    if !DEFER_DROP_REGISTRATION.load(Ordering::Relaxed) {
-        if let Err(error) = win32_shell::register_drop_target(hwnd, drop_callback) {
-            log_error(&format!("register drop target for block {block}: {error}"));
+    if NATIVE_VIEWS_READY.load(Ordering::Relaxed) {
+        if visible {
+            shell_host::set_host_visible(hwnd, true, false);
+        }
+        if let Err(error) = shell_host::attach_view(block, &path, locked) {
+            log_error(&format!("native zone attach block {block}: {error}"));
         }
     }
     Ok(())
@@ -1350,6 +1648,12 @@ unsafe fn register_all_drop_targets() {
             .collect::<Vec<_>>()
     };
     for (block, hwnd) in windows {
+        // v2.10.0: native zone hosts embed a real Shell view whose own
+        // OLE drop handling (move/copy into the folder) must not be
+        // shadowed by the legacy owner-drawn box drop target.
+        if shell_host::is_zone_host(hwnd) {
+            continue;
+        }
         if let Err(error) = win32_shell::register_drop_target(hwnd, drop_callback) {
             log_error(&format!("register drop target for block {block}: {error}"));
         }
@@ -1400,6 +1704,10 @@ unsafe fn sync_box_tooltips(block: u8) {
         (b.hwnd, b.tooltip_hwnd)
     };
     if hwnd.is_null() || IsWindow(hwnd) == 0 {
+        return;
+    }
+    // Native Shell views render their own item tooltips/infotips.
+    if shell_host::is_zone_host(hwnd) {
         return;
     }
     let tooltip = if current_tooltip.is_null() || IsWindow(current_tooltip) == 0 {
@@ -1547,6 +1855,7 @@ unsafe fn ensure_embedded(force: bool) -> Result<bool, String> {
         let mut windows = Vec::new();
         for (&block, box_state) in &mut s.boxes {
             if !box_state.hwnd.is_null() && IsWindow(box_state.hwnd) == 0 {
+                shell_host::forget_if_dead(block);
                 box_state.hwnd = null_mut();
                 box_state.tooltip_hwnd = null_mut();
                 box_state.tooltip_tool_ids.clear();
@@ -1573,6 +1882,9 @@ unsafe fn ensure_embedded(force: bool) -> Result<bool, String> {
         }
     }
     state().lock().unwrap().defview_hwnd = def;
+    // Host window size/position may have changed (geometry, DPI,
+    // re-embed): refit every native Shell view to its host client rect.
+    shell_host::relayout_all();
     Ok(true)
 }
 
@@ -1610,6 +1922,644 @@ fn current_geometry(hwnd: HWND) -> GeometrySnapshot {
     )
 }
 
+// ---------------------------------------------------------------------------
+// v2.10.17 §8: taskbar-left status bar placement
+// ---------------------------------------------------------------------------
+
+const WS_EX_NOACTIVATE_U32: u32 = 0x0800_0000;
+
+struct TaskbarProbe {
+    hwnd: HWND,
+    rect: (i32, i32, i32, i32),
+    icon_left: Option<i32>,
+}
+
+struct IconAreaCollect {
+    taskbar_left: i32,
+    taskbar_w: i32,
+    min_left: Option<i32>,
+}
+
+unsafe extern "system" fn taskbar_icon_area_cb(
+    hwnd: HWND,
+    lparam: LPARAM,
+) -> windows_sys::core::BOOL {
+    let collect = &mut *(lparam as *mut IconAreaCollect);
+    if IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+    let mut buf = [0u16; 128];
+    let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    if len <= 0 {
+        return 1;
+    }
+    let class = String::from_utf16_lossy(&buf[..len as usize]);
+    let is_band = class.eq_ignore_ascii_case("Windows.UI.Composition.DesktopWindowContentBridge")
+        || class.eq_ignore_ascii_case("MSTaskSwWClass")
+        || class.eq_ignore_ascii_case("Start")
+        || class.eq_ignore_ascii_case("TaskListButton")
+        || class.eq_ignore_ascii_case("SearchBox");
+    if !is_band {
+        return 1;
+    }
+    let mut rc: RECT = zeroed();
+    if GetWindowRect(hwnd, &mut rc) == 0 {
+        return 1;
+    }
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    if w <= 0 || h <= 0 {
+        return 1;
+    }
+    // Ignore wrappers that span the whole taskbar; only the centered band /
+    // start button gives the real left edge of the icon cluster.
+    if w >= collect.taskbar_w * 9 / 10 {
+        return 1;
+    }
+    if rc.left > collect.taskbar_left + 1 && rc.left < collect.taskbar_left + collect.taskbar_w {
+        collect.min_left = Some(match collect.min_left {
+            Some(current) => current.min(rc.left),
+            None => rc.left,
+        });
+    }
+    1
+}
+
+/// v2.10.18: cache of the last cross-process `EnumChildWindows(Shell_TrayWnd)`
+/// icon-band discovery. `EnumChildWindows` is synchronous into Explorer's UI
+/// thread; v2.10.17 repeated it every 250 ms. The taskbar handle/rect are
+/// still checked on every tick (cheap), but the child enumeration only re-runs
+/// when the taskbar rect changed, the cached result is missing, or the cache
+/// is older than 2 s — cutting cross-process round-trips 8× while still
+/// following icon-growth / taskbar changes quickly.
+static TASKBAR_PROBE_CACHE: Mutex<Option<(usize, (i32, i32, i32, i32), Option<i32>, Instant)>> =
+    Mutex::new(None);
+const TASKBAR_ICON_BAND_CACHE_TTL: Duration = Duration::from_secs(2);
+
+/// Probes the primary Win11 taskbar: bottom-docked only, returns its rect and
+/// the left edge of the centered icon band (if discoverable).
+unsafe fn probe_taskbar() -> Option<TaskbarProbe> {
+    let class = wide("Shell_TrayWnd");
+    let hwnd = FindWindowW(class.as_ptr(), null());
+    if hwnd.is_null() || IsWindow(hwnd) == 0 {
+        return None;
+    }
+    let mut rc: RECT = zeroed();
+    if GetWindowRect(hwnd, &mut rc) == 0 {
+        return None;
+    }
+    let screen_h = GetSystemMetrics(windows_sys::Win32::UI::WindowsAndMessaging::SM_CYSCREEN);
+    if (rc.bottom - screen_h).abs() > 4 {
+        return None;
+    }
+    let taskbar_w = (rc.right - rc.left).max(1);
+    let rect = (rc.left, rc.top, rc.right, rc.bottom);
+    let now = Instant::now();
+    let cached = TASKBAR_PROBE_CACHE.lock().ok().and_then(|cache| {
+        cache
+            .as_ref()
+            .and_then(|(key_hwnd, key_rect, icon_left, at)| {
+                (*key_hwnd == hwnd as usize
+                    && *key_rect == rect
+                    && icon_left.is_some()
+                    && now.duration_since(*at) < TASKBAR_ICON_BAND_CACHE_TTL)
+                    .then_some(*icon_left)
+            })
+    });
+    let icon_left = if let Some(cached_left) = cached {
+        cached_left
+    } else {
+        let mut collect = IconAreaCollect {
+            taskbar_left: rc.left,
+            taskbar_w,
+            min_left: None,
+        };
+        EnumChildWindows(
+            hwnd,
+            Some(taskbar_icon_area_cb),
+            &mut collect as *mut IconAreaCollect as LPARAM,
+        );
+        if let Ok(mut cache) = TASKBAR_PROBE_CACHE.lock() {
+            *cache = Some((hwnd as usize, rect, collect.min_left, Instant::now()));
+        }
+        collect.min_left
+    };
+    Some(TaskbarProbe {
+        hwnd,
+        rect,
+        icon_left,
+    })
+}
+
+/// v2.10.20: window width computed from the real content (monitor rows /
+/// full monitor line + full zone names at the current font) plus modest
+/// padding — no hard-coded 430/540 DIP cap any more. `taskbar_left_geometry`
+/// still clamps it to the blank taskbar area left of the centered icon band,
+/// so the bar can never cover taskbar icons.
+unsafe fn taskbar_left_geometry_now(
+    hwnd: HWND,
+    dpi: u32,
+) -> Option<(TaskbarProbe, monitor_bar::TaskbarLeftGeometry)> {
+    let probe = probe_taskbar()?;
+    let min_px = monitor_bar::taskbar_dip_px(140, dpi).max(120);
+    let desired = taskbar_left_desired_width(hwnd, &probe, dpi).max(min_px);
+    let geo =
+        monitor_bar::taskbar_left_geometry(probe.rect, probe.icon_left, desired, min_px, dpi)?;
+    Some((probe, geo))
+}
+
+/// Moves the status-bar window into the taskbar's left blank area, same height
+/// as the taskbar, topmost, no-activate. Returns false when the taskbar is not
+/// usable (not bottom-docked / blank area too narrow).
+/// v2.10.18: detected taskbar light/dark mode (`SystemUsesLightTheme`), read
+/// when the taskbar-left bar is placed and on `WM_SETTINGCHANGE`. Win11's
+/// default dark taskbar is `0`/unset.
+static TASKBAR_LIGHT: AtomicBool = AtomicBool::new(false);
+
+unsafe fn taskbar_uses_light_theme_now() -> bool {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+    };
+    let subkey = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let mut key: HKEY = null_mut();
+    if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut key) != 0 {
+        return false;
+    }
+    let value_name = wide("SystemUsesLightTheme");
+    let mut value: u32 = 0;
+    let mut kind = 0u32;
+    let mut bytes = size_of::<u32>() as u32;
+    let status = RegQueryValueExW(
+        key,
+        value_name.as_ptr(),
+        null_mut(),
+        &mut kind,
+        &mut value as *mut u32 as *mut u8,
+        &mut bytes,
+    );
+    RegCloseKey(key);
+    let read = if status == 0 && kind == REG_DWORD {
+        Some(value)
+    } else {
+        None
+    };
+    monitor_bar::taskbar_left_is_light(read)
+}
+
+/// Re-reads the taskbar light/dark mode; returns `true` when it changed.
+unsafe fn refresh_taskbar_left_theme() -> bool {
+    let light = taskbar_uses_light_theme_now();
+    TASKBAR_LIGHT.swap(light, Ordering::Relaxed) != light
+}
+
+/// v2.10.19: applies or removes the layered style of the taskbar-left bar.
+/// `enabled`: `WS_EX_LAYERED` + `WS_EX_NOACTIVATE` (plus tool window and
+/// topmost); content is presented with `UpdateLayeredWindow` (32bpp
+/// premultiplied ARGB, `alpha = 1` background) — `SetLayeredWindowAttributes`
+/// is **never** used here, because `LWA_COLORKEY` pixels are 100 % click-
+/// through on Windows (v2.10.18 kept losing zone clicks and right-clicks fell
+/// through to the system taskbar menu). `disabled` (switch back to「顶部」):
+/// removes `WS_EX_LAYERED` and `WS_EX_NOACTIVATE` so the classic opaque bar
+/// paints normally again.
+unsafe fn apply_taskbar_left_layer(hwnd: HWND, enabled: bool) {
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    if enabled {
+        let new_ex = ex | WS_EX_NOACTIVATE_U32 | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED;
+        if new_ex != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex as isize);
+            TASKBAR_PRESENT_DIRTY.store(true, Ordering::Release);
+        }
+        TASKBAR_LEFT_ACTIVE.store(true, Ordering::Release);
+    } else {
+        let new_ex = ex & !(WS_EX_NOACTIVATE_U32 | WS_EX_LAYERED);
+        if new_ex != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex as isize);
+        }
+        TASKBAR_LEFT_ACTIVE.store(false, Ordering::Release);
+        TASKBAR_PRESENT_DIRTY.store(true, Ordering::Release);
+        // Leaving taskbar-left mode: drop the WinEvent hooks cleanly.
+        if TASKBAR_HOOK_FG.load(Ordering::Acquire) != 0 {
+            uninstall_taskbar_winevent_hook();
+        }
+    }
+}
+
+/// v2.10.18 Z-order guard (steering fix #2): in taskbar-left mode the Win11
+/// taskbar (`Shell_TrayWnd`) is itself topmost; clicking the taskbar raises it
+/// to the top of the topmost band, which pushes our `WS_EX_TOPMOST` bar
+/// underneath the translucent taskbar (the bar appears to vanish / only its
+/// dark area shows through). Walk up the Z-order from our bar (`GW_HWNDPREV`)
+/// and, when `Shell_TrayWnd` is anywhere above us, raise the bar back to the
+/// top of the topmost band with `SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|
+/// SWP_SHOWWINDOW`, then force a full `InvalidateRect(TRUE) + UpdateWindow`
+/// repaint so the content is never left blank/black.
+static TASKBAR_ZORDER_LOG_MS: AtomicU64 = AtomicU64::new(0);
+/// Re-entrancy guard: our own `SetWindowPos` re-enters
+/// `WM_WINDOWPOSCHANGED` → `ensure_taskbar_left_on_top`.
+static TASKBAR_ZORDER_REASSERTING: AtomicBool = AtomicBool::new(false);
+/// v2.10.21: zero-latency Z-order guard state. `SetWinEventHook`
+/// (`WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS`) watches
+/// `EVENT_SYSTEM_FOREGROUND` and `EVENT_OBJECT_REORDER` while the bar lives in
+/// taskbar-left mode; when the taskbar raises itself above us the callback
+/// immediately calls `ensure_taskbar_left_on_top` (no 0–250 ms timer wait).
+/// No cross-process owner is set on `Shell_TrayWnd`. Hooks are removed on
+/// leaving taskbar-left mode / WM_DESTROY.
+static TASKBAR_HOOK_FG: AtomicIsize = AtomicIsize::new(0);
+static TASKBAR_HOOK_REORDER: AtomicIsize = AtomicIsize::new(0);
+static TASKBAR_WINEVENT_BAR: AtomicIsize = AtomicIsize::new(0);
+static TASKBAR_LEFT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TASKBAR_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+
+unsafe fn shell_tray_window() -> HWND {
+    let cached = TASKBAR_TRAY_HWND.load(Ordering::Relaxed) as HWND;
+    if !cached.is_null() && IsWindow(cached) != 0 {
+        return cached;
+    }
+    let class = wide("Shell_TrayWnd");
+    let tray = FindWindowW(class.as_ptr(), null());
+    if tray.is_null() || IsWindow(tray) == 0 {
+        TASKBAR_TRAY_HWND.store(0, Ordering::Relaxed);
+        null_mut()
+    } else {
+        TASKBAR_TRAY_HWND.store(tray as isize, Ordering::Relaxed);
+        tray
+    }
+}
+
+/// v2.10.21: WinEvent callback. Runs on the UI thread's message loop
+/// (WINEVENT_OUTOFCONTEXT). Every event is filtered to the taskbar / desktop
+/// hierarchy, then a cheap Z-order check either returns at once (bar already
+/// above) or raises it with `SWP_NOREDRAW|SWP_NOSENDCHANGING`.
+unsafe extern "system" fn taskbar_winevent_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if !TASKBAR_LEFT_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let bar = TASKBAR_WINEVENT_BAR.load(Ordering::Acquire) as HWND;
+    if bar.is_null() || IsWindow(bar) == 0 || IsWindowVisible(bar) == 0 {
+        return;
+    }
+    if event == EVENT_SYSTEM_FOREGROUND {
+        // Any foreground change can coincide with the taskbar raising itself;
+        // ensure() decides with a read-only Z-order walk.
+    } else if event == EVENT_OBJECT_REORDER {
+        if !hwnd.is_null() {
+            let tray = TASKBAR_TRAY_HWND.load(Ordering::Relaxed) as HWND;
+            let mut relevant = !tray.is_null() && hwnd == tray;
+            if !relevant {
+                let mut name = [0u16; 64];
+                let len = GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32);
+                if len > 0 {
+                    let class = String::from_utf16_lossy(&name[..len as usize]);
+                    relevant = matches!(
+                        class.as_str(),
+                        "Shell_TrayWnd"
+                            | "Shell_SecondaryTrayWnd"
+                            | "Progman"
+                            | "WorkerW"
+                            | "SHELLDLL_DefView"
+                            | "#32769"
+                    );
+                }
+            }
+            if !relevant {
+                return;
+            }
+        }
+    } else {
+        return;
+    }
+    let _ = ensure_taskbar_left_on_top(bar, "winevent");
+}
+
+unsafe fn install_taskbar_winevent_hook(hwnd: HWND) {
+    TASKBAR_WINEVENT_BAR.store(hwnd as isize, Ordering::Release);
+    TASKBAR_LEFT_ACTIVE.store(true, Ordering::Release);
+    let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+    if TASKBAR_HOOK_FG.load(Ordering::Acquire) == 0 {
+        let hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            null_mut(),
+            Some(taskbar_winevent_proc),
+            0,
+            0,
+            flags,
+        );
+        TASKBAR_HOOK_FG.store(hook as isize, Ordering::Release);
+        log_error(&format!(
+            "topbar-zorder winevent-installed event=foreground hook=0x{:x}",
+            hook as usize
+        ));
+    }
+    if TASKBAR_HOOK_REORDER.load(Ordering::Acquire) == 0 {
+        let hook = SetWinEventHook(
+            EVENT_OBJECT_REORDER,
+            EVENT_OBJECT_REORDER,
+            null_mut(),
+            Some(taskbar_winevent_proc),
+            0,
+            0,
+            flags,
+        );
+        TASKBAR_HOOK_REORDER.store(hook as isize, Ordering::Release);
+        log_error(&format!(
+            "topbar-zorder winevent-installed event=reorder hook=0x{:x}",
+            hook as usize
+        ));
+    }
+}
+
+unsafe fn uninstall_taskbar_winevent_hook() {
+    TASKBAR_LEFT_ACTIVE.store(false, Ordering::Release);
+    for slot in [&TASKBAR_HOOK_FG, &TASKBAR_HOOK_REORDER] {
+        let raw = slot.swap(0, Ordering::AcqRel) as HWINEVENTHOOK;
+        if !raw.is_null() {
+            UnhookWinEvent(raw);
+            log_error(&format!(
+                "topbar-zorder winevent-removed hook=0x{:x}",
+                raw as usize
+            ));
+        }
+    }
+    TASKBAR_WINEVENT_BAR.store(0, Ordering::Release);
+}
+
+/// True when `tray` is above `hwnd` in the topmost Z-order.
+unsafe fn tray_is_above_bar(hwnd: HWND, tray: HWND) -> bool {
+    let mut cursor = hwnd;
+    for _ in 0..128 {
+        let prev = GetWindow(cursor, GW_HWNDPREV);
+        if prev.is_null() {
+            return false;
+        }
+        if prev == tray {
+            return true;
+        }
+        cursor = prev;
+    }
+    false
+}
+
+/// Raises the taskbar-left bar above `Shell_TrayWnd` when the taskbar moved in
+/// front and forces a complete repaint. Returns `true` when it re-raised.
+/// Cheap enough for the 250 ms timer (a short Z-order walk, no messages sent
+/// while any state lock is held — callers never hold one).
+unsafe fn ensure_taskbar_left_on_top(hwnd: HWND, reason: &str) -> bool {
+    if hwnd.is_null() || IsWindow(hwnd) == 0 {
+        return false;
+    }
+    if TASKBAR_ZORDER_REASSERTING.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let tray = shell_tray_window();
+    if tray.is_null() || !tray_is_above_bar(hwnd, tray) {
+        TASKBAR_ZORDER_REASSERTING.store(false, Ordering::Release);
+        return false;
+    }
+    // v2.10.20 anti-flicker: raise the layered window with SWP_NOREDRAW and
+    // SWP_NOSENDCHANGING and do NOT invalidate/repaint it. The layered surface
+    // (UpdateLayeredWindow) is retained by DWM, so bringing it back above the
+    // taskbar needs no erase/repaint — the old InvalidateRect(bErase=TRUE) +
+    // SWP_SHOWWINDOW path was what made clicking the taskbar flash. No
+    // cross-process owner is set on Shell_TrayWnd (an owned window is
+    // destroyed together with its owner — an Explorer restart would kill our
+    // bar or corrupt the taskbar); SWP_NOSENDCHANGING also stops a
+    // WM_WINDOWPOSCHANGED feedback loop from re-entering this function.
+    SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOSENDCHANGING,
+    );
+    let now = ui_watchdog::now_ms();
+    let last = TASKBAR_ZORDER_LOG_MS.load(Ordering::Relaxed);
+    if last == 0 || now.saturating_sub(last) >= 100 {
+        TASKBAR_ZORDER_LOG_MS.store(now, Ordering::Relaxed);
+        log_error(&format!(
+            "topbar-zorder taskbar-left raised=1 source={reason} bar=0x{:x} tray=0x{:x} noredraw=1 repaint=0",
+            hwnd as usize, tray as usize
+        ));
+    }
+    TASKBAR_ZORDER_REASSERTING.store(false, Ordering::Release);
+    true
+}
+
+/// Forces a full repaint of the taskbar-left bar (after show/raise/mode
+/// switch) so it can never be left as an empty dark surface.
+unsafe fn repaint_taskbar_left(hwnd: HWND) {
+    if hwnd.is_null() || IsWindow(hwnd) == 0 {
+        return;
+    }
+    // v2.10.20 anti-flicker: bErase = FALSE (WM_ERASEBKGND returns 1 anyway);
+    // the layered surface is rebuilt atomically by UpdateLayeredWindow.
+    TASKBAR_PRESENT_DIRTY.store(true, Ordering::Release);
+    InvalidateRect(hwnd, null(), 0);
+    UpdateWindow(hwnd);
+}
+
+fn ui_stage_log_exit(stage: u8, extra: &str) {
+    let ms = ui_watchdog::stage_exit(stage);
+    if ms >= 100 {
+        log_error(&format!(
+            "ui-stage stage={} phase=exit ms={ms} slow=1 {extra}",
+            ui_watchdog::stage_name(stage)
+        ));
+    }
+}
+
+unsafe fn place_bar_taskbar_left(hwnd: HWND, dpi: u32) -> bool {
+    ui_watchdog::stage_enter(ui_watchdog::STAGE_TASKBAR_LEFT_PLACE);
+    log_error(&format!(
+        "ui-stage stage=taskbar-left-place phase=enter dpi={dpi} hwnd=0x{:x}",
+        hwnd as usize
+    ));
+    refresh_taskbar_left_theme();
+    let Some((probe, geo)) = taskbar_left_geometry_now(hwnd, dpi) else {
+        log_error(&format!(
+            "topbar-position mode=taskbar-left fallback=top reason=taskbar-unsupported dpi={dpi}"
+        ));
+        ui_stage_log_exit(ui_watchdog::STAGE_TASKBAR_LEFT_PLACE, "result=fallback-top");
+        log_error("ui-stage stage=taskbar-left-place phase=exit ms=0 result=fallback-top");
+        return false;
+    };
+    apply_taskbar_left_layer(hwnd, true);
+    SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        geo.x,
+        geo.y,
+        geo.width,
+        geo.height,
+        SWP_NOACTIVATE | SWP_FRAMECHANGED,
+    );
+    // v2.10.21: zero-latency Z-order hook right after placement (fresh layer
+    // state forces one real present).
+    *LAST_PRESENT.lock().unwrap() = None;
+    TASKBAR_PRESENT_DIRTY.store(true, Ordering::Release);
+    install_taskbar_winevent_hook(hwnd);
+    log_error(&format!(
+        "topbar-position mode=taskbar-left hwnd=0x{:x} rect=({},{},{},{}) taskbar=({},{},{},{}) icon_left={:?} row1_h={} row2_h={} dpi={dpi} light={} layered=alpha1 layout={}",
+        hwnd as usize,
+        geo.x,
+        geo.y,
+        geo.width,
+        geo.height,
+        probe.rect.0,
+        probe.rect.1,
+        probe.rect.2,
+        probe.rect.3,
+        probe.icon_left,
+        geo.row1_h,
+        geo.row2_h,
+        TASKBAR_LIGHT.load(Ordering::Relaxed) as u8,
+        state().lock().unwrap().config.taskbar_left_layout()
+    ));
+    // Z-order + full repaint right after placement (the first paint may run
+    // while the taskbar is mid-activation).
+    let _ = ensure_taskbar_left_on_top(hwnd, "place");
+    repaint_taskbar_left(hwnd);
+    ui_stage_log_exit(ui_watchdog::STAGE_TASKBAR_LEFT_PLACE, "result=placed");
+    log_error("ui-stage stage=taskbar-left-place phase=exit result=placed");
+    true
+}
+
+/// Applies the configured status-bar position immediately (settings combo):
+/// `taskbar-left` removes the top AppBar reservation and embeds the bar in the
+/// taskbar's left blank area; `top` restores the classic top AppBar, clock and
+/// search box.
+unsafe fn apply_top_bar_position(hwnd: HWND) -> Result<(), String> {
+    if hwnd.is_null() || IsWindow(hwnd) == 0 {
+        return Err("status-bar window is not available".to_owned());
+    }
+    let (
+        width,
+        height,
+        dpi,
+        bottom,
+        show_bar,
+        registered,
+        callback,
+        old_width,
+        old_height,
+        taskbar_left,
+    ) = {
+        let s = state().lock().unwrap();
+        (
+            s.screen_width,
+            s.bar_height,
+            s.dpi,
+            s.work_bottom,
+            s.config.show_topbar(),
+            s.appbar_registered,
+            s.appbar_callback,
+            s.screen_width,
+            s.bar_height,
+            s.config.top_bar_on_taskbar_left(),
+        )
+    };
+    let mut appbar_registered = registered;
+    let mut layout_top = 0i32;
+    let mut placed_taskbar = false;
+    ui_watchdog::stage_enter(ui_watchdog::STAGE_APPLY_POSITION);
+    if taskbar_left {
+        if registered {
+            win32_host::remove_appbar(hwnd, old_width, old_height, callback);
+            appbar_registered = false;
+        }
+        if show_bar {
+            placed_taskbar = place_bar_taskbar_left(hwnd, dpi);
+            if !placed_taskbar {
+                // Graceful fallback to the classic top bar (never squeeze icons).
+                // Fallback is opaque again: drop the layered colour-key style.
+                apply_taskbar_left_layer(hwnd, false);
+                match win32_host::register_appbar(hwnd, width, height, callback) {
+                    Ok(()) => {
+                        appbar_registered = true;
+                        layout_top = height;
+                    }
+                    Err(error) => log_error(&format!("topbar fallback top: {error}")),
+                }
+            }
+        }
+    } else {
+        if show_bar {
+            let result = if registered {
+                win32_host::position_appbar(hwnd, width, height, callback)
+            } else {
+                win32_host::register_appbar(hwnd, width, height, callback)
+            };
+            match result {
+                Ok(()) => {
+                    appbar_registered = true;
+                    layout_top = height;
+                }
+                Err(error) => log_error(&format!("AppBar reposition: {error}")),
+            }
+        } else if registered {
+            win32_host::remove_appbar(hwnd, old_width, old_height, callback);
+            appbar_registered = false;
+        }
+        // v2.10.18: back to the opaque top bar — remove WS_EX_LAYERED +
+        // WS_EX_NOACTIVATE so the colour-keyed taskbar-left style is gone.
+        apply_taskbar_left_layer(hwnd, false);
+    }
+    {
+        let mut s = state().lock().unwrap();
+        s.appbar_registered = appbar_registered;
+        s.layout = DesktopLayout::primary(width, layout_top, bottom, dpi);
+    }
+    let hidden = state().lock().unwrap().fullscreen_hidden;
+    // v2.10.21 anti-flicker: only call ShowWindow when visibility actually
+    // changes. Switching 顶部 → 任务栏左侧 on an already-visible window no
+    // longer issues a redundant SW_SHOWNA that could re-composite the frame.
+    let want_visible = show_bar && !hidden;
+    if (IsWindowVisible(hwnd) != 0) != want_visible {
+        ShowWindow(hwnd, if want_visible { SW_SHOWNA } else { SW_HIDE });
+    }
+    let (edit, show_search) = {
+        let s = state().lock().unwrap();
+        (s.search_hwnd, s.config.show_search())
+    };
+    if !edit.is_null() {
+        ShowWindow(
+            edit,
+            if show_search && !(taskbar_left && placed_taskbar) {
+                SW_SHOW
+            } else {
+                SW_HIDE
+            },
+        );
+    }
+    let _ = ensure_embedded(true);
+    InvalidateRect(hwnd, null(), 0);
+    let snapshot = current_geometry(hwnd);
+    {
+        let mut s = state().lock().unwrap();
+        if s.appbar_registered {
+            s.geometry.note_applied(snapshot, Instant::now());
+        } else {
+            s.geometry.note_layout(snapshot);
+        }
+    }
+    log_error(&format!(
+        "topbar-position applied mode={} show_bar={show_bar} appbar_registered={appbar_registered} layout_top={layout_top} taskbar_left={placed_taskbar} dpi={dpi}",
+        if taskbar_left { "taskbar-left" } else { "top" }
+    ));
+    ui_stage_log_exit(ui_watchdog::STAGE_APPLY_POSITION, "result=ok");
+    Ok(())
+}
+
 unsafe fn reconfigure_primary_geometry(
     hwnd: HWND,
     trigger: GeometryTrigger,
@@ -1620,7 +2570,7 @@ unsafe fn reconfigure_primary_geometry(
     let dpi = snapshot.dpi;
     let height = snapshot.bar_height;
     let bottom = snapshot.work_bottom;
-    let (old_width, old_height, registered, show_bar, hidden, callback) = {
+    let (old_width, old_height, registered, show_bar, hidden, callback, taskbar_left) = {
         let s = state().lock().unwrap();
         (
             s.screen_width,
@@ -1629,12 +2579,19 @@ unsafe fn reconfigure_primary_geometry(
             s.config.show_topbar(),
             s.fullscreen_hidden,
             s.appbar_callback,
+            s.config.top_bar_on_taskbar_left(),
         )
     };
     let rebuild = trigger == GeometryTrigger::ShellRecovery;
     if trigger == GeometryTrigger::Changed {
         let s = state().lock().unwrap();
-        let registration_current = registered == show_bar;
+        // In taskbar-left mode the bar must NOT be registered as a top AppBar
+        // (the top of the screen stays free for the partitions).
+        let registration_current = if taskbar_left {
+            !registered
+        } else {
+            registered == show_bar
+        };
         if !s.geometry.needs_apply(snapshot) && registration_current {
             // Equal geometry and the AppBar already matches the config: do not
             // rebuild it, do not recover, do not even log. This equality gate
@@ -1648,7 +2605,8 @@ unsafe fn reconfigure_primary_geometry(
         s.work_bottom = bottom;
         s.dpi = dpi;
         s.bar_height = height;
-        s.layout = DesktopLayout::primary(width, if show_bar { height } else { 0 }, bottom, dpi);
+        let top_reserve = if show_bar && !taskbar_left { height } else { 0 };
+        s.layout = DesktopLayout::primary(width, top_reserve, bottom, dpi);
         // AppBar positioning can synchronously send WM_WINDOWPOSCHANGED; keep
         // the callback from notifying a registration while it is being rebuilt.
         s.appbar_registered = false;
@@ -1657,28 +2615,49 @@ unsafe fn reconfigure_primary_geometry(
     if rebuild && registered && !hwnd.is_null() {
         win32_host::remove_appbar(hwnd, old_width, old_height, callback);
     }
-    let appbar_result = if hwnd.is_null() {
-        Err("status-bar window is not available for AppBar recovery".to_owned())
-    } else if show_bar {
-        if rebuild || !registered {
-            win32_host::register_appbar(hwnd, width, height, callback)
-        } else {
-            win32_host::position_appbar(hwnd, width, height, callback)
-        }
-    } else {
+    let mut appbar_registered = false;
+    if hwnd.is_null() {
+        log_error("AppBar reconfiguration: status-bar window is not available");
+    } else if taskbar_left {
         if registered {
             win32_host::remove_appbar(hwnd, old_width, old_height, callback);
         }
-        Ok(())
-    };
-    let appbar_registered = show_bar && appbar_result.is_ok();
-    if let Err(error) = &appbar_result {
-        log_error(&format!("AppBar reconfiguration: {error}"));
+        if show_bar {
+            if !place_bar_taskbar_left(hwnd, dpi) {
+                // Taskbar unusable → graceful fallback to the classic top bar.
+                apply_taskbar_left_layer(hwnd, false);
+                match win32_host::register_appbar(hwnd, width, height, callback) {
+                    Ok(()) => {
+                        appbar_registered = true;
+                        let mut s = state().lock().unwrap();
+                        s.layout = DesktopLayout::primary(width, height, bottom, dpi);
+                    }
+                    Err(error) => log_error(&format!("AppBar reconfiguration (fallback): {error}")),
+                }
+            }
+        }
+    } else if show_bar {
+        let appbar_result = if rebuild || !registered {
+            win32_host::register_appbar(hwnd, width, height, callback)
+        } else {
+            win32_host::position_appbar(hwnd, width, height, callback)
+        };
+        appbar_registered = appbar_result.is_ok();
+        if let Err(error) = &appbar_result {
+            log_error(&format!("AppBar reconfiguration: {error}"));
+        }
+        if rebuild {
+            appbar_result?;
+        }
+        // Back in「顶部」mode: make sure the taskbar-left layered colour key is off.
+        apply_taskbar_left_layer(hwnd, false);
+    } else if registered {
+        win32_host::remove_appbar(hwnd, old_width, old_height, callback);
+        apply_taskbar_left_layer(hwnd, false);
+    } else if !taskbar_left {
+        apply_taskbar_left_layer(hwnd, false);
     }
     state().lock().unwrap().appbar_registered = appbar_registered;
-    if rebuild && show_bar {
-        appbar_result?;
-    }
 
     if !hwnd.is_null() {
         ShowWindow(
@@ -1732,8 +2711,16 @@ unsafe fn reconfigure_primary_geometry(
         let right = scale(6, dpi) as isize;
         SendMessageW(edit, 0x00d3, 0x0001 | 0x0002, left | (right << 16));
         // v2.9.7: `showSearch = false` hides the search box; the bar paint then
-        // lets the monitor line use its width.
-        ShowWindow(edit, if show_search { SW_SHOW } else { SW_HIDE });
+        // lets the monitor line use its width. v2.10.17: taskbar-left mode has
+        // no search box either (the bar is only 2 compact rows).
+        ShowWindow(
+            edit,
+            if show_search && !taskbar_left {
+                SW_SHOW
+            } else {
+                SW_HIDE
+            },
+        );
         InvalidateRect(edit, null(), 0);
     }
     refresh_all();
@@ -1899,6 +2886,54 @@ unsafe fn check_fullscreen_and_shell_layer(hwnd: HWND) {
         }
         InvalidateRect(hwnd, null(), 0);
     }
+    // v2.10.17 §8: keep the taskbar-left bar glued to the taskbar's left blank
+    // area (taskbar resize / DPI / icon growth) and follow taskbar visibility.
+    let (taskbar_left, show_bar_now, dpi, hidden_now) = {
+        let s = state().lock().unwrap();
+        (
+            s.config.top_bar_on_taskbar_left(),
+            s.config.show_topbar(),
+            s.dpi,
+            s.fullscreen_hidden,
+        )
+    };
+    if taskbar_left && show_bar_now && !hidden_now && !hwnd.is_null() {
+        // v2.10.18: stage-trace the 250 ms probe so a Shell_TrayWnd stall shows
+        // up in the watchdog line; slow probes are logged (> 50 ms).
+        ui_watchdog::stage_enter(ui_watchdog::STAGE_TASKBAR_LEFT_PLACE);
+        let probe_started = Instant::now();
+        if let Some((probe, geo)) = taskbar_left_geometry_now(hwnd, dpi) {
+            let mut cur: RECT = zeroed();
+            GetWindowRect(hwnd, &mut cur);
+            if cur.left != geo.x
+                || cur.top != geo.y
+                || (cur.right - cur.left) != geo.width
+                || (cur.bottom - cur.top) != geo.height
+                || IsWindowVisible(probe.hwnd) == 0 && IsWindowVisible(hwnd) != 0
+            {
+                let _ = place_bar_taskbar_left(hwnd, dpi);
+                InvalidateRect(hwnd, null(), 0);
+            }
+            if IsWindowVisible(probe.hwnd) == 0 {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            } else if IsWindowVisible(hwnd) == 0 {
+                let _ = ShowWindow(hwnd, SW_SHOWNA);
+                repaint_taskbar_left(hwnd);
+            }
+            // v2.10.18: clicking the taskbar raises Shell_TrayWnd above our
+            // topmost bar; put the bar back on top and force a full repaint.
+            let _ = ensure_taskbar_left_on_top(hwnd, "timer");
+        }
+        let probe_ms = probe_started.elapsed().as_millis();
+        if probe_ms >= 50 {
+            log_error(&format!(
+                "ui-stage stage=taskbar-left-place phase=probe-exit ms={probe_ms} slow=1"
+            ));
+        }
+        let _ = ui_watchdog::stage_exit(ui_watchdog::STAGE_TASKBAR_LEFT_PLACE);
+        ui_watchdog::beat();
+    }
+    ui_watchdog::beat();
 }
 
 unsafe fn is_shell_desktop_window(hwnd: HWND) -> bool {
@@ -1923,8 +2958,9 @@ unsafe fn is_shell_desktop_window(hwnd: HWND) -> bool {
 unsafe fn refresh_all() {
     {
         let mut s = state().lock().unwrap();
-        for box_state in s.boxes.values_mut() {
+        for (&block, box_state) in s.boxes.iter_mut() {
             if !box_state.hwnd.is_null() && IsWindow(box_state.hwnd) == 0 {
+                shell_host::forget_if_dead(block);
                 box_state.hwnd = null_mut();
                 box_state.tooltip_hwnd = null_mut();
                 box_state.tooltip_tool_ids.clear();
@@ -1940,7 +2976,7 @@ unsafe fn refresh_all() {
     if layout_changed {
         let mut s = state().lock().unwrap();
         s.work_bottom = bottom;
-        let bar_offset = if s.config.show_topbar() {
+        let bar_offset = if s.config.show_topbar() && !s.config.top_bar_on_taskbar_left() {
             s.bar_height
         } else {
             0
@@ -1970,6 +3006,7 @@ unsafe fn refresh_all() {
                         sub: part.id.sub,
                         path: part.path.clone(),
                         title: part.title.clone(),
+                        short_title: String::new(),
                         hidden: block != 5,
                         locked: false,
                         item_positions: BTreeMap::new(),
@@ -1979,7 +3016,22 @@ unsafe fn refresh_all() {
         let Some(current) = current else {
             continue;
         };
-        let part = if let Some(part) = parts.iter().find(|part| part.id.sub == current.sub) {
+        // v2.10.22: a folder chosen via 「选择文件夹…」 stays bound even when
+        // the partition root scan has no matching numbered directory.
+        let custom_folder = {
+            let s = state().lock().unwrap();
+            s.config.fence_custom_folder(block, current.sub) && current.path.is_dir()
+        };
+        let part = if custom_folder {
+            Some(laideskla::partitions::Partition {
+                id: laideskla::partitions::PartitionId {
+                    block,
+                    sub: current.sub,
+                },
+                title: current.title.clone(),
+                path: current.path.clone(),
+            })
+        } else if let Some(part) = parts.iter().find(|part| part.id.sub == current.sub) {
             Some(part.clone())
         } else {
             let expired = {
@@ -2015,16 +3067,16 @@ unsafe fn refresh_all() {
         let Some(part) = part else {
             continue;
         };
-        let (create_window, config_changed, tooltips_changed) = {
+        let (create_window, config_changed, tooltips_changed, native_path_change) = {
             let mut s = state().lock().unwrap();
             s.missing_since.remove(&block);
             let columns = s.layout.columns(block);
             let positions = config_positions_for_sub(&s.config, block, part.id.sub);
             let mut changed_fence = None;
             let result = if let Some(b) = s.boxes.get_mut(&block) {
-                let binding_changed = b.fence.sub != part.id.sub
-                    || b.fence.path != part.path
-                    || b.fence.title != part.title;
+                let path_changed = b.fence.path != part.path;
+                let binding_changed =
+                    b.fence.sub != part.id.sub || path_changed || b.fence.title != part.title;
                 let mut tooltips_changed = binding_changed || layout_changed;
                 if b.fence.sub != part.id.sub {
                     b.fence.item_positions = positions;
@@ -2072,13 +3124,20 @@ unsafe fn refresh_all() {
                 if binding_changed {
                     changed_fence = Some(b.fence.clone());
                 }
-                (b.hwnd.is_null(), binding_changed, tooltips_changed)
+                let native_change = path_changed.then(|| (part.path.clone(), b.fence.locked));
+                (
+                    b.hwnd.is_null(),
+                    binding_changed,
+                    tooltips_changed,
+                    native_change,
+                )
             } else {
                 let fence = FenceInfo {
                     block,
                     sub: part.id.sub,
                     path: part.path.clone(),
                     title: part.title.clone(),
+                    short_title: s.config.fence_short_title_for(block, part.id.sub),
                     hidden: block != 5,
                     locked: false,
                     item_positions: positions,
@@ -2087,6 +3146,7 @@ unsafe fn refresh_all() {
                 sort_entries_by_positions(&mut entries, &fence.item_positions, columns);
                 let signature = entry_signature(&entries);
                 changed_fence = Some(fence.clone());
+                let new_locked = fence.locked;
                 s.boxes.insert(
                     block,
                     BoxState {
@@ -2102,7 +3162,7 @@ unsafe fn refresh_all() {
                         signature,
                     },
                 );
-                (true, true, true)
+                (true, true, true, Some((part.path.clone(), new_locked)))
             };
             if let Some(fence) = changed_fence {
                 s.config.update_fence(
@@ -2129,12 +3189,23 @@ unsafe fn refresh_all() {
         } else if tooltips_changed {
             sync_box_tooltips(block);
         }
+        if let Some((new_path, locked)) = native_path_change {
+            if let Err(error) = shell_host::switch_folder(block, &new_path, locked) {
+                log_error(&format!(
+                    "native zone binding change block {block}: {error}"
+                ));
+            }
+            attach_native_view(block);
+        }
     }
     let (bar, edit) = {
         let s = state().lock().unwrap();
         (s.bar_hwnd, s.search_hwnd)
     };
     let _ = ensure_embedded(false);
+    // 1 s native-zone observer: async item-count poll, steady item/selection/
+    // view-state logs and the foreground-change focus check.
+    shell_host::tick();
     if !bar.is_null() {
         InvalidateRect(bar, null(), 0);
     }
@@ -2413,16 +3484,108 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             0
         }
+        WM_ERASEBKGND => 1,
+        WM_CONTEXTMENU => {
+            // v2.10.18: keyboard / synthetic context-menu requests on the
+            // taskbar-left bar open the same shared tray menu as right-click.
+            let (taskbar_left, dividers_shown, monitor_shown, watchdog_enabled, dpi) = {
+                let s = state().lock().unwrap();
+                (
+                    s.config.top_bar_on_taskbar_left(),
+                    s.config.show_dividers(),
+                    s.config.show_monitor(),
+                    s.config.watchdog_enabled(),
+                    s.dpi,
+                )
+            };
+            if taskbar_left {
+                let mut pt = POINT { x: 0, y: 0 };
+                if lp == -1 {
+                    let _ = GetCursorPos(&mut pt);
+                } else {
+                    pt.x = (lp as u32 & 0xffff) as i16 as i32;
+                    pt.y = ((lp as u32 >> 16) & 0xffff) as i16 as i32;
+                    let _ = ClientToScreen(hwnd, &mut pt);
+                }
+                let mut client = pt;
+                let _ = ScreenToClient(hwnd, &mut client);
+                let zone = taskbar_left_snapshot(hwnd).plan.hit(client.x, client.y);
+                match zone {
+                    Some(monitor_bar::TaskbarLeftHit::Zone(block)) => {
+                        show_taskbar_left_zone_menu(hwnd, pt.x, pt.y, block)
+                    }
+                    _ => show_taskbar_left_menu(
+                        hwnd,
+                        pt.x,
+                        (pt.y - scale(30, dpi)).max(0),
+                        dividers_shown,
+                        monitor_shown,
+                        watchdog_enabled,
+                    ),
+                }
+            }
+            0
+        }
         WM_PAINT => {
             paint_topbar(hwnd);
             0
         }
+        WM_NCHITTEST => {
+            // v2.10.19: in taskbar-left mode every pixel (including the alpha=1
+            // background) must belong to our client area — never HTTRANSPARENT /
+            // HTCAPTION — so clicks and right-clicks stay on our bar and never
+            // reach the system taskbar beneath.
+            let taskbar_left_now = state().lock().unwrap().config.top_bar_on_taskbar_left();
+            if taskbar_left_now {
+                HTCLIENT as LRESULT
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+        }
         WM_LBUTTONUP => {
             let x = (lp as u32 & 0xffff) as i16 as i32;
+            let y = ((lp as u32 >> 16) & 0xffff) as i16 as i32;
+            // v2.10.17 §8 / v2.10.18 / v2.10.19: taskbar-left mode — zone
+            // chips (layout A) and full-height big buttons (layout B) switch
+            // partitions. Hit-testing reads the exact same pure `TaskbarLeftPlan`
+            // rects the layered paint uses.
+            let taskbar_left = {
+                let s = state().lock().unwrap();
+                s.config.top_bar_on_taskbar_left()
+            };
+            if taskbar_left {
+                let snapshot = taskbar_left_snapshot(hwnd);
+                match snapshot.plan.hit(x, y) {
+                    Some(monitor_bar::TaskbarLeftHit::Zone(block)) => {
+                        toggle_block_visibility(hwnd, block);
+                    }
+                    _ => {
+                        // v2.10.24: clicking a bordered monitor cell (CPU / GPU /
+                        // 内存 / 硬盘 / 网速) opens the same detail popup the top
+                        // bar uses, anchored above the taskbar.
+                        if let Some(cell) = snapshot.plan.monitor_cell_at(x, y) {
+                            let key = cell.key.clone();
+                            let mut pt = POINT {
+                                x: cell.rect.x + cell.rect.w / 2,
+                                y: cell.rect.y + cell.rect.h / 2,
+                            };
+                            let _ = ClientToScreen(hwnd, &mut pt);
+                            open_taskbar_monitor_detail(pt.x, &key);
+                        }
+                    }
+                }
+                return 0;
+            }
             // v2.9.4: a left click on the traffic readout opens the detailed
             // traffic popup, a left click on the GPU field opens the GPU details
             // popup; v2.9.6 adds the disk details popup on the DISK/硬盘 field.
             // Every other click goes to the partition buttons.
+            // v2.10.25: a left click on the CPU field opens the CPU details
+            // popup (usage + temperature curve) — same popup the taskbar-left
+            // CPU monitor cell opens.
+            if open_cpu_from_bar(hwnd, x) {
+                return 0;
+            }
             if open_traffic_from_bar(hwnd, x) {
                 return 0;
             }
@@ -2440,6 +3603,53 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_RBUTTONUP => {
             let x = (lp as u32 & 0xffff) as i16 as i32;
             let y = ((lp as u32 >> 16) & 0xffff) as i16 as i32;
+            // v2.10.17 §8: taskbar-left mode right-click shows the shared tray
+            // menu anchored at the bar's screen top-left.
+            // v2.10.18 hang fix: v2.10.17 evaluated `state().lock().unwrap().dpi`
+            // inline inside the `show_tray_menu_below(...)` call; that temporary
+            // MutexGuard lives until the end of the statement, i.e. it stayed
+            // held across the modal menu loop — the 250 ms WM_TIMER then
+            // deadlocked on `state().lock()` (same thread). Read `dpi` inside
+            // the tuple scope and drop the guard before calling the menu.
+            {
+                let (taskbar_left, dividers_shown, monitor_shown, watchdog_enabled, dpi) = {
+                    let s = state().lock().unwrap();
+                    (
+                        s.config.top_bar_on_taskbar_left(),
+                        s.config.show_dividers(),
+                        s.config.show_monitor(),
+                        s.config.watchdog_enabled(),
+                        s.dpi,
+                    )
+                };
+                if taskbar_left {
+                    let mut anchor = POINT { x: x.max(0), y: 0 };
+                    let _ = ClientToScreen(hwnd, &mut anchor);
+                    // v2.10.24: right-click on a zone chip / big button opens
+                    // the exact same partition menu as the top bar.
+                    match taskbar_left_snapshot(hwnd).plan.hit(x, y) {
+                        Some(monitor_bar::TaskbarLeftHit::Zone(block)) => {
+                            show_taskbar_left_zone_menu(
+                                hwnd,
+                                anchor.x,
+                                (anchor.y - scale(30, dpi)).max(0),
+                                block,
+                            );
+                        }
+                        _ => {
+                            show_taskbar_left_menu(
+                                hwnd,
+                                anchor.x,
+                                (anchor.y - scale(30, dpi)).max(0),
+                                dividers_shown,
+                                monitor_shown,
+                                watchdog_enabled,
+                            );
+                        }
+                    }
+                    return 0;
+                }
+            }
             let (dpi, screen_width, bar_height, dividers_shown, monitor_shown, watchdog_enabled) = {
                 let s = state().lock().unwrap();
                 (
@@ -2485,11 +3695,21 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             if x >= 0 && x < scale(BAR_BTN_X - 8, dpi) {
                 // Leftmost「来桌面啦」right-click: same shared tray menu,
                 // anchored just below the bar so it never covers the label.
+                // v2.10.18: all `state()` guards above were dropped before
+                // this call; the custom modal menu loop (GetMessage /
+                // DispatchMessage on this thread) can dispatch WM_TIMER /
+                // WM_PAINT freely without any lock held.
                 let mut anchor = POINT {
                     x: x.max(scale(8, dpi)),
                     y: bar_height,
                 };
                 let _ = ClientToScreen(hwnd, &mut anchor);
+                ui_watchdog::stage_enter(ui_watchdog::STAGE_TRAY_MENU);
+                let started = Instant::now();
+                log_error(&format!(
+                    "tray-menu source=topbar-left anchor=({},{}) enter=1",
+                    anchor.x, anchor.y
+                ));
                 let action = win32_system::show_tray_menu_below(
                     hwnd,
                     anchor.x,
@@ -2498,6 +3718,15 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     monitor_shown,
                     watchdog_enabled,
                 );
+                ui_stage_log_exit(
+                    ui_watchdog::STAGE_TRAY_MENU,
+                    &format!("ms={}", started.elapsed().as_millis()),
+                );
+                log_error(&format!(
+                    "tray-menu source=topbar-left exit=1 ms={} action={:?}",
+                    started.elapsed().as_millis(),
+                    action
+                ));
                 dispatch_tray_action(hwnd, action);
             } else if monitor_shown && in_monitor {
                 // Status-monitor area right-click: checkable per-item menu
@@ -2509,13 +3738,28 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     y: bar_height,
                 };
                 let _ = ClientToScreen(hwnd, &mut anchor);
-                if let Some(chosen) =
-                    win32_menu::show_menu(hwnd, &entries, MenuPlacement::BelowPoint(anchor))
-                {
+                ui_watchdog::stage_enter(ui_watchdog::STAGE_TRAY_MENU);
+                let started = Instant::now();
+                let chosen =
+                    win32_menu::show_menu(hwnd, &entries, MenuPlacement::BelowPoint(anchor));
+                ui_stage_log_exit(
+                    ui_watchdog::STAGE_TRAY_MENU,
+                    &format!("ms={} source=topbar-monitor", started.elapsed().as_millis()),
+                );
+                if let Some(chosen) = chosen {
                     handle_monitor_menu_choice(hwnd, chosen);
                 }
             } else {
-                bar_menu(hwnd, x, y);
+                ui_watchdog::stage_enter(ui_watchdog::STAGE_TRAY_MENU);
+                let started = Instant::now();
+                let _ = bar_menu(hwnd, x, y);
+                ui_stage_log_exit(
+                    ui_watchdog::STAGE_TRAY_MENU,
+                    &format!(
+                        "ms={} source=topbar-partition",
+                        started.elapsed().as_millis()
+                    ),
+                );
             }
             0
         }
@@ -2534,7 +3778,15 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             0
         }
         WM_TIMER if wp == TIMER_FULLSCREEN => {
+            let tick_started = Instant::now();
             check_fullscreen_and_shell_layer(hwnd);
+            ui_watchdog::beat();
+            let tick_ms = tick_started.elapsed().as_millis();
+            if tick_ms >= 250 {
+                log_error(&format!(
+                    "ui-slow timer=fullscreen elapsed_ms={tick_ms} threshold_ms=250"
+                ));
+            }
             0
         }
         WM_TIMER if wp == TIMER_RECONFIGURE => {
@@ -2552,7 +3804,7 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         // The sampler only says "a new snapshot is ready"; the paint reads it.
         WM_MONITOR_UPDATE => {
-            let (popup, gpu_popup, disk_popup) = {
+            let (popup, gpu_popup, disk_popup, cpu_popup, taskbar_left) = {
                 let s = state().lock().unwrap();
                 if s.shutting_down {
                     return 0;
@@ -2561,9 +3813,29 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     s.traffic_popup_hwnd,
                     s.gpu_popup_hwnd,
                     s.disk_popup_hwnd,
+                    s.cpu_popup_hwnd,
+                    s.config.top_bar_on_taskbar_left(),
                 )
             };
-            InvalidateRect(hwnd, null(), 0);
+            // v2.10.17 §8: taskbar-left bar is a compact 2-row surface — repaint
+            // the whole small window instead of the top-bar plan rectangle.
+            if taskbar_left {
+                InvalidateRect(hwnd, null(), 0);
+            } else {
+                // v2.10.0: flicker fix — invalidate only the monitor readout
+                // rectangle with bErase = FALSE (the bar paints in a GDI memory
+                // back buffer and never lets Windows erase its background).
+                let plan = monitor_invalidate_plan(hwnd);
+                if !plan.rect.is_empty() {
+                    let rect = RECT {
+                        left: plan.rect.left,
+                        top: plan.rect.top,
+                        right: plan.rect.right,
+                        bottom: plan.rect.bottom,
+                    };
+                    InvalidateRect(hwnd, &rect, plan.erase as i32);
+                }
+            }
             // Open detailed-traffic / GPU / disk details popups repaint live every second.
             if !popup.is_null() && IsWindow(popup) != 0 {
                 InvalidateRect(popup, null(), 0);
@@ -2574,11 +3846,26 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             if !disk_popup.is_null() && IsWindow(disk_popup) != 0 {
                 InvalidateRect(disk_popup, null(), 0);
             }
+            if !cpu_popup.is_null() && IsWindow(cpu_popup) != 0 {
+                InvalidateRect(cpu_popup, null(), 0);
+            }
             0
         }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
             // "Follow system" theme reacts to Windows personalisation changes.
             refresh_system_theme_if_needed();
+            // v2.10.18: the taskbar light/dark mode may have changed too.
+            let taskbar_left_now = state().lock().unwrap().config.top_bar_on_taskbar_left();
+            if taskbar_left_now {
+                let changed = refresh_taskbar_left_theme();
+                if changed {
+                    log_error(&format!(
+                        "topbar-position taskbar-left theme-refresh light={}",
+                        TASKBAR_LIGHT.load(Ordering::Relaxed) as u8
+                    ));
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
             // Same numbers inside the post-rebuild window are our own AppBar
             // echo: swallow them instead of scheduling another rebuild.
             let snapshot = current_geometry(hwnd);
@@ -2614,24 +3901,71 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             0
         }
         WM_WINDOWPOSCHANGED => {
-            let notify = {
+            let (notify, taskbar_left_now, visible_now, hidden_now) = {
                 let s = state().lock().unwrap();
-                s.appbar_registered
-                    .then_some((s.screen_width, s.bar_height, s.appbar_callback))
+                (
+                    s.appbar_registered.then_some((
+                        s.screen_width,
+                        s.bar_height,
+                        s.appbar_callback,
+                    )),
+                    s.config.top_bar_on_taskbar_left(),
+                    s.config.show_topbar(),
+                    s.fullscreen_hidden,
+                )
             };
             if let Some((width, height, callback)) = notify {
                 // Guard dropped first: SHAppBarMessage can synchronously
                 // re-enter this proc (ABN_POSCHANGED) which locks state.
                 win32_host::notify_appbar_window_pos_changed(hwnd, width, height, callback);
             }
-            DefWindowProcW(hwnd, msg, wp, lp)
+            let result = DefWindowProcW(hwnd, msg, wp, lp);
+            // v2.10.18: any Z-order change while in taskbar-left mode (taskbar
+            // activation, show-desktop, tray click) re-checks we stay above
+            // Shell_TrayWnd; a re-raise repaints fully (no black/blank bar).
+            if taskbar_left_now && visible_now && !hidden_now {
+                let _ = ensure_taskbar_left_on_top(hwnd, "windowposchanged");
+            }
+            result
+        }
+        WM_ACTIVATEAPP => {
+            let (taskbar_left_now, show_bar_now, hidden_now) = {
+                let s = state().lock().unwrap();
+                (
+                    s.config.top_bar_on_taskbar_left(),
+                    s.config.show_topbar(),
+                    s.fullscreen_hidden,
+                )
+            };
+            let result = DefWindowProcW(hwnd, msg, wp, lp);
+            if taskbar_left_now && show_bar_now && !hidden_now {
+                // v2.10.20 anti-flicker: only re-assert Z-order (no forced
+                // repaint); the retained layered surface stays as-is.
+                let _ = ensure_taskbar_left_on_top(hwnd, "activateapp");
+            }
+            result
         }
         WM_KEYDOWN if wp as u16 == VK_ESCAPE => 0,
+        WM_QUERYENDSESSION => {
+            // v2.10.5: Windows is logging off / shutting down — persist every
+            // zone's icon layout before the session ends.
+            shell_host::save_all("query-endsession");
+            1
+        }
+        WM_ENDSESSION => {
+            if wp != 0 {
+                shell_host::save_all("session-end");
+            }
+            0
+        }
         WM_DESTROY => {
             KillTimer(hwnd, TIMER_REFRESH);
             KillTimer(hwnd, TIMER_DEBOUNCE);
             KillTimer(hwnd, TIMER_RECONFIGURE);
             KillTimer(hwnd, TIMER_FULLSCREEN);
+            uninstall_taskbar_winevent_hook();
+            *LAST_PRESENT.lock().unwrap() = None;
+            TASKBAR_PRESENT_DIRTY.store(true, Ordering::Release);
             let _ = UnregisterHotKey(hwnd, GLOBAL_SEARCH_HOTKEY_ID);
             win32_system::remove_tray_icon(hwnd);
             let (
@@ -2649,6 +3983,7 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 traffic_popup,
                 gpu_popup,
                 disk_popup,
+                cpu_popup,
             ) = {
                 let mut s = state().lock().unwrap();
                 s.shutting_down = true;
@@ -2665,6 +4000,8 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 s.gpu_popup_hwnd = null_mut();
                 let disk_popup = s.disk_popup_hwnd;
                 s.disk_popup_hwnd = null_mut();
+                let cpu_popup = s.cpu_popup_hwnd;
+                s.cpu_popup_hwnd = null_mut();
                 let watcher = s.watcher.take();
                 let session_notifications = s.session_notifications;
                 s.session_notifications = false;
@@ -2685,8 +4022,13 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     traffic_popup,
                     gpu_popup,
                     disk_popup,
+                    cpu_popup,
                 )
             };
+            // v2.10.0: save native zone positions and release every Shell view
+            // while IFolderView2/IShellFolder are still valid, before the
+            // host windows are destroyed below.
+            shell_host::shutdown();
             // Joins the sampling thread: PDH query and nvmlShutdown before process exit.
             drop(monitor);
             if session_notifications {
@@ -2711,6 +4053,9 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             if !disk_popup.is_null() {
                 DestroyWindow(disk_popup);
+            }
+            if !cpu_popup.is_null() {
+                DestroyWindow(cpu_popup);
             }
             for child in children {
                 if !child.is_null() {
@@ -3228,6 +4573,12 @@ unsafe fn open_selected_search_result(popup: HWND) {
 }
 
 unsafe extern "system" fn box_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // v2.10.5: theme the system popup menu (#32768) dark/light before the
+    // Shell item context menu is shown (WM_INITMENUPOPUP precedes the
+    // IContextMenu2/3 forwarding below).
+    if msg == WM_INITMENUPOPUP || msg == WM_CONTEXTMENU {
+        shell_host::prepare_menu_theme(&format!("box msg=0x{msg:04x}"));
+    }
     if let Some(result) = win32_shell::handle_menu_message(msg, wp, lp) {
         return result as LRESULT;
     }
@@ -3815,12 +5166,18 @@ unsafe fn context_at(block: u8, hwnd: HWND, lp: LPARAM, _modifiers: WPARAM) {
 }
 
 unsafe fn blank_context_menu(block: u8, hwnd: HWND, x: i32, y: i32) {
-    let directory = {
+    let (directory, zone_label) = {
         let s = state().lock().unwrap();
         let Some(b) = s.boxes.get(&block) else {
             return;
         };
-        b.fence.path.clone()
+        let label =
+            if s.config.taskbar_zone_name_mode() == laideskla::config::TASKBAR_ZONE_NAME_SHORT {
+                "分区名：切换为全称"
+            } else {
+                "分区名：切换为 2 字"
+            };
+        (b.fence.path.clone(), label)
     };
     let has_files_to_paste = win32_shell::read_file_clipboard().ok().flatten().is_some();
     let mut entries = Vec::new();
@@ -3830,6 +5187,8 @@ unsafe fn blank_context_menu(block: u8, hwnd: HWND, x: i32, y: i32) {
     }
     entries.push(MenuEntry::item(1, "打开此分区文件夹"));
     entries.push(MenuEntry::item(2, "隐藏此分区"));
+    entries.push(MenuEntry::item(4, "选择文件夹…"));
+    entries.push(MenuEntry::item(5, zone_label));
     let mut point = POINT { x, y };
     if ClientToScreen(hwnd, &mut point) == 0 {
         return;
@@ -3840,6 +5199,8 @@ unsafe fn blank_context_menu(block: u8, hwnd: HWND, x: i32, y: i32) {
         .unwrap_or(0);
     match selected {
         3 => paste_clipboard_into(block, hwnd),
+        4 => choose_folder_for_block(block, hwnd),
+        5 => toggle_zone_name_mode(),
         1 => {
             let operation = wide("open");
             let target = wide(&directory.to_string_lossy());
@@ -4195,20 +5556,1644 @@ unsafe fn rename_selected(block: u8, hwnd: HWND) {
     }
 }
 
+/// Cached GDI memory back buffer for the top bar (v2.10.0 flicker fix).
+/// Lives on the UI thread only; `BackBufferState` decides when the bitmap must
+/// be recreated (first paint or bar size change).
+struct TopBarBuffer {
+    state: BackBufferState,
+    mem_dc: HDC,
+    bitmap: HBITMAP,
+    old_bitmap: HGDIOBJ,
+}
+
+thread_local! {
+    static TOPBAR_BACKBUFFER: std::cell::RefCell<Option<TopBarBuffer>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+impl TopBarBuffer {
+    fn new() -> Self {
+        Self {
+            state: BackBufferState::default(),
+            mem_dc: null_mut(),
+            bitmap: null_mut(),
+            old_bitmap: null_mut(),
+        }
+    }
+
+    unsafe fn drop_objects(&mut self) {
+        if !self.mem_dc.is_null() {
+            if !self.old_bitmap.is_null() {
+                SelectObject(self.mem_dc, self.old_bitmap);
+                self.old_bitmap = null_mut();
+            }
+            DeleteDC(self.mem_dc);
+            self.mem_dc = null_mut();
+        }
+        if !self.bitmap.is_null() {
+            DeleteObject(self.bitmap as HGDIOBJ);
+            self.bitmap = null_mut();
+        }
+    }
+
+    unsafe fn ensure(&mut self, reference: HDC, width: i32, height: i32) -> bool {
+        if self.state.needs_recreate(width, height) {
+            self.drop_objects();
+            let mem = CreateCompatibleDC(reference);
+            if mem.is_null() {
+                self.state.invalidate();
+                return false;
+            }
+            let bmp = CreateCompatibleBitmap(reference, width, height);
+            if bmp.is_null() {
+                DeleteDC(mem);
+                self.state.invalidate();
+                return false;
+            }
+            let old = SelectObject(mem, bmp as HGDIOBJ);
+            self.mem_dc = mem;
+            self.bitmap = bmp;
+            self.old_bitmap = old;
+        }
+        !self.mem_dc.is_null()
+    }
+}
+
+/// Plans the `WM_MONITOR_UPDATE` invalidation: only the monitor readout line
+/// rectangle, `bErase = FALSE` (see `monitor::repaint`). Falls back to the
+/// monitor band when no snapshot exists yet.
+unsafe fn monitor_invalidate_plan(hwnd: HWND) -> laideskla::monitor::repaint::InvalidatePlan {
+    let (
+        dpi,
+        screen_width,
+        bar_height,
+        enabled,
+        items,
+        font_base,
+        twelve_hour,
+        date_format,
+        show_seconds,
+        langs,
+        show_search,
+    ) = {
+        let s = state().lock().unwrap();
+        (
+            s.dpi,
+            s.screen_width,
+            s.bar_height,
+            s.config.show_monitor(),
+            s.config.monitor_items(),
+            s.config.topbar_font_size(),
+            s.config.clock_format() == "12h",
+            monitor_bar::DateFormat::parse(&s.config.date_format()),
+            s.config.show_seconds(),
+            s.config.monitor_label_langs(),
+            s.config.show_search(),
+        )
+    };
+    let fonts = monitor_bar::topbar_fonts(font_base);
+    let band_left = scale(bar_monitor_left(screen_width, dpi, fonts.bar), dpi);
+    let band_right = scale(
+        bar_monitor_right(
+            screen_width,
+            dpi,
+            fonts.bar,
+            twelve_hour,
+            date_format,
+            show_seconds,
+            show_search,
+        ),
+        dpi,
+    );
+    let line = if enabled {
+        let dc = GetDC(hwnd);
+        if dc.is_null() {
+            None
+        } else {
+            let line = layout_monitor_line(
+                dc,
+                dpi,
+                screen_width,
+                enabled,
+                &items,
+                fonts,
+                twelve_hour,
+                date_format,
+                show_seconds,
+                langs,
+                show_search,
+            );
+            ReleaseDC(hwnd, dc);
+            line.map(|line| (line.start_px, line.total_px))
+        }
+    } else {
+        None
+    };
+    monitor_update_plan(line, (band_left, band_right), screen_width, bar_height)
+}
+
 unsafe fn paint_topbar(hwnd: HWND) {
     static PAINT_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !PAINT_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         let s = state().lock().unwrap();
         log_error(&format!(
-            "paint_topbar: screen_width={} bar_height={} dpi={} b5x={}",
+            "paint_topbar: screen_width={} bar_height={} dpi={} b5x={} mode={}",
             s.screen_width,
             s.bar_height,
             s.dpi,
-            s.screen_width - scale(230, s.dpi)
+            s.screen_width - scale(230, s.dpi),
+            if s.config.top_bar_on_taskbar_left() {
+                "taskbar-left"
+            } else {
+                "top"
+            }
         ));
     }
     let mut p: PAINTSTRUCT = zeroed();
-    let dc = BeginPaint(hwnd, &mut p);
+    let hdc = BeginPaint(hwnd, &mut p);
+    let (screen_width, bar_height, taskbar_left) = {
+        let s = state().lock().unwrap();
+        (
+            s.screen_width,
+            s.bar_height,
+            s.config.top_bar_on_taskbar_left(),
+        )
+    };
+    if taskbar_left {
+        // v2.10.19: the taskbar-left surface is a layered window presented with
+        // UpdateLayeredWindow (AC_SRC_ALPHA); WM_PAINT only validates the
+        // update region and re-presents the 32bpp premultiplied canvas.
+        EndPaint(hwnd, &p);
+        present_taskbar_left(hwnd);
+        return;
+    }
+    let mut buffered = false;
+    if screen_width > 0 && bar_height > 0 {
+        TOPBAR_BACKBUFFER.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let buffer = slot.get_or_insert_with(TopBarBuffer::new);
+            if buffer.ensure(hdc, screen_width, bar_height) {
+                // Draw the complete bar (background, buttons, monitor line,
+                // version, clock, bottom divider) into the memory DC, then
+                // present it with a single BitBlt (clipped to the update
+                // region by BeginPaint, so a partial monitor invalidation only
+                // blits that part of the bar).
+                paint_topbar_content(buffer.mem_dc);
+                BitBlt(
+                    hdc,
+                    0,
+                    0,
+                    screen_width,
+                    bar_height,
+                    buffer.mem_dc,
+                    0,
+                    0,
+                    SRCCOPY,
+                );
+                buffered = true;
+            }
+        });
+    }
+    if !buffered {
+        paint_topbar_content(hdc);
+    }
+    EndPaint(hwnd, &p);
+}
+
+// ---------------------------------------------------------------------------
+// v2.10.19: taskbar-left layered presentation (UpdateLayeredWindow, 32bpp
+// premultiplied ARGB with alpha = 1 background pixels — fully transparent yet
+// 100 % hit-testable so clicks never fall through to Shell_TrayWnd).
+// ---------------------------------------------------------------------------
+
+/// Reusable 32bpp top-down DIB section + memory DC for the UI thread.
+struct Dib32 {
+    dc: HDC,
+    bitmap: HBITMAP,
+    old_bitmap: HGDIOBJ,
+    bits: *mut u8,
+    width: i32,
+    height: i32,
+    size: usize,
+}
+
+impl Dib32 {
+    fn new() -> Self {
+        Self {
+            dc: null_mut(),
+            bitmap: null_mut(),
+            old_bitmap: null_mut(),
+            bits: null_mut(),
+            width: 0,
+            height: 0,
+            size: 0,
+        }
+    }
+
+    unsafe fn drop_objects(&mut self) {
+        if !self.dc.is_null() {
+            if !self.old_bitmap.is_null() {
+                SelectObject(self.dc, self.old_bitmap);
+                self.old_bitmap = null_mut();
+            }
+            DeleteDC(self.dc);
+            self.dc = null_mut();
+        }
+        if !self.bitmap.is_null() {
+            DeleteObject(self.bitmap as HGDIOBJ);
+            self.bitmap = null_mut();
+        }
+        self.bits = null_mut();
+        self.width = 0;
+        self.height = 0;
+        self.size = 0;
+    }
+
+    unsafe fn ensure(&mut self, width: i32, height: i32) -> bool {
+        if width <= 0 || height <= 0 {
+            return false;
+        }
+        if self.width == width && self.height == height && !self.dc.is_null() {
+            return true;
+        }
+        self.drop_objects();
+        let screen = GetDC(null_mut());
+        if screen.is_null() {
+            return false;
+        }
+        let mut bmi: BITMAPINFO = zeroed();
+        bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = width;
+        bmi.bmiHeader.biHeight = -height; // top-down
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        let mut bits: *mut c_void = null_mut();
+        let bitmap = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        let mem = CreateCompatibleDC(screen);
+        ReleaseDC(null_mut(), screen);
+        if bitmap.is_null() || mem.is_null() || bits.is_null() {
+            if !bitmap.is_null() {
+                DeleteObject(bitmap as HGDIOBJ);
+            }
+            if !mem.is_null() {
+                DeleteDC(mem);
+            }
+            return false;
+        }
+        let old = SelectObject(mem, bitmap as HGDIOBJ);
+        self.dc = mem;
+        self.bitmap = bitmap;
+        self.old_bitmap = old;
+        self.bits = bits as *mut u8;
+        self.width = width;
+        self.height = height;
+        self.size = (width as usize) * (height as usize) * 4;
+        true
+    }
+
+    unsafe fn clear(&mut self) {
+        if !self.bits.is_null() && self.size > 0 {
+            std::ptr::write_bytes(self.bits, 0, self.size);
+        }
+    }
+}
+
+thread_local! {
+    static LAYERED_DIB: std::cell::RefCell<Option<Dib32>> =
+        const { std::cell::RefCell::new(None) };
+    static MASK_DIB: std::cell::RefCell<Option<Dib32>> =
+        const { std::cell::RefCell::new(None) };
+    /// v2.10.25: reusable DIB for blitting a popup chart canvas onto the popup DC.
+    static CHART_DIB: std::cell::RefCell<Option<Dib32>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+static LAYERED_FAIL_LOG_MS: AtomicU64 = AtomicU64::new(0);
+/// v2.10.21: short-circuit guard for `present_taskbar_left`: the last presented
+/// (hwnd, window rect, width, height, canvas hash). When neither the window
+/// rect nor a single canvas byte changed, `UpdateLayeredWindow` is skipped
+/// entirely (zero window/GDI API calls) so duplicate `WM_PAINT` /
+/// `WM_WINDOWPOSCHANGED` traffic around a mode switch can never re-present the
+/// layered surface and flash. `TASKBAR_PRESENT_DIRTY` forces the next present
+/// after a place/show/layer-style change.
+static LAST_PRESENT: Mutex<Option<(isize, i32, i32, i32, i32, i32, i32, u64)>> = Mutex::new(None);
+static TASKBAR_PRESENT_DIRTY: AtomicBool = AtomicBool::new(true);
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Renders white-on-black GDI coverage into `w × h` and reads the grayscale
+/// mask back (R/G/B channel max). Used for crisp anti-aliased text/digits:
+/// `ANTIALIASED_QUALITY` on a 32bpp DIB gives pure grayscale coverage with no
+/// ClearType colour fringes.
+unsafe fn render_mask(w: i32, h: i32, draw: impl FnOnce(HDC)) -> Vec<u8> {
+    let w = w.max(1);
+    let h = h.max(1);
+    MASK_DIB.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let dib = slot.get_or_insert_with(Dib32::new);
+        if !dib.ensure(w, h) {
+            return Vec::new();
+        }
+        dib.clear();
+        draw(dib.dc);
+        GdiFlush();
+        let total = (w as usize) * (h as usize);
+        let mut mask = vec![0u8; total];
+        if dib.bits.is_null() || dib.size < total * 4 {
+            return mask;
+        }
+        let bytes = std::slice::from_raw_parts(dib.bits, total * 4);
+        for (index, out) in mask.iter_mut().enumerate() {
+            let base = index * 4;
+            *out = bytes[base].max(bytes[base + 1]).max(bytes[base + 2]);
+        }
+        mask
+    })
+}
+
+/// Grayscale coverage mask of one single-line anti-aliased text run in a
+/// `box_w × box_h` box (aligned by `align`, e.g. `DT_CENTER` / `DT_LEFT` /
+/// `DT_RIGHT`). Vertical centering matches `DrawTextW(DT_VCENTER)`.
+unsafe fn text_mask_px(
+    text: &str,
+    font_px: i32,
+    weight: i32,
+    box_w: i32,
+    box_h: i32,
+    align: u32,
+) -> Vec<u8> {
+    if text.is_empty() || box_w <= 0 || box_h <= 0 {
+        return Vec::new();
+    }
+    let wide_text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    let len = (wide_text.len() - 1) as i32;
+    render_mask(box_w, box_h, |dc| {
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, 0x00FF_FFFF);
+        let old_font = SelectObject(dc, ui_font_aa_px(font_px, weight) as _);
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: box_w,
+            bottom: box_h,
+        };
+        DrawTextW(
+            dc,
+            wide_text.as_ptr(),
+            len,
+            &mut rect,
+            DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | align,
+        );
+        SelectObject(dc, old_font);
+    })
+}
+
+/// v2.10.23: GDI ink metrics of the antialiased taskbar font for exact
+/// vertical centering: `(tm_ascent, tm_height, ink_above, ink_below)`.
+/// `ink_above` / `ink_below` are the real glyph extents above and below the
+/// baseline, measured with `GetGlyphOutlineW(GGO_METRICS)` on the exact HFONT
+/// used to paint (`'0'` for Latin/digit runs, `'系'` for CJK runs).
+type InkMetrics = (i32, i32, i32, i32);
+static INK_METRICS_CACHE: OnceLock<Mutex<HashMap<(i32, i32, bool), InkMetrics>>> = OnceLock::new();
+
+unsafe fn text_ink_metrics(font_px: i32, weight: i32, cjk: bool) -> InkMetrics {
+    let key = (font_px.max(1), weight, cjk);
+    let cache = INK_METRICS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(found) = cache.lock().unwrap().get(&key).copied() {
+        return found;
+    }
+    let font_px = key.0;
+    let mut result = (font_px * 8 / 10, font_px, 0, 0);
+    let dc = GetDC(null_mut_hwnd());
+    if !dc.is_null() {
+        let previous = SelectObject(dc, ui_font_aa_px(font_px, weight) as _);
+        let mut metrics: TEXTMETRICW = zeroed();
+        if GetTextMetricsW(dc, &mut metrics) != 0 {
+            let mut glyph: GLYPHMETRICS = zeroed();
+            let sample = if cjk { '系' } else { '0' };
+            let got = GetGlyphOutlineW(
+                dc,
+                sample as u32,
+                GGO_METRICS,
+                &mut glyph,
+                0,
+                null_mut(),
+                null_mut(),
+            );
+            let (above, below) = if got != u32::MAX && glyph.gmBlackBoxY > 0 {
+                let black_box = glyph.gmBlackBoxY as i32;
+                let origin_y = glyph.gmptGlyphOrigin.y;
+                if origin_y > 0 && origin_y <= black_box {
+                    (origin_y, black_box - origin_y)
+                } else {
+                    (black_box, 0)
+                }
+            } else {
+                (0, 0)
+            };
+            result = (metrics.tmAscent, metrics.tmHeight.max(1), above, below);
+        }
+        SelectObject(dc, previous);
+        ReleaseDC(null_mut_hwnd(), dc);
+    }
+    cache.lock().unwrap().insert(key, result);
+    result
+}
+
+/// Grayscale coverage mask of one single-line anti-aliased text run in a
+/// `box_w × (box_h + 2·pad)` mask; the text is vertically centred inside the
+/// `[pad, pad + box_h]` band, so shifting the composite position lets a glyph
+/// extend slightly above/below its row box without being clipped.
+#[allow(clippy::too_many_arguments)]
+unsafe fn text_mask_px_padded(
+    text: &str,
+    font_px: i32,
+    weight: i32,
+    box_w: i32,
+    box_h: i32,
+    align: u32,
+    pad: i32,
+) -> Vec<u8> {
+    if text.is_empty() || box_w <= 0 || box_h <= 0 || pad < 0 {
+        return Vec::new();
+    }
+    let wide_text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    let len = (wide_text.len() - 1) as i32;
+    render_mask(box_w, box_h + 2 * pad, |dc| {
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, 0x00FF_FFFF);
+        let old_font = SelectObject(dc, ui_font_aa_px(font_px, weight) as _);
+        let mut rect = RECT {
+            left: 0,
+            top: pad,
+            right: box_w,
+            bottom: pad + box_h,
+        };
+        DrawTextW(
+            dc,
+            wide_text.as_ptr(),
+            len,
+            &mut rect,
+            DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | align,
+        );
+        SelectObject(dc, old_font);
+    })
+}
+
+/// Composites one anti-aliased text run onto the premultiplied canvas,
+/// v2.10.23: vertically centred on its real ink box (cap height for digits,
+/// the CJK glyph box for Chinese labels) so text truly fills the row height.
+#[allow(clippy::too_many_arguments)]
+unsafe fn canvas_text(
+    canvas: &mut monitor_bar::TaskbarCanvas,
+    text: &str,
+    rect: monitor_bar::TaskbarLeftRect,
+    font_px: i32,
+    weight: i32,
+    rgb: (u8, u8, u8),
+    align: u32,
+) {
+    if text.is_empty() || rect.w <= 0 || rect.h <= 0 {
+        return;
+    }
+    let cjk = text.chars().any(|ch| !ch.is_ascii());
+    let (tm_ascent, tm_height, ink_above, ink_below) = text_ink_metrics(font_px, weight, cjk);
+    let dy = monitor_bar::ink_center_offset(rect.h, tm_ascent, tm_height, ink_above, ink_below);
+    let pad = (font_px / 2).max(4);
+    let mask = text_mask_px_padded(text, font_px, weight, rect.w, rect.h, align, pad);
+    if mask.len() == (rect.w as usize) * ((rect.h + 2 * pad) as usize) {
+        canvas.blend_mask(
+            rect.x,
+            rect.y - pad + dy,
+            rect.w,
+            rect.h + 2 * pad,
+            &mask,
+            rgb,
+            255,
+        );
+    }
+}
+
+/// Anti-aliased upload/download arrow drawn straight onto the canvas (vector
+/// triangle head + stem, scaled to the monitor row height).
+fn canvas_net_arrow(
+    canvas: &mut monitor_bar::TaskbarCanvas,
+    slot: monitor_bar::TaskbarLeftRect,
+    up: bool,
+    rgb: (u8, u8, u8),
+    alpha: u8,
+) {
+    if slot.w <= 0 || slot.h <= 0 {
+        return;
+    }
+    let height = (slot.h * 86 / 100).max(6).min(slot.h);
+    let width = (height * 86 / 100).max(6).min((slot.w - 2).max(4));
+    let cx = slot.x + slot.w / 2;
+    let top = slot.y + (slot.h - height) / 2;
+    let bottom = top + height;
+    let left = cx - width / 2;
+    let right = left + width;
+    let head_h = (height * 42 / 100).max(3);
+    let thickness = (width * 30 / 100).max(2);
+    if up {
+        canvas.fill_triangle(
+            (cx, top),
+            (left, top + head_h),
+            (right, top + head_h),
+            rgb,
+            alpha,
+        );
+        canvas.fill_rounded_rect(
+            cx - thickness / 2,
+            top + head_h - 1,
+            thickness,
+            bottom - (top + head_h) + 1,
+            0.0,
+            rgb,
+            alpha,
+        );
+    } else {
+        canvas.fill_triangle(
+            (cx, bottom),
+            (left, bottom - head_h),
+            (right, bottom - head_h),
+            rgb,
+            alpha,
+        );
+        canvas.fill_rounded_rect(
+            cx - thickness / 2,
+            top,
+            thickness,
+            bottom - head_h - top + 1,
+            0.0,
+            rgb,
+            alpha,
+        );
+    }
+}
+
+/// v2.10.21: GDI text measurement for every taskbar-left text (zone names,
+/// version, monitor rows). It uses the exact same physical-pixel antialiased
+/// `HFONT` (`ui_font_aa_px`, `ANTIALIASED_QUALITY`) and
+/// `GetTextExtentPoint32W` that `text_mask_px` paints with, so measured width
+/// and painted advance agree. `label_width` returns the wider of normal and
+/// semibold (active zones paint semibold), while monitor rows paint normal.
+struct TaskbarMeasure {
+    hwnd: HWND,
+    dc: HDC,
+}
+
+impl TaskbarMeasure {
+    unsafe fn new(hwnd: HWND) -> Self {
+        let dc = if hwnd.is_null() {
+            null_mut()
+        } else {
+            GetDC(hwnd)
+        };
+        Self { hwnd, dc }
+    }
+
+    unsafe fn width_weight(&self, text: &str, font_px: i32, weight: i32) -> i32 {
+        if text.is_empty() {
+            return 0;
+        }
+        if self.dc.is_null() {
+            return monitor_bar::taskbar_left_text_width_px(text, font_px);
+        }
+        let font_px = font_px.max(1);
+        let previous = SelectObject(self.dc, ui_font_aa_px(font_px, weight) as _);
+        let width = text_width(self.dc, text);
+        SelectObject(self.dc, previous);
+        width.max(0)
+    }
+
+    /// Width of a zone/version label: the wider of normal and semibold so an
+    /// active (semibold) zone can never overflow a box sized while inactive.
+    unsafe fn label_width(&self, text: &str, font_px: i32) -> i32 {
+        self.width_weight(text, font_px, FONT_NORMAL)
+            .max(self.width_weight(text, font_px, FONT_SEMIBOLD))
+    }
+
+    /// Width of one monitor-row text run at `font_px`; arrows keep their fixed
+    /// vector slot width.
+    unsafe fn piece_width(&self, text: &str, font_px: i32, dpi: u32) -> i32 {
+        if matches!(text, "↑" | "↓") {
+            return (font_px * 95 / 100).max(monitor_bar::taskbar_dip_px(10, dpi));
+        }
+        self.width_weight(text, font_px, FONT_NORMAL)
+    }
+
+    unsafe fn finish(self) {
+        if !self.dc.is_null() {
+            ReleaseDC(self.hwnd, self.dc);
+        }
+    }
+}
+
+/// v2.10.20 / v2.10.21: content inputs shared by the taskbar-left paint /
+/// hit-test snapshot and the content-based window width calculation.
+struct TaskbarLeftContent {
+    kind: monitor_bar::TaskbarLeftLayoutKind,
+    fonts: monitor_bar::TaskbarLeftFonts,
+    zones: Vec<(u8, String)>,
+    version_label: Option<&'static str>,
+    parts: Vec<monitor_bar::Part>,
+    /// v2.10.23: layout-B monitor rows as per-column groups (aligned grid).
+    row1_columns: Vec<Vec<monitor_bar::Piece>>,
+    row2_columns: Vec<Vec<monitor_bar::Piece>>,
+    /// v2.10.24: token key of every non-empty column (parallel to the lists).
+    row1_keys: Vec<String>,
+    row2_keys: Vec<String>,
+    show_monitor: bool,
+}
+
+unsafe fn taskbar_left_content(
+    _hwnd: HWND,
+    dpi: u32,
+    geo: &monitor_bar::TaskbarLeftGeometry,
+) -> TaskbarLeftContent {
+    let (
+        kind,
+        fonts,
+        taskbar_items,
+        show_monitor,
+        zones,
+        version_enabled,
+        version_inline,
+        row1_cfg,
+        row2_cfg,
+        langs,
+        time_twelve_hour,
+        time_show_seconds,
+        taskbar_order,
+    ) = {
+        let s = state().lock().unwrap();
+        let kind = monitor_bar::TaskbarLeftLayoutKind::parse(&s.config.taskbar_left_layout());
+        let fonts = monitor_bar::taskbar_left_fonts(
+            geo,
+            dpi,
+            s.config.taskbar_version_font_size(),
+            s.config.taskbar_monitor_font_size(),
+            s.config.taskbar_zone_font_size(),
+            kind,
+        );
+        let taskbar_items = s.config.taskbar_left_items();
+        let show_monitor = s.config.show_monitor();
+        let name_mode = s.config.taskbar_zone_name_mode();
+        let zones: Vec<(u8, String)> = if s.config.taskbar_left_item("zones") {
+            let fences = s.config.fences();
+            (2u8..=5)
+                .map(|block| {
+                    let box_state = s.boxes.get(&block);
+                    let title = box_state.map(|b| b.fence.title.clone()).unwrap_or_default();
+                    let sub = box_state.map(|b| b.fence.sub).unwrap_or(1);
+                    let short_title = fences
+                        .iter()
+                        .find(|f| f.block == block && f.sub == sub)
+                        .or_else(|| fences.iter().find(|f| f.block == block))
+                        .map(|f| f.short_title.clone())
+                        .unwrap_or_default();
+                    let label = if name_mode == laideskla::config::TASKBAR_ZONE_NAME_SHORT {
+                        laideskla::config::zone_short_label(&short_title, &title)
+                    } else {
+                        laideskla::config::zone_full_label(&title)
+                    };
+                    (block, label)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (
+            kind,
+            fonts,
+            taskbar_items,
+            show_monitor,
+            zones,
+            s.config.taskbar_left_item("version"),
+            s.config.taskbar_version_pos() == laideskla::config::TASKBAR_VERSION_POS_INLINE,
+            s.config.taskbar_split_row1(),
+            s.config.taskbar_split_row2(),
+            s.config.monitor_label_langs(),
+            s.config.taskbar_time_twelve_hour(),
+            s.config.taskbar_time_shows_seconds(),
+            s.config.taskbar_item_order(),
+        )
+    };
+    let clock = local_clock_input();
+    let time_text = if show_monitor && taskbar_items.get("time").copied().unwrap_or(false) {
+        Some(monitor_bar::taskbar_left_time_text_full(
+            clock.hour,
+            clock.minute,
+            clock.second,
+            time_twelve_hour,
+            time_show_seconds,
+        ))
+    } else {
+        None
+    };
+    let mut parts: Vec<monitor_bar::Part> = if show_monitor {
+        laideskla::monitor::latest()
+            .map(|snapshot| {
+                monitor_bar::taskbar_left_parts_ordered(
+                    &snapshot,
+                    &taskbar_items,
+                    langs,
+                    &taskbar_order,
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if show_monitor {
+        if let Some(text) = &time_text {
+            parts.push(monitor_bar::Part {
+                tier: monitor_bar::TIER_NARROW,
+                pieces: vec![monitor_bar::Piece::label(
+                    text.clone(),
+                    monitor_bar::Tone::Value,
+                )],
+                metric: "time",
+            });
+        }
+    }
+    let mut version_label: Option<&'static str> = None;
+    let mut row1_columns: Vec<Vec<monitor_bar::Piece>> = Vec::new();
+    let mut row2_columns: Vec<Vec<monitor_bar::Piece>> = Vec::new();
+    let mut row1_keys: Vec<String> = Vec::new();
+    let mut row2_keys: Vec<String> = Vec::new();
+    let mut render_monitor = show_monitor;
+    // v2.10.25: monitor prefix badges use the same side rule as the 2/3/4/5
+    // zone number badges, taken from the monitor row's own height.
+    let badge_side1 = monitor_bar::taskbar_badge_side(geo.row1_h.max(1));
+    let badge_side2 = monitor_bar::taskbar_badge_side(geo.row2_h.max(1));
+    match kind {
+        monitor_bar::TaskbarLeftLayoutKind::Split => {
+            // v2.10.22: row tokens are resolved in taskbarItemOrder, so each
+            // row's inner order follows the user's global monitor order.
+            let (row1_tokens, row2_tokens) = monitor_bar::resolve_taskbar_split_rows(
+                &row1_cfg,
+                &row2_cfg,
+                &taskbar_items,
+                &taskbar_order,
+            );
+            let version_in_rows = row1_tokens
+                .iter()
+                .chain(row2_tokens.iter())
+                .any(|token| token == "version");
+            if version_enabled && !version_inline && !version_in_rows {
+                version_label = Some(VERSION_LABEL);
+            }
+            if show_monitor {
+                let keyed1 = monitor_bar::split_row_columns_keyed(
+                    &row1_tokens,
+                    &parts,
+                    Some(VERSION_LABEL),
+                    time_text.as_deref(),
+                );
+                let keyed2 = monitor_bar::split_row_columns_keyed(
+                    &row2_tokens,
+                    &parts,
+                    Some(VERSION_LABEL),
+                    time_text.as_deref(),
+                );
+                for (key, mut group) in keyed1 {
+                    if is_monitor_metric_key(&key) {
+                        monitor_bar::tag_prefix_badge(&mut group, badge_side1);
+                    }
+                    row1_keys.push(key);
+                    row1_columns.push(group);
+                }
+                for (key, mut group) in keyed2 {
+                    if is_monitor_metric_key(&key) {
+                        monitor_bar::tag_prefix_badge(&mut group, badge_side2);
+                    }
+                    row2_keys.push(key);
+                    row2_columns.push(group);
+                }
+            }
+        }
+        monitor_bar::TaskbarLeftLayoutKind::Stacked => {
+            if version_enabled && !version_inline {
+                version_label = Some(VERSION_LABEL);
+            } else if version_enabled && version_inline {
+                // Layout A inline: version is an ordinary item on the lower
+                // (monitor) row, ordered by taskbarItemOrder and measured and
+                // painted with the row-2 font.
+                parts.push(monitor_bar::Part {
+                    tier: monitor_bar::TIER_NARROW,
+                    pieces: vec![monitor_bar::Piece::label(
+                        VERSION_LABEL,
+                        monitor_bar::Tone::Muted,
+                    )],
+                    metric: "version",
+                });
+                render_monitor = true;
+            }
+        }
+    }
+    if kind == monitor_bar::TaskbarLeftLayoutKind::Stacked {
+        monitor_bar::apply_monitor_prefix_badges(&mut parts, badge_side2);
+    }
+    // v2.10.22: layout-A lower row (and the split-row source list) strictly
+    // follow taskbarItemOrder; version/time parts participate like any other.
+    parts = monitor_bar::order_taskbar_parts(parts, &taskbar_order);
+    TaskbarLeftContent {
+        kind,
+        fonts,
+        zones,
+        version_label,
+        parts,
+        row1_columns,
+        row2_columns,
+        row1_keys,
+        row2_keys,
+        show_monitor: render_monitor,
+    }
+}
+
+/// v2.10.24: true for the six bordered / clickable monitor items.
+fn is_monitor_metric_key(key: &str) -> bool {
+    matches!(
+        key,
+        "cpu" | "gpu" | "mem" | "disk" | "netUp" | "netDown"
+    )
+}
+
+/// v2.10.24: 版本号与时间等宽 —— measure both labels at their own row font and
+/// give both the larger width via `Slot::Fixed`, so they align strictly in
+/// layout A's line and on layout B's column grid.
+unsafe fn equalize_version_time_width(
+    content: &mut TaskbarLeftContent,
+    measure: &TaskbarMeasure,
+    dpi: u32,
+) {
+    let list_width = |pieces: &[monitor_bar::Piece], font: i32| -> i32 {
+        pieces
+            .iter()
+            .map(|piece| {
+                monitor_bar::piece_width(piece, &|text| measure.piece_width(text, font, dpi))
+            })
+            .sum()
+    };
+    let set_slot = |pieces: &mut Vec<monitor_bar::Piece>, shared: i32| {
+        if let Some(piece) = pieces.first_mut() {
+            if piece.run.is_some() {
+                piece.slot = monitor_bar::Slot::Fixed(shared);
+            }
+        }
+    };
+    match content.kind {
+        monitor_bar::TaskbarLeftLayoutKind::Stacked => {
+            let version = content.parts.iter().position(|part| part.metric == "version");
+            let time = content.parts.iter().position(|part| part.metric == "time");
+            if let (Some(version), Some(time)) = (version, time) {
+                let font = content.fonts.row2_px.max(1);
+                let shared = list_width(&content.parts[version].pieces, font)
+                    .max(list_width(&content.parts[time].pieces, font));
+                set_slot(&mut content.parts[version].pieces, shared);
+                set_slot(&mut content.parts[time].pieces, shared);
+            }
+        }
+        monitor_bar::TaskbarLeftLayoutKind::Split => {
+            let f1 = content.fonts.row1_px.max(1);
+            let f2 = content.fonts.row2_px.max(1);
+            let mut version: Option<(usize, usize)> = None;
+            let mut time: Option<(usize, usize)> = None;
+            for (col, key) in content.row1_keys.iter().enumerate() {
+                if key == "version" {
+                    version = Some((0, col));
+                } else if key == "time" {
+                    time = Some((0, col));
+                }
+            }
+            for (col, key) in content.row2_keys.iter().enumerate() {
+                if key == "version" {
+                    version = Some((1, col));
+                } else if key == "time" {
+                    time = Some((1, col));
+                }
+            }
+            if let (Some(version), Some(time)) = (version, time) {
+                let shared = {
+                    let width_of = |(row, col): (usize, usize)| -> i32 {
+                        if row == 0 {
+                            list_width(&content.row1_columns[col], f1)
+                        } else {
+                            list_width(&content.row2_columns[col], f2)
+                        }
+                    };
+                    width_of(version).max(width_of(time))
+                };
+                for (row, col) in [version, time] {
+                    let pieces = if row == 0 {
+                        &mut content.row1_columns[col]
+                    } else {
+                        &mut content.row2_columns[col]
+                    };
+                    set_slot(pieces, shared);
+                }
+            }
+        }
+    }
+}
+
+/// v2.10.21: window width that shows every configured control complete. Uses
+/// the pure formula in `monitor::bar::taskbar_left_desired_width_px` with the
+/// same GDI measurements (same HFONT) the layout and paint use — strictly the
+/// sum of every control's real measured width + safety margins + padding.
+unsafe fn taskbar_left_desired_width(hwnd: HWND, probe: &TaskbarProbe, dpi: u32) -> i32 {
+    let height = (probe.rect.3 - probe.rect.1).max(1);
+    let temp = monitor_bar::TaskbarLeftGeometry {
+        x: 0,
+        y: 0,
+        width: scale(1440, dpi).max(1),
+        height,
+        row1_y: 0,
+        row1_h: height / 2,
+        row2_y: height / 2,
+        row2_h: height - height / 2,
+    };
+    let mut content = taskbar_left_content(hwnd, dpi, &temp);
+    let measure = TaskbarMeasure::new(hwnd);
+    let label_measure = |text: &str, font_px: i32| -> i32 { measure.label_width(text, font_px) };
+    let piece_measure = |text: &str, font: i32| -> i32 { measure.piece_width(text, font, dpi) };
+    equalize_version_time_width(&mut content, &measure, dpi);
+    // v2.10.23: column-aligned grid width of both layout-B monitor rows at
+    // the given fonts (column i of both rows shares one left edge).
+    let grid_at = |f1: i32, f2: i32| -> i32 {
+        if content.kind == monitor_bar::TaskbarLeftLayoutKind::Split {
+            let gap = monitor_bar::monitor_column_gap_px(f1.max(f2));
+            monitor_bar::aligned_monitor_columns(
+                &content.row1_columns,
+                &content.row2_columns,
+                f1,
+                f2,
+                gap,
+                &piece_measure,
+            )
+            .total_width
+        } else {
+            let line = monitor_bar::full_line_pieces(&content.parts);
+            monitor_bar::pieces_width(&line, &|text| piece_measure(text, f2))
+        }
+    };
+    let width = monitor_bar::taskbar_left_desired_width_px(
+        content.kind,
+        height,
+        temp.row1_h,
+        dpi,
+        content.fonts,
+        content.version_label,
+        &content.zones,
+        content.show_monitor,
+        &grid_at,
+        &label_measure,
+    );
+    measure.finish();
+    width
+}
+
+/// Snapshot of everything the taskbar-left paint / hit-test needs, read under
+/// one short state lock; the guard is dropped before any GDI work.
+struct TaskbarLeftSnapshot {
+    width: i32,
+    height: i32,
+    light: bool,
+    dpi: u32,
+    plan: monitor_bar::TaskbarLeftPlan,
+    zone_visible: HashMap<u8, bool>,
+    show_monitor: bool,
+    parts: Vec<monitor_bar::Part>,
+    split_columns: Option<(Vec<Vec<monitor_bar::Piece>>, Vec<Vec<monitor_bar::Piece>>)>,
+}
+
+unsafe fn taskbar_left_snapshot(hwnd: HWND) -> TaskbarLeftSnapshot {
+    let mut rc: RECT = zeroed();
+    GetClientRect(hwnd, &mut rc);
+    let width = (rc.right - rc.left).max(1);
+    let height = (rc.bottom - rc.top).max(1);
+    let dpi = state().lock().unwrap().dpi;
+    let geo = monitor_bar::TaskbarLeftGeometry {
+        x: 0,
+        y: 0,
+        width,
+        height,
+        row1_y: 0,
+        row1_h: height / 2,
+        row2_y: height / 2,
+        row2_h: height - height / 2,
+    };
+    let mut content = taskbar_left_content(hwnd, dpi, &geo);
+    let measure = TaskbarMeasure::new(hwnd);
+    let label_measure = |text: &str, font_px: i32| -> i32 { measure.label_width(text, font_px) };
+    let piece_measure = |text: &str, font: i32| -> i32 { measure.piece_width(text, font, dpi) };
+    equalize_version_time_width(&mut content, &measure, dpi);
+    let grid_at = |f1: i32, f2: i32| -> i32 {
+        if content.kind == monitor_bar::TaskbarLeftLayoutKind::Split {
+            let gap = monitor_bar::monitor_column_gap_px(f1.max(f2));
+            monitor_bar::aligned_monitor_columns(
+                &content.row1_columns,
+                &content.row2_columns,
+                f1,
+                f2,
+                gap,
+                &piece_measure,
+            )
+            .total_width
+        } else {
+            let line = monitor_bar::full_line_pieces(&content.parts);
+            monitor_bar::pieces_width(&line, &|text| piece_measure(text, f2))
+        }
+    };
+    let mut plan = monitor_bar::taskbar_left_plan(
+        &geo,
+        dpi,
+        content.fonts,
+        content.kind,
+        content.version_label,
+        &content.zones,
+        content.show_monitor,
+        &grid_at,
+        &label_measure,
+    );
+    // v2.10.24: monitor cells (soft rounded frame + click-to-detail rect) are
+    // derived from the exact same groups / column offsets used for painting.
+    if content.show_monitor && plan.monitor.w > 0 {
+        let pad_y = scale(3, dpi).max(2);
+        match content.kind {
+            monitor_bar::TaskbarLeftLayoutKind::Stacked if !content.parts.is_empty() => {
+                let f2 = plan.monitor_row2_font_px.max(1);
+                let groups = monitor_bar::fit_groups(&content.parts, plan.monitor.w, &|text| {
+                    piece_measure(text, f2)
+                });
+                if !groups.is_empty() {
+                    let group_widths: Vec<i32> = groups
+                        .iter()
+                        .map(|(_, group)| {
+                            group
+                                .iter()
+                                .map(|piece| {
+                                    monitor_bar::piece_width(piece, &|text| {
+                                        piece_measure(text, f2)
+                                    })
+                                })
+                                .sum::<i32>()
+                        })
+                        .collect();
+                    let separator_width = monitor_bar::piece_width(
+                        &monitor_bar::Piece::label("  ", monitor_bar::Tone::Muted),
+                        &|text| piece_measure(text, f2),
+                    );
+                    let total: i32 = group_widths.iter().sum::<i32>()
+                        + separator_width * (groups.len() as i32 - 1).max(0);
+                    let row_y = height / 2;
+                    let row_h = height - row_y;
+                    let pad_x = scale(4, dpi).max(2);
+                    let mut x = plan.monitor.x + ((plan.monitor.w - total) / 2).max(0);
+                    for ((key, _), group_w) in groups.iter().zip(group_widths.iter().copied()) {
+                        if is_monitor_metric_key(key) {
+                            let cell_x = (x - pad_x).max(0);
+                            let cell_right = x + group_w + pad_x;
+                            plan.monitor_cells.push(monitor_bar::TaskbarLeftMonitorCell {
+                                key: key.clone(),
+                                rect: monitor_bar::TaskbarLeftRect::new(
+                                    cell_x,
+                                    row_y + pad_y,
+                                    (cell_right - cell_x).max(1),
+                                    (row_h - 2 * pad_y).max(1),
+                                ),
+                                row: 0,
+                            });
+                        }
+                        x += group_w + separator_width;
+                    }
+                }
+            }
+            monitor_bar::TaskbarLeftLayoutKind::Split if plan.monitor_rows == 2 => {
+                let f1 = plan.monitor_row1_font_px.max(1);
+                let f2 = plan.monitor_row2_font_px.max(1);
+                let gap = monitor_bar::monitor_column_gap_px(f1.max(f2));
+                let columns = monitor_bar::aligned_monitor_columns(
+                    &content.row1_columns,
+                    &content.row2_columns,
+                    f1,
+                    f2,
+                    gap,
+                    &piece_measure,
+                );
+                let monitor_pad = monitor_bar::taskbar_dip_px(4, dpi).max(2);
+                let origin_x = plan.monitor.x + monitor_pad;
+                let right_limit = plan.monitor.x + plan.monitor.w;
+                let top_h = height / 2;
+                let bottom_h = height - top_h;
+                let pad_x = ((gap - scale(3, dpi)) / 2).max(2);
+                for (row, keys, offsets, row_y, row_h) in [
+                    (0u8, &content.row1_keys, &columns.row1_x, 0, top_h),
+                    (1u8, &content.row2_keys, &columns.row2_x, top_h, bottom_h),
+                ] {
+                    for (col, key) in keys.iter().enumerate() {
+                        if !is_monitor_metric_key(key) {
+                            continue;
+                        }
+                        let col_w = columns.column_widths.get(col).copied().unwrap_or(0);
+                        if col_w <= 0 {
+                            continue;
+                        }
+                        let col_x = origin_x + offsets.get(col).copied().unwrap_or(0);
+                        let cell_x = (col_x - pad_x).max(plan.monitor.x);
+                        let cell_right = (col_x + col_w + pad_x).min(right_limit);
+                        plan.monitor_cells.push(monitor_bar::TaskbarLeftMonitorCell {
+                            key: key.clone(),
+                            rect: monitor_bar::TaskbarLeftRect::new(
+                                cell_x,
+                                row_y + pad_y,
+                                (cell_right - cell_x).max(1),
+                                (row_h - 2 * pad_y).max(1),
+                            ),
+                            row,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    measure.finish();
+    let zone_visible = {
+        let s = state().lock().unwrap();
+        s.boxes
+            .iter()
+            .map(|(block, box_state)| (*block, !box_state.fence.hidden))
+            .collect()
+    };
+    let split_columns = if content.kind == monitor_bar::TaskbarLeftLayoutKind::Split {
+        Some((content.row1_columns, content.row2_columns))
+    } else {
+        None
+    };
+    TaskbarLeftSnapshot {
+        width,
+        height,
+        light: TASKBAR_LIGHT.load(Ordering::Relaxed),
+        dpi,
+        plan,
+        zone_visible,
+        show_monitor: content.show_monitor,
+        parts: content.parts,
+        split_columns,
+    }
+}
+
+/// v2.10.25: paints one monitor-row piece. A `Slot::PrefixBadge(side)` piece
+/// draws the item's prefix label / arrow centred inside a rounded badge that
+/// matches the `2 3 4 5` zone number badges (same height, radius, ring and
+/// muted palette); the percentage / temperature pieces after it stay plain
+/// text — only the prefix is boxed, never the whole monitor item.
+#[allow(clippy::too_many_arguments)]
+unsafe fn paint_taskbar_monitor_piece(
+    canvas: &mut monitor_bar::TaskbarCanvas,
+    piece: &monitor_bar::Piece,
+    piece_w: i32,
+    clipped_w: i32,
+    x: i32,
+    row_y: i32,
+    row_h: i32,
+    font_px: i32,
+    dpi: u32,
+    measure: &TaskbarMeasure,
+    text_rgb: (u8, u8, u8),
+    muted_rgb: (u8, u8, u8),
+    alert_rgb: (u8, u8, u8),
+    palette: &monitor_bar::TaskbarLeftPalette,
+) {
+    let Some(run) = &piece.run else {
+        return;
+    };
+    let rgb = match run.tone {
+        monitor_bar::Tone::Muted => muted_rgb,
+        monitor_bar::Tone::Value => text_rgb,
+        monitor_bar::Tone::Alert => alert_rgb,
+    };
+    match piece.slot {
+        monitor_bar::Slot::PrefixBadge(side) => {
+            let trimmed = run.text.trim();
+            let measure_fn = |text: &str| measure.piece_width(text, font_px, dpi);
+            let (box_w, _gap) = monitor_bar::prefix_badge_geometry(trimmed, side, &measure_fn);
+            let box_w = box_w.min(clipped_w).max(1);
+            let box_h = side.min(row_h).max(4);
+            let by = row_y + (row_h - box_h).max(0) / 2;
+            let badge_rect = monitor_bar::TaskbarLeftRect::new(x, by, box_w, box_h);
+            let is_arrow = matches!(trimmed, "↑" | "↓");
+            let mask = if is_arrow || trimmed.is_empty() {
+                Vec::new()
+            } else {
+                text_mask_px(
+                    trimmed,
+                    monitor_bar::prefix_badge_font_px(box_h),
+                    FONT_SEMIBOLD,
+                    box_w,
+                    box_h,
+                    DT_CENTER,
+                )
+            };
+            monitor_bar::paint_taskbar_prefix_badge(canvas, badge_rect, palette, &mask);
+            if is_arrow {
+                let inset = ((box_w.min(box_h) * 22) / 100).max(2);
+                let arrow_rect = monitor_bar::TaskbarLeftRect::new(
+                    badge_rect.x + inset,
+                    badge_rect.y + inset,
+                    (badge_rect.w - 2 * inset).max(2),
+                    (badge_rect.h - 2 * inset).max(2),
+                );
+                let (_, _, badge_text) = monitor_bar::taskbar_prefix_badge_colors(palette);
+                canvas_net_arrow(canvas, arrow_rect, trimmed == "↑", badge_text, 255);
+            }
+        }
+        monitor_bar::Slot::Arrow => {
+            let slot = monitor_bar::TaskbarLeftRect::new(x, row_y, clipped_w, row_h);
+            canvas_net_arrow(canvas, slot, run.text == "↑", rgb, 255);
+        }
+        _ => {
+            let align = match piece.slot {
+                monitor_bar::Slot::Digits2 | monitor_bar::Slot::Rate => DT_RIGHT,
+                _ => DT_LEFT,
+            };
+            let rect = monitor_bar::TaskbarLeftRect::new(x, row_y, clipped_w, row_h);
+            canvas_text(canvas, &run.text, rect, font_px, FONT_NORMAL, rgb, align);
+        }
+    }
+    let _ = piece_w;
+}
+
+/// v2.10.20 / v2.10.21: draws one monitor row's pieces centred inside
+/// `monitor` at `row_y` / `row_h`, clipping to the monitor band so a row can
+/// never paint over the zone buttons. Widths are measured with the same
+/// `TaskbarMeasure` and `font_px` that the text is painted with.
+#[allow(clippy::too_many_arguments)]
+unsafe fn paint_taskbar_monitor_row(
+    canvas: &mut monitor_bar::TaskbarCanvas,
+    row_pieces: &[monitor_bar::Piece],
+    monitor: monitor_bar::TaskbarLeftRect,
+    row_y: i32,
+    row_h: i32,
+    font_px: i32,
+    dpi: u32,
+    measure: &TaskbarMeasure,
+    palette: &monitor_bar::TaskbarLeftPalette,
+    text_rgb: (u8, u8, u8),
+    muted_rgb: (u8, u8, u8),
+    alert_rgb: (u8, u8, u8),
+) {
+    if row_pieces.is_empty() || row_h <= 0 {
+        return;
+    }
+    let widths: Vec<i32> = row_pieces
+        .iter()
+        .map(|piece| {
+            monitor_bar::piece_width(piece, &|text| measure.piece_width(text, font_px, dpi))
+        })
+        .collect();
+    let total: i32 = widths.iter().sum();
+    let available = monitor.w.max(1);
+    let right_limit = monitor.x + monitor.w;
+    let mut x = monitor.x + ((available - total) / 2).max(0);
+    for (piece, piece_w) in row_pieces.iter().zip(widths.iter().copied()) {
+        if x >= right_limit {
+            break;
+        }
+        let clipped_w = piece_w.min(right_limit - x).max(0);
+        if clipped_w <= 0 {
+            break;
+        }
+        paint_taskbar_monitor_piece(
+            canvas,
+            piece,
+            piece_w,
+            clipped_w,
+            x,
+            row_y,
+            row_h,
+            font_px,
+            dpi,
+            measure,
+            text_rgb,
+            muted_rgb,
+            alert_rgb,
+            palette,
+        );
+        x += piece_w;
+    }
+}
+
+/// v2.10.23: paints one layout-B monitor row on the column grid. `offsets`
+/// come from `monitor_bar::aligned_monitor_columns`, so column `i` of the
+/// upper and lower rows starts at the exact same pixel x.
+#[allow(clippy::too_many_arguments)]
+unsafe fn paint_taskbar_monitor_columns(
+    canvas: &mut monitor_bar::TaskbarCanvas,
+    columns: &[Vec<monitor_bar::Piece>],
+    offsets: &[i32],
+    origin_x: i32,
+    right_limit: i32,
+    row_y: i32,
+    row_h: i32,
+    font_px: i32,
+    dpi: u32,
+    measure: &TaskbarMeasure,
+    palette: &monitor_bar::TaskbarLeftPalette,
+    text_rgb: (u8, u8, u8),
+    muted_rgb: (u8, u8, u8),
+    alert_rgb: (u8, u8, u8),
+) {
+    if columns.is_empty() || row_h <= 0 {
+        return;
+    }
+    for (column_index, column) in columns.iter().enumerate() {
+        let mut x = origin_x + offsets.get(column_index).copied().unwrap_or(0);
+        if x >= right_limit {
+            break;
+        }
+        for piece in column {
+            let piece_w =
+                monitor_bar::piece_width(piece, &|text| measure.piece_width(text, font_px, dpi));
+            if x >= right_limit {
+                break;
+            }
+            let clipped_w = piece_w.min(right_limit - x).max(0);
+            if clipped_w <= 0 {
+                break;
+            }
+            paint_taskbar_monitor_piece(
+                canvas,
+                piece,
+                piece_w,
+                clipped_w,
+                x,
+                row_y,
+                row_h,
+                font_px,
+                dpi,
+                measure,
+                text_rgb,
+                muted_rgb,
+                alert_rgb,
+                palette,
+            );
+            x += piece_w;
+        }
+    }
+}
+
+/// v2.10.19: paints the taskbar-left bar into a 32bpp premultiplied canvas and
+/// presents it with `UpdateLayeredWindow` (`AC_SRC_OVER | AC_SRC_ALPHA`).
+/// v2.10.21: row 1 and row 2 use their own planned fonts end-to-end, and a
+/// present whose window rect + canvas hash are unchanged skips
+/// `UpdateLayeredWindow` completely.
+unsafe fn present_taskbar_left(hwnd: HWND) {
+    ui_watchdog::stage_enter(ui_watchdog::STAGE_TASKBAR_LEFT_PAINT);
+    let snap = taskbar_left_snapshot(hwnd);
+    let mut canvas = monitor_bar::TaskbarCanvas::new(snap.width, snap.height);
+    let palette = monitor_bar::taskbar_left_palette(snap.light);
+    let text_rgb = monitor_bar::taskbar_colorref_rgb(palette.text);
+    let muted_rgb = monitor_bar::taskbar_colorref_rgb(palette.muted);
+    let alert_rgb = monitor_bar::taskbar_colorref_rgb(palette.alert);
+
+    // Version label (leftmost in layout A; left strip in layout B).
+    if let Some(version) = &snap.plan.version {
+        canvas_text(
+            &mut canvas,
+            &version.text,
+            version.rect,
+            version.font_px,
+            FONT_NORMAL,
+            muted_rgb,
+            DT_LEFT,
+        );
+    }
+    // Zone buttons: every rect comes from the shared pure plan.
+    for button in &snap.plan.buttons {
+        let active = snap
+            .zone_visible
+            .get(&button.block)
+            .copied()
+            .unwrap_or(false);
+        if button.big {
+            monitor_bar::paint_taskbar_button_pill(&mut canvas, button.rect, &palette, active);
+        }
+        if !button.badge.is_empty() && button.badge_rect.w > 0 {
+            let mask = text_mask_px(
+                &button.badge,
+                button.badge_font_px,
+                FONT_SEMIBOLD,
+                button.badge_rect.w,
+                button.badge_rect.h,
+                DT_CENTER,
+            );
+            monitor_bar::paint_taskbar_badge(
+                &mut canvas,
+                button.badge_rect,
+                &palette,
+                active,
+                &mask,
+            );
+        }
+        if !button.label.is_empty() && button.text_rect.w > 0 {
+            let rgb = if active { text_rgb } else { muted_rgb };
+            let weight = if active { FONT_SEMIBOLD } else { FONT_NORMAL };
+            let align = if button.big { DT_CENTER } else { DT_LEFT };
+            canvas_text(
+                &mut canvas,
+                &button.label,
+                button.text_rect,
+                button.font_px,
+                weight,
+                rgb,
+                align,
+            );
+        }
+    }
+    // v2.10.25: the whole-cell monitor frames of v2.10.24 are gone. Each
+    // monitor item now draws only a small prefix badge around its leading
+    // label / arrow (same geometry as the 2/3/4/5 zone number badges);
+    // untouched background keeps alpha = 1.
+    // Monitor rows: layout A = one fitted bottom row; layout B = the two
+    // configured, complete rows (snapshot already applied switches).
+    if snap.show_monitor {
+        let monitor = snap.plan.monitor;
+        if snap.plan.monitor_rows == 2 {
+            if let Some((row1_cols, row2_cols)) = &snap.split_columns {
+                if monitor.w > 0 {
+                    let measure = TaskbarMeasure::new(hwnd);
+                    let top_h = snap.height / 2;
+                    let bottom_h = snap.height - top_h;
+                    let f1 = snap.plan.monitor_row1_font_px.max(1);
+                    let f2 = snap.plan.monitor_row2_font_px.max(1);
+                    let gap = monitor_bar::monitor_column_gap_px(f1.max(f2));
+                    let columns = monitor_bar::aligned_monitor_columns(
+                        row1_cols,
+                        row2_cols,
+                        f1,
+                        f2,
+                        gap,
+                        &|text, font| measure.piece_width(text, font, snap.dpi),
+                    );
+                    let monitor_pad = monitor_bar::taskbar_dip_px(4, snap.dpi).max(2);
+                    let origin_x = monitor.x + monitor_pad;
+                    let right_limit = monitor.x + monitor.w;
+                    paint_taskbar_monitor_columns(
+                        &mut canvas,
+                        row1_cols,
+                        &columns.row1_x,
+                        origin_x,
+                        right_limit,
+                        0,
+                        top_h,
+                        f1,
+                        snap.dpi,
+                        &measure,
+                        &palette,
+                        text_rgb,
+                        muted_rgb,
+                        alert_rgb,
+                    );
+                    paint_taskbar_monitor_columns(
+                        &mut canvas,
+                        row2_cols,
+                        &columns.row2_x,
+                        origin_x,
+                        right_limit,
+                        top_h,
+                        bottom_h,
+                        f2,
+                        snap.dpi,
+                        &measure,
+                        &palette,
+                        text_rgb,
+                        muted_rgb,
+                        alert_rgb,
+                    );
+                    measure.finish();
+                }
+            }
+        } else if monitor.w > 0 && !snap.parts.is_empty() {
+            let font_px = snap.plan.monitor_row2_font_px.max(1);
+            let measure = TaskbarMeasure::new(hwnd);
+            let pieces = monitor_bar::fit(&snap.parts, monitor.w.max(1), &|text| {
+                measure.piece_width(text, font_px, snap.dpi)
+            });
+            let row_y = snap.height / 2;
+            let row_h = snap.height - row_y;
+            paint_taskbar_monitor_row(
+                &mut canvas,
+                &pieces,
+                monitor,
+                row_y,
+                row_h,
+                font_px,
+                snap.dpi,
+                &measure,
+                &palette,
+                text_rgb,
+                muted_rgb,
+                alert_rgb,
+            );
+            measure.finish();
+        }
+    }
+
+    let mut wr: RECT = zeroed();
+    GetWindowRect(hwnd, &mut wr);
+    let prev = *LAST_PRESENT.lock().unwrap();
+    let key = (
+        hwnd as isize,
+        wr.left,
+        wr.top,
+        wr.right,
+        wr.bottom,
+        snap.width,
+        snap.height,
+    );
+    let hash = fnv1a64(&canvas.pixels);
+    if !TASKBAR_PRESENT_DIRTY.load(Ordering::Acquire) {
+        if let Some((last_hwnd, l, t, r, b, w, h, last_hash)) = prev {
+            if (last_hwnd, l, t, r, b, w, h) == key && last_hash == hash {
+                let _ = ui_watchdog::stage_exit(ui_watchdog::STAGE_TASKBAR_LEFT_PAINT);
+                return;
+            }
+        }
+    }
+
+    // Copy the premultiplied BGRA canvas into the layered DIB and present it.
+    let ok = LAYERED_DIB.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let dib = slot.get_or_insert_with(Dib32::new);
+        if !dib.ensure(snap.width, snap.height) || dib.bits.is_null() {
+            return false;
+        }
+        let len = dib.size.min(canvas.pixels.len());
+        if len == 0 {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(canvas.pixels.as_ptr(), dib.bits, len);
+        GdiFlush();
+        let pt_dst = POINT {
+            x: wr.left,
+            y: wr.top,
+        };
+        let size = SIZE {
+            cx: snap.width,
+            cy: snap.height,
+        };
+        let pt_src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        UpdateLayeredWindow(
+            hwnd,
+            null_mut(),
+            &pt_dst,
+            &size,
+            dib.dc,
+            &pt_src,
+            0,
+            &blend,
+            ULW_ALPHA,
+        ) != 0
+    });
+    if ok {
+        *LAST_PRESENT.lock().unwrap() =
+            Some((key.0, key.1, key.2, key.3, key.4, key.5, key.6, hash));
+        TASKBAR_PRESENT_DIRTY.store(false, Ordering::Release);
+    } else {
+        let now = ui_watchdog::now_ms();
+        let last = LAYERED_FAIL_LOG_MS.load(Ordering::Relaxed);
+        if last == 0 || now.saturating_sub(last) >= 2_000 {
+            LAYERED_FAIL_LOG_MS.store(now, Ordering::Relaxed);
+            log_error(&format!(
+                "topbar-position taskbar-left layered-present failed hwnd=0x{:x} w={} h={}",
+                hwnd as usize, snap.width, snap.height
+            ));
+        }
+    }
+    let _ = ui_watchdog::stage_exit(ui_watchdog::STAGE_TASKBAR_LEFT_PAINT);
+}
+
+/// Draws the whole top bar into `dc` (memory DC for the double-buffered path,
+/// window DC for the fallback).
+unsafe fn paint_topbar_content(dc: HDC) {
     let s = state().lock().unwrap();
     let fonts = monitor_bar::topbar_fonts(s.config.topbar_font_size());
     fill(
@@ -4260,13 +7245,7 @@ unsafe fn paint_topbar(hwnd: HWND) {
         let label = s
             .boxes
             .get(block)
-            .map(|b| {
-                format!(
-                    "{}{}",
-                    b.fence.title,
-                    if b.fence.locked { " 🔒" } else { "" }
-                )
-            })
+            .map(|b| topbar_partition_label(&b.fence.title, b.fence.locked))
             .unwrap_or_else(|| format!("分区{block}"));
         draw_button(
             dc,
@@ -4315,23 +7294,56 @@ unsafe fn paint_topbar(hwnd: HWND) {
         show_search,
     );
     if s.config.show_version() {
+        let slot_px = scale(monitor_bar::topbar_version_slot(fonts.bar), s.dpi);
+        let gap_px = scale(8, s.dpi);
+        let right = scale(cluster_x, s.dpi) - gap_px;
+        let mut left = scale(
+            bar_version_x(
+                s.screen_width,
+                s.dpi,
+                fonts.bar,
+                twelve_hour,
+                date_format,
+                show_seconds,
+                show_search,
+            ),
+            s.dpi,
+        );
+        // v2.10.11: measure the label with the real font (`GetTextExtentPoint32W`)
+        // and widen the draw rect leftwards if the reserved DIP slot were ever
+        // tighter than the real pixels, so `DT_END_ELLIPSIS` can never turn
+        // `v2.10.11` into `v2.10....` at any DPI / font size.
+        let measured_px = {
+            let old_font = SelectObject(dc, ui_font(s.dpi, fonts.small, FONT_NORMAL) as _);
+            let w = text_width(dc, VERSION_LABEL);
+            SelectObject(dc, old_font);
+            w
+        };
+        let reserved_px = right - left;
+        let needed_px = measured_px + scale(2, s.dpi);
+        if reserved_px < needed_px {
+            left = right - needed_px;
+        }
+        static VERSION_FIT_LOGGED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !VERSION_FIT_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log_error(&format!(
+                "topbar-version label={} measured_px={} reserved_px={} slot_px={} gap_px={} dpi={} fits={}",
+                VERSION_LABEL,
+                measured_px,
+                reserved_px.max(needed_px),
+                slot_px,
+                gap_px,
+                s.dpi,
+                (reserved_px >= needed_px) as u8
+            ));
+        }
         text(
             dc,
             RECT {
-                left: scale(
-                    bar_version_x(
-                        s.screen_width,
-                        s.dpi,
-                        fonts.bar,
-                        twelve_hour,
-                        date_format,
-                        show_seconds,
-                        show_search,
-                    ),
-                    s.dpi,
-                ),
+                left,
                 top: 0,
-                right: scale(cluster_x - 8, s.dpi),
+                right,
                 bottom: s.bar_height,
             },
             VERSION_LABEL,
@@ -4343,14 +7355,11 @@ unsafe fn paint_topbar(hwnd: HWND) {
         );
     }
     let b5 = s.boxes.get(&5);
+    // v2.10.11: the work-partition button shows only its sub-partition title
+    // (plus 🔒 when locked). v2.10.0–v2.10.10 appended the overflow count
+    // `+N` after the title, which is what showed as stray text after「工作分区」.
     let label = b5
-        .map(|b| {
-            format!(
-                "{}{}",
-                b.fence.title,
-                if b.fence.locked { " 🔒" } else { "" }
-            )
-        })
+        .map(|b| topbar_partition_label(&b.fence.title, b.fence.locked))
         .unwrap_or_else(|| "工作分区".into());
     draw_button(
         dc,
@@ -4387,12 +7396,7 @@ unsafe fn paint_topbar(hwnd: HWND) {
         let clock_right = s.screen_width - scale(12, s.dpi);
         let clock_slot_left = clock_right
             - scale(
-                monitor_bar::topbar_clock_width(
-                    fonts.bar,
-                    twelve_hour,
-                    date_format,
-                    show_seconds,
-                ),
+                monitor_bar::topbar_clock_width(fonts.bar, twelve_hour, date_format, show_seconds),
                 s.dpi,
             );
         let total = monitor_bar::pieces_width(&clock_pieces, &clock_measure);
@@ -4433,7 +7437,6 @@ unsafe fn paint_topbar(hwnd: HWND) {
         },
         pal().bar_border,
     );
-    EndPaint(hwnd, &p);
 }
 fn monitor_tone_color(tone: monitor_bar::Tone) -> u32 {
     match tone {
@@ -4461,6 +7464,9 @@ struct MonitorLine {
     /// `start_px` (v2.9.6); `None` when the disk field is switched off or
     /// dropped by the width tier.
     disk_px: Option<(i32, i32)>,
+    /// v2.10.25: hit span of the `CPU …% …°C` / `C …%` field relative to
+    /// `start_px`; opens the CPU details popup (usage + temperature curve).
+    cpu_px: Option<(i32, i32)>,
 }
 
 /// Lay out the monitor readout: fit the widest tier into the band between the
@@ -4492,7 +7498,15 @@ unsafe fn layout_monitor_line(
     let snapshot = laideskla::monitor::latest()?;
     let band_left = scale(bar_monitor_left(screen_width, dpi, fonts.bar), dpi);
     let band_right = scale(
-        bar_monitor_right(screen_width, dpi, fonts.bar, twelve_hour, date_format, show_seconds, show_search),
+        bar_monitor_right(
+            screen_width,
+            dpi,
+            fonts.bar,
+            twelve_hour,
+            date_format,
+            show_seconds,
+            show_search,
+        ),
         dpi,
     );
     let available = band_right - band_left;
@@ -4542,9 +7556,12 @@ unsafe fn layout_monitor_line(
     let traffic_px: i32 = widths.iter().take(traffic_pieces).sum();
     // Bilingual hit spans: English (`GPU `/`DISK `) and Chinese (`显卡 `/`硬盘 `)
     // labels both resolve to the same clickable field (v2.9.6).
-    let gpu_px = monitor_bar::metric_span_any(&pieces, &["GPU ", "显卡 "], &measure)
+    let gpu_px = monitor_bar::metric_span_any(&pieces, &["GPU ", "显卡 ", "G "], &measure)
         .map(|(offset, width)| (offset, offset + width));
-    let disk_px = monitor_bar::metric_span_any(&pieces, &["DISK ", "硬盘 "], &measure)
+    let disk_px = monitor_bar::metric_span_any(&pieces, &["DISK ", "硬盘 ", "D "], &measure)
+        .map(|(offset, width)| (offset, offset + width));
+    // v2.10.25: CPU field (English/Chinese `CPU `, single-letter `C `).
+    let cpu_px = monitor_bar::metric_span_any(&pieces, &["CPU ", "C "], &measure)
         .map(|(offset, width)| (offset, offset + width));
     let start_px = monitor_bar::centered_offset(band_left, band_right, total_px);
     Some(MonitorLine {
@@ -4555,6 +7572,7 @@ unsafe fn layout_monitor_line(
         traffic_px,
         gpu_px,
         disk_px,
+        cpu_px,
     })
 }
 
@@ -4596,7 +7614,15 @@ unsafe fn monitor_hit_bounds(
     }
     let band_left = scale(bar_monitor_left(screen_width, dpi, fonts.bar), dpi);
     let band_right = scale(
-        bar_monitor_right(screen_width, dpi, fonts.bar, twelve_hour, date_format, show_seconds, show_search),
+        bar_monitor_right(
+            screen_width,
+            dpi,
+            fonts.bar,
+            twelve_hour,
+            date_format,
+            show_seconds,
+            show_search,
+        ),
         dpi,
     );
     (band_right > band_left).then_some((band_left, band_right))
@@ -4677,10 +7703,7 @@ unsafe fn gpu_hit_bounds(
     ReleaseDC(hwnd, dc);
     let line = line?;
     let (gpu_offset_px, gpu_end_px) = line.gpu_px?;
-    Some((
-        line.start_px + gpu_offset_px,
-        line.start_px + gpu_end_px,
-    ))
+    Some((line.start_px + gpu_offset_px, line.start_px + gpu_end_px))
 }
 
 /// Left-click hit span (physical pixels) of the `DISK …% …°C` / `硬盘 …% …°C`
@@ -4720,10 +7743,46 @@ unsafe fn disk_hit_bounds(
     ReleaseDC(hwnd, dc);
     let line = line?;
     let (disk_offset_px, disk_end_px) = line.disk_px?;
-    Some((
-        line.start_px + disk_offset_px,
-        line.start_px + disk_end_px,
-    ))
+    Some((line.start_px + disk_offset_px, line.start_px + disk_end_px))
+}
+
+/// v2.10.25: Left-click hit span of the `CPU …% …°C` / `C …%` field,
+/// `cpu_px = cpu_offset_px..cpu_offset_px + cpu_width_px` shifted by the
+/// centred line start. Opens the CPU details popup.
+#[allow(clippy::too_many_arguments)]
+unsafe fn cpu_hit_bounds(
+    hwnd: HWND,
+    dpi: u32,
+    screen_width: i32,
+    items: &BTreeMap<String, bool>,
+    fonts: monitor_bar::TopbarFonts,
+    twelve_hour: bool,
+    date_format: monitor_bar::DateFormat,
+    show_seconds: bool,
+    langs: monitor_bar::LabelLangs,
+    show_search: bool,
+) -> Option<(i32, i32)> {
+    let dc = GetDC(hwnd);
+    if dc.is_null() {
+        return None;
+    }
+    let line = layout_monitor_line(
+        dc,
+        dpi,
+        screen_width,
+        true,
+        items,
+        fonts,
+        twelve_hour,
+        date_format,
+        show_seconds,
+        langs,
+        show_search,
+    );
+    ReleaseDC(hwnd, dc);
+    let line = line?;
+    let (cpu_offset_px, cpu_end_px) = line.cpu_px?;
+    Some((line.start_px + cpu_offset_px, line.start_px + cpu_end_px))
 }
 
 /// Draw the single monitor line centred in the middle band between the
@@ -4768,7 +7827,7 @@ unsafe fn paint_monitor(
         if let Some(run) = &piece.run {
             let color = monitor_tone_color(run.tone);
             if piece.slot == monitor_bar::Slot::Arrow {
-                draw_net_arrow(dc, x, width, bar_height, run.text == "↑", color, dpi);
+                draw_net_arrow(dc, x, width, bar_height, 0, run.text == "↑", color, dpi);
             } else {
                 let align = match piece.slot {
                     monitor_bar::Slot::Digits2 | monitor_bar::Slot::Rate => DT_RIGHT,
@@ -4805,6 +7864,7 @@ unsafe fn draw_net_arrow(
     x: i32,
     slot_width: i32,
     bar_height: i32,
+    top_offset: i32,
     up: bool,
     color: u32,
     dpi: u32,
@@ -4821,7 +7881,7 @@ unsafe fn draw_net_arrow(
     let left = x + (slot_width - arrow_w) / 2;
     let right = left + arrow_w;
     let center_x = left + arrow_w / 2;
-    let top = (bar_height - arrow_h) / 2;
+    let top = top_offset + (bar_height - arrow_h) / 2;
     let bottom = top + arrow_h;
     let brush = CreateSolidBrush(color);
     let pen = CreatePen(0, 1, color);
@@ -4889,6 +7949,139 @@ unsafe fn draw_net_arrow(
     DeleteObject(pen);
 }
 
+/// v2.10.24: where a monitor detail popup is anchored. The top bar opens
+/// popups below itself; the taskbar-left bar opens the same popups above the
+/// taskbar so they never cover the bar or fall off screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PopupPlacement {
+    BelowTopBar,
+    AboveTaskbar,
+}
+
+/// Vertical y (physical px) for a popup of `height` anchored at `placement`.
+unsafe fn popup_anchor_y(
+    placement: PopupPlacement,
+    height: i32,
+    dpi: u32,
+    bar_height: i32,
+) -> i32 {
+    let margin = scale(8, dpi);
+    match placement {
+        PopupPlacement::BelowTopBar => bar_height + scale(4, dpi),
+        PopupPlacement::AboveTaskbar => {
+            let bar = state().lock().unwrap().bar_hwnd;
+            let mut wr: RECT = zeroed();
+            let top = if !bar.is_null() && GetWindowRect(bar, &mut wr) != 0 {
+                wr.top
+            } else {
+                bar_height
+            };
+            (top - height - scale(6, dpi)).max(margin)
+        }
+    }
+}
+
+/// v2.10.25: blits an opaque chart canvas (`#1e1e1e` background, BGRA pixels)
+/// onto a popup DC at `(x, y)`. GDI `BitBlt` ignores the alpha byte of a
+/// 32bpp BI_RGB DIB, so the chart shows its true colours.
+unsafe fn blit_chart_canvas(
+    dc: HDC,
+    x: i32,
+    y: i32,
+    canvas: &monitor_bar::TaskbarCanvas,
+) -> bool {
+    if canvas.width <= 0 || canvas.height <= 0 {
+        return false;
+    }
+    CHART_DIB.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let dib = slot.get_or_insert_with(Dib32::new);
+        if !dib.ensure(canvas.width, canvas.height) || dib.bits.is_null() {
+            return false;
+        }
+        let len = dib.size.min(canvas.pixels.len());
+        if len == 0 {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(canvas.pixels.as_ptr(), dib.bits, len);
+        GdiFlush();
+        BitBlt(dc, x, y, canvas.width, canvas.height, dib.dc, 0, 0, SRCCOPY) != 0
+    })
+}
+
+/// v2.10.25: paints one popup real-time line chart at `(x, y, w, h)` physical
+/// px and returns its statistics. A series without any valid reading paints
+/// only the dark background + grid and a centered `empty_text` placeholder —
+/// never a fake line or invented numbers.
+#[allow(clippy::too_many_arguments)]
+unsafe fn paint_popup_chart(
+    dc: HDC,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    dpi: u32,
+    values: &[Option<f32>],
+    line_rgb: (u8, u8, u8),
+    fixed_range: Option<monitor_chart::ChartRange>,
+    empty_text: &str,
+) -> monitor_chart::ChartSummary {
+    if w <= 0 || h <= 0 {
+        return monitor_chart::ChartSummary::default();
+    }
+    let mut canvas = monitor_bar::TaskbarCanvas::new(w, h);
+    let summary = monitor_chart::paint_line_chart(
+        &mut canvas,
+        monitor_bar::TaskbarLeftRect::new(0, 0, w, h),
+        values,
+        line_rgb,
+        fixed_range,
+    );
+    blit_chart_canvas(dc, x, y, &canvas);
+    if summary.stats.valid == 0 {
+        let rect = RECT {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        };
+        text(
+            dc,
+            rect,
+            empty_text,
+            pal().menu_muted,
+            dpi,
+            13,
+            FONT_NORMAL,
+            DT_CENTER,
+        );
+    }
+    summary
+}
+
+/// v2.10.24: toggles the detailed-traffic popup at screen `anchor_x`; shared
+/// by top-bar clicks and taskbar-left monitor cell clicks.
+unsafe fn toggle_traffic_popup(anchor_x: i32, placement: PopupPlacement) {
+    let (existing, gpu_existing, disk_existing, cpu_existing) = {
+        let s = state().lock().unwrap();
+        (
+            s.traffic_popup_hwnd,
+            s.gpu_popup_hwnd,
+            s.disk_popup_hwnd,
+            s.cpu_popup_hwnd,
+        )
+    };
+    if !existing.is_null() && IsWindow(existing) != 0 {
+        destroy_traffic_popup(existing);
+        return;
+    }
+    // Only one monitor popup at a time: opening traffic closes GPU/disk/CPU details.
+    destroy_gpu_popup(gpu_existing);
+    destroy_disk_popup(disk_existing);
+    destroy_cpu_popup(cpu_existing);
+    show_traffic_popup(anchor_x, placement);
+}
+
 /// Height in DIP of the detailed-traffic popup for `nic_count` active NICs.
 fn traffic_popup_height_dip(nic_count: usize) -> i32 {
     166 + nic_count.max(1) as i32 * 46
@@ -4905,7 +8098,18 @@ unsafe fn destroy_traffic_popup(hwnd: HWND) {
 /// Toggle the detailed-traffic popup when a top-bar left click landed on the
 /// traffic readout (`x` in physical pixels). Returns true when it handled the click.
 unsafe fn open_traffic_from_bar(hwnd: HWND, x: i32) -> bool {
-    let (dpi, screen_width, monitor_shown, font_base, twelve_hour, date_format, show_seconds, items, langs, show_search) = {
+    let (
+        dpi,
+        screen_width,
+        monitor_shown,
+        font_base,
+        twelve_hour,
+        date_format,
+        show_seconds,
+        items,
+        langs,
+        show_search,
+    ) = {
         let s = state().lock().unwrap();
         (
             s.dpi,
@@ -4940,28 +8144,14 @@ unsafe fn open_traffic_from_bar(hwnd: HWND, x: i32) -> bool {
     if x < left || x >= right {
         return false;
     }
-    let (existing, gpu_existing, disk_existing) = {
-        let s = state().lock().unwrap();
-        (
-            s.traffic_popup_hwnd,
-            s.gpu_popup_hwnd,
-            s.disk_popup_hwnd,
-        )
-    };
-    if !existing.is_null() && IsWindow(existing) != 0 {
-        destroy_traffic_popup(existing);
-        return true;
-    }
-    // Only one monitor popup at a time: opening traffic closes GPU/disk details.
-    destroy_gpu_popup(gpu_existing);
-    destroy_disk_popup(disk_existing);
-    show_traffic_popup((left + right) / 2);
+    toggle_traffic_popup((left + right) / 2, PopupPlacement::BelowTopBar);
     true
 }
 
-/// Open (or refresh) the detailed-traffic popup just below the top bar,
-/// horizontally centred on `anchor_x` and clamped to the screen.
-unsafe fn show_traffic_popup(anchor_x: i32) {
+/// Open (or refresh) the detailed-traffic popup just below the top bar (or
+/// above the taskbar), horizontally centred on `anchor_x` and clamped to the
+/// screen.
+unsafe fn show_traffic_popup(anchor_x: i32, placement: PopupPlacement) {
     let (dpi, bar_height, screen_width) = {
         let s = state().lock().unwrap();
         (s.dpi, s.bar_height, s.screen_width)
@@ -4975,7 +8165,7 @@ unsafe fn show_traffic_popup(anchor_x: i32) {
     let margin = scale(8, dpi);
     let max_x = (screen_width - width - margin).max(margin);
     let x = (anchor_x - width / 2).clamp(margin, max_x);
-    let y = bar_height + scale(4, dpi);
+    let y = popup_anchor_y(placement, height, dpi, bar_height);
     let existing = state().lock().unwrap().traffic_popup_hwnd;
     if !existing.is_null() && IsWindow(existing) != 0 {
         SetWindowPos(
@@ -5208,10 +8398,14 @@ unsafe fn paint_traffic_popup(hwnd: HWND) {
     EndPaint(hwnd, &paint);
 }
 
-/// Height in DIP of the GPU details popup for `gpu_count` detected adapters.
+/// Height in DIP of the GPU details popup for `gpu_count` detected adapters
+/// (v2.10.25: + 136 DIP for the real-time temperature curve block).
 fn gpu_popup_height_dip(gpu_count: usize) -> i32 {
-    136 + gpu_count.max(1) as i32 * 46
+    272 + gpu_count.max(1) as i32 * 46
 }
+
+/// v2.10.25: height of the temperature-curve block inside a detail popup (DIP).
+const POPUP_CHART_HEIGHT_DIP: i32 = 78;
 
 const GPU_POPUP_WIDTH_DIP: i32 = 420;
 
@@ -5225,7 +8419,18 @@ unsafe fn destroy_gpu_popup(hwnd: HWND) {
 /// field `gpu_px` (`x` in physical pixels). Returns true when it handled the
 /// click.
 unsafe fn open_gpu_from_bar(hwnd: HWND, x: i32) -> bool {
-    let (dpi, screen_width, monitor_shown, font_base, twelve_hour, date_format, show_seconds, items, langs, show_search) = {
+    let (
+        dpi,
+        screen_width,
+        monitor_shown,
+        font_base,
+        twelve_hour,
+        date_format,
+        show_seconds,
+        items,
+        langs,
+        show_search,
+    ) = {
         let s = state().lock().unwrap();
         (
             s.dpi,
@@ -5260,28 +8465,36 @@ unsafe fn open_gpu_from_bar(hwnd: HWND, x: i32) -> bool {
     if x < left || x >= right {
         return false;
     }
-    let (existing, traffic_existing, disk_existing) = {
+    toggle_gpu_popup((left + right) / 2, PopupPlacement::BelowTopBar);
+    true
+}
+
+/// v2.10.24: toggles the GPU details popup at screen `anchor_x`; shared by
+/// top-bar clicks and taskbar-left monitor cell clicks.
+unsafe fn toggle_gpu_popup(anchor_x: i32, placement: PopupPlacement) {
+    let (existing, traffic_existing, disk_existing, cpu_existing) = {
         let s = state().lock().unwrap();
         (
             s.gpu_popup_hwnd,
             s.traffic_popup_hwnd,
             s.disk_popup_hwnd,
+            s.cpu_popup_hwnd,
         )
     };
     if !existing.is_null() && IsWindow(existing) != 0 {
         destroy_gpu_popup(existing);
-        return true;
+        return;
     }
-    // Only one monitor popup at a time: opening GPU details closes traffic/disk.
+    // Only one monitor popup at a time: opening GPU details closes traffic/disk/CPU.
     destroy_traffic_popup(traffic_existing);
     destroy_disk_popup(disk_existing);
-    show_gpu_popup((left + right) / 2);
-    true
+    destroy_cpu_popup(cpu_existing);
+    show_gpu_popup(anchor_x, placement);
 }
 
-/// Open (or refresh) the GPU details popup just below the top bar, horizontally
-/// centred on `anchor_x` and clamped to the screen.
-unsafe fn show_gpu_popup(anchor_x: i32) {
+/// Open (or refresh) the GPU details popup just below the top bar (or above
+/// the taskbar), horizontally centred on `anchor_x` and clamped to the screen.
+unsafe fn show_gpu_popup(anchor_x: i32, placement: PopupPlacement) {
     let (dpi, bar_height, screen_width) = {
         let s = state().lock().unwrap();
         (s.dpi, s.bar_height, s.screen_width)
@@ -5294,7 +8507,7 @@ unsafe fn show_gpu_popup(anchor_x: i32) {
     let margin = scale(8, dpi);
     let max_x = (screen_width - width - margin).max(margin);
     let x = (anchor_x - width / 2).clamp(margin, max_x);
-    let y = bar_height + scale(4, dpi);
+    let y = popup_anchor_y(placement, height, dpi, bar_height);
     let existing = state().lock().unwrap().gpu_popup_hwnd;
     if !existing.is_null() && IsWindow(existing) != 0 {
         SetWindowPos(
@@ -5334,12 +8547,7 @@ unsafe fn show_gpu_popup(anchor_x: i32) {
     SetFocus(popup);
 }
 
-unsafe extern "system" fn gpu_popup_proc(
-    hwnd: HWND,
-    msg: u32,
-    wp: WPARAM,
-    lp: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn gpu_popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_ERASEBKGND => 1,
         WM_PAINT => {
@@ -5433,7 +8641,7 @@ unsafe fn paint_gpu_popup(hwnd: HWND) {
         FONT_NORMAL,
         DT_LEFT,
     );
-    let sep_top = top + scale(70, dpi);
+    let sep_top = top + scale(204, dpi);
     fill(
         dc,
         RECT {
@@ -5446,7 +8654,7 @@ unsafe fn paint_gpu_popup(hwnd: HWND) {
     );
     text(
         dc,
-        line_rect(78, 20),
+        line_rect(212, 20),
         &format!("物理显卡（{}）", details.len()),
         palette.menu_muted,
         dpi,
@@ -5458,7 +8666,7 @@ unsafe fn paint_gpu_popup(hwnd: HWND) {
     if details.is_empty() {
         text(
             dc,
-            line_rect(102, 20),
+            line_rect(236, 20),
             "（未检测到物理显卡）",
             palette.menu_muted,
             dpi,
@@ -5468,7 +8676,7 @@ unsafe fn paint_gpu_popup(hwnd: HWND) {
         );
     }
     for (row, detail) in details.iter().enumerate() {
-        let y = 102 + row as i32 * stride;
+        let y = 236 + row as i32 * stride;
         let (title, values) = monitor_bar::gpu_detail_text(detail);
         text(
             dc,
@@ -5499,7 +8707,7 @@ unsafe fn paint_gpu_popup(hwnd: HWND) {
             DT_LEFT,
         );
     }
-    let footer_y = 104 + details.len().max(1) as i32 * stride;
+    let footer_y = 240 + details.len().max(1) as i32 * stride;
     text(
         dc,
         line_rect(footer_y, 20),
@@ -5510,13 +8718,23 @@ unsafe fn paint_gpu_popup(hwnd: HWND) {
         FONT_NORMAL,
         DT_LEFT,
     );
+    paint_popup_temperature_block(
+        dc,
+        left,
+        right,
+        top,
+        dpi,
+        72,
+        &laideskla::monitor::history().gpu_temps(),
+        "显卡温度曲线（最近 60 秒）",
+    );
     EndPaint(hwnd, &paint);
 }
 
-
-/// Height in DIP of the disk details popup for `disk_count` detected volumes.
+/// Height in DIP of the disk details popup for `disk_count` detected volumes
+/// (v2.10.25: + 124 DIP for the real-time temperature curve block).
 fn disk_popup_height_dip(disk_count: usize) -> i32 {
-    166 + disk_count.max(1) as i32 * 46
+    290 + disk_count.max(1) as i32 * 46
 }
 
 const DISK_POPUP_WIDTH_DIP: i32 = 420;
@@ -5531,7 +8749,18 @@ unsafe fn destroy_disk_popup(hwnd: HWND) {
 /// `DISK …% …°C` / `硬盘 …% …°C` field (`x` in physical pixels). Returns true
 /// when it handled the click.
 unsafe fn open_disk_from_bar(hwnd: HWND, x: i32) -> bool {
-    let (dpi, screen_width, monitor_shown, font_base, twelve_hour, date_format, show_seconds, items, langs, show_search) = {
+    let (
+        dpi,
+        screen_width,
+        monitor_shown,
+        font_base,
+        twelve_hour,
+        date_format,
+        show_seconds,
+        items,
+        langs,
+        show_search,
+    ) = {
         let s = state().lock().unwrap();
         (
             s.dpi,
@@ -5566,28 +8795,51 @@ unsafe fn open_disk_from_bar(hwnd: HWND, x: i32) -> bool {
     if x < left || x >= right {
         return false;
     }
-    let (existing, traffic_existing, gpu_existing) = {
+    toggle_disk_popup((left + right) / 2, PopupPlacement::BelowTopBar);
+    true
+}
+
+/// v2.10.24: toggles the disk details popup at screen `anchor_x`; shared by
+/// top-bar clicks and taskbar-left monitor cell clicks.
+unsafe fn toggle_disk_popup(anchor_x: i32, placement: PopupPlacement) {
+    let (existing, traffic_existing, gpu_existing, cpu_existing) = {
         let s = state().lock().unwrap();
         (
             s.disk_popup_hwnd,
             s.traffic_popup_hwnd,
             s.gpu_popup_hwnd,
+            s.cpu_popup_hwnd,
         )
     };
     if !existing.is_null() && IsWindow(existing) != 0 {
         destroy_disk_popup(existing);
-        return true;
+        return;
     }
-    // Only one monitor popup at a time: opening disk details closes traffic/GPU.
+    // Only one monitor popup at a time: opening disk details closes traffic/GPU/CPU.
     destroy_traffic_popup(traffic_existing);
     destroy_gpu_popup(gpu_existing);
-    show_disk_popup((left + right) / 2);
-    true
+    destroy_cpu_popup(cpu_existing);
+    show_disk_popup(anchor_x, placement);
 }
 
-/// Open (or refresh) the disk details popup just below the top bar, horizontally
-/// centred on `anchor_x` and clamped to the screen.
-unsafe fn show_disk_popup(anchor_x: i32) {
+/// v2.10.25: opens the matching monitor detail popup for a taskbar-left cell
+/// click. Every monitor cell now has a detail popup (CPU included); they open
+/// above the taskbar, close when clicked again and are mutually exclusive.
+unsafe fn open_taskbar_monitor_detail(anchor_x: i32, key: &str) {
+    match key {
+        "netUp" | "netDown" | "network" => {
+            toggle_traffic_popup(anchor_x, PopupPlacement::AboveTaskbar)
+        }
+        "cpu" => toggle_cpu_popup(anchor_x, PopupPlacement::AboveTaskbar),
+        "gpu" => toggle_gpu_popup(anchor_x, PopupPlacement::AboveTaskbar),
+        "disk" => toggle_disk_popup(anchor_x, PopupPlacement::AboveTaskbar),
+        _ => {}
+    }
+}
+
+/// Open (or refresh) the disk details popup just below the top bar (or above
+/// the taskbar), horizontally centred on `anchor_x` and clamped to the screen.
+unsafe fn show_disk_popup(anchor_x: i32, placement: PopupPlacement) {
     let (dpi, bar_height, screen_width) = {
         let s = state().lock().unwrap();
         (s.dpi, s.bar_height, s.screen_width)
@@ -5600,7 +8852,7 @@ unsafe fn show_disk_popup(anchor_x: i32) {
     let margin = scale(8, dpi);
     let max_x = (screen_width - width - margin).max(margin);
     let x = (anchor_x - width / 2).clamp(margin, max_x);
-    let y = bar_height + scale(4, dpi);
+    let y = popup_anchor_y(placement, height, dpi, bar_height);
     let existing = state().lock().unwrap().disk_popup_hwnd;
     if !existing.is_null() && IsWindow(existing) != 0 {
         SetWindowPos(
@@ -5640,12 +8892,7 @@ unsafe fn show_disk_popup(anchor_x: i32) {
     SetFocus(popup);
 }
 
-unsafe extern "system" fn disk_popup_proc(
-    hwnd: HWND,
-    msg: u32,
-    wp: WPARAM,
-    lp: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn disk_popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_ERASEBKGND => 1,
         WM_PAINT => {
@@ -5764,7 +9011,7 @@ unsafe fn paint_disk_popup(hwnd: HWND) {
         FONT_NORMAL,
         DT_LEFT,
     );
-    let sep_top = top + scale(94, dpi);
+    let sep_top = top + scale(222, dpi);
     fill(
         dc,
         RECT {
@@ -5777,7 +9024,7 @@ unsafe fn paint_disk_popup(hwnd: HWND) {
     );
     text(
         dc,
-        line_rect(102, 20),
+        line_rect(230, 20),
         &format!("硬盘/卷（{}）", disks.len()),
         palette.menu_muted,
         dpi,
@@ -5789,7 +9036,7 @@ unsafe fn paint_disk_popup(hwnd: HWND) {
     if disks.is_empty() {
         text(
             dc,
-            line_rect(126, 20),
+            line_rect(254, 20),
             "（未检测到硬盘/卷）",
             palette.menu_muted,
             dpi,
@@ -5799,7 +9046,7 @@ unsafe fn paint_disk_popup(hwnd: HWND) {
         );
     }
     for (row, disk) in disks.iter().enumerate() {
-        let y = 126 + row as i32 * stride;
+        let y = 254 + row as i32 * stride;
         let is_selected = selected_mount.as_deref() == Some(disk.mount.as_str());
         let (title, values) = monitor_bar::disk_detail_text(disk, is_selected);
         text(
@@ -5831,11 +9078,418 @@ unsafe fn paint_disk_popup(hwnd: HWND) {
             DT_LEFT,
         );
     }
-    let footer_y = 126 + disks.len().max(1) as i32 * stride + 6;
+    let footer_y = 258 + disks.len().max(1) as i32 * stride;
     text(
         dc,
         line_rect(footer_y, 20),
         "温度为物理硬盘传感器读数；不支持时显示 --",
+        palette.menu_muted,
+        dpi,
+        12,
+        FONT_NORMAL,
+        DT_LEFT,
+    );
+    paint_popup_temperature_block(
+        dc,
+        left,
+        right,
+        top,
+        dpi,
+        90,
+        &laideskla::monitor::history().disk_temps(),
+        "硬盘温度曲线（最近 60 秒）",
+    );
+    EndPaint(hwnd, &paint);
+}
+
+/// v2.10.25: paints one temperature-curve block inside a detail popup: heading
+/// at `y_dip`, chart box `y_dip+20 .. y_dip+20+78`, stats line below. A series
+/// with no valid sample draws only the dark chart box + centered
+/// “暂无温度读数” and the stats line reads “暂无温度读数” too (no fake data).
+#[allow(clippy::too_many_arguments)]
+unsafe fn paint_popup_temperature_block(
+    dc: HDC,
+    left: i32,
+    right: i32,
+    top: i32,
+    dpi: u32,
+    y_dip: i32,
+    values: &[Option<f32>],
+    heading: &str,
+) {
+    let palette = pal();
+    let line_rect = |y: i32, h: i32| RECT {
+        left,
+        top: top + scale(y, dpi),
+        right,
+        bottom: top + scale(y + h, dpi),
+    };
+    text(
+        dc,
+        line_rect(y_dip, 18),
+        heading,
+        palette.menu_muted,
+        dpi,
+        12,
+        FONT_SEMIBOLD,
+        DT_LEFT,
+    );
+    let chart_y = top + scale(y_dip + 20, dpi);
+    let chart_h = scale(POPUP_CHART_HEIGHT_DIP, dpi);
+    let summary = paint_popup_chart(
+        dc,
+        left,
+        chart_y,
+        (right - left).max(1),
+        chart_h,
+        dpi,
+        values,
+        monitor_chart::CHART_TEMP_LINE,
+        None,
+        "暂无温度读数",
+    );
+    let stats = monitor_chart::temperature_stats_text(&summary.stats);
+    text(
+        dc,
+        line_rect(y_dip + 20 + POPUP_CHART_HEIGHT_DIP + 4, 18),
+        &stats,
+        if summary.stats.valid == 0 {
+            palette.menu_muted
+        } else {
+            palette.menu_text
+        },
+        dpi,
+        12,
+        FONT_NORMAL,
+        DT_LEFT,
+    );
+}
+
+/// v2.10.25: CPU details popup (usage, current temperature and real-time
+/// temperature curve; when no CPU temperature sensor exists it shows the CPU
+/// utilisation curve instead and says so).
+const CPU_POPUP_WIDTH_DIP: i32 = 420;
+fn cpu_popup_height_dip() -> i32 {
+    232
+}
+
+unsafe fn destroy_cpu_popup(hwnd: HWND) {
+    if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+        DestroyWindow(hwnd);
+    }
+}
+
+/// Toggle the CPU details popup when a top-bar left click landed on the CPU
+/// field (`x` in physical pixels). Returns true when it handled the click.
+unsafe fn open_cpu_from_bar(hwnd: HWND, x: i32) -> bool {
+    let (
+        dpi,
+        screen_width,
+        monitor_shown,
+        font_base,
+        twelve_hour,
+        date_format,
+        show_seconds,
+        items,
+        langs,
+        show_search,
+    ) = {
+        let s = state().lock().unwrap();
+        (
+            s.dpi,
+            s.screen_width,
+            s.config.show_monitor(),
+            s.config.topbar_font_size(),
+            s.config.clock_format() == "12h",
+            monitor_bar::DateFormat::parse(&s.config.date_format()),
+            s.config.show_seconds(),
+            s.config.monitor_items(),
+            s.config.monitor_label_langs(),
+            s.config.show_search(),
+        )
+    };
+    if !monitor_shown {
+        return false;
+    }
+    let Some((left, right)) = cpu_hit_bounds(
+        hwnd,
+        dpi,
+        screen_width,
+        &items,
+        monitor_bar::topbar_fonts(font_base),
+        twelve_hour,
+        date_format,
+        show_seconds,
+        langs,
+        show_search,
+    ) else {
+        return false;
+    };
+    if x < left || x >= right {
+        return false;
+    }
+    toggle_cpu_popup((left + right) / 2, PopupPlacement::BelowTopBar);
+    true
+}
+
+/// v2.10.25: toggles the CPU details popup at screen `anchor_x`; shared by
+/// top-bar clicks and taskbar-left monitor cell clicks. Mutually exclusive
+/// with the traffic / GPU / disk popups.
+unsafe fn toggle_cpu_popup(anchor_x: i32, placement: PopupPlacement) {
+    let (existing, traffic_existing, gpu_existing, disk_existing) = {
+        let s = state().lock().unwrap();
+        (
+            s.cpu_popup_hwnd,
+            s.traffic_popup_hwnd,
+            s.gpu_popup_hwnd,
+            s.disk_popup_hwnd,
+        )
+    };
+    if !existing.is_null() && IsWindow(existing) != 0 {
+        destroy_cpu_popup(existing);
+        return;
+    }
+    destroy_traffic_popup(traffic_existing);
+    destroy_gpu_popup(gpu_existing);
+    destroy_disk_popup(disk_existing);
+    show_cpu_popup(anchor_x, placement);
+}
+
+/// Open (or refresh) the CPU details popup just below the top bar (or above
+/// the taskbar), horizontally centred on `anchor_x` and clamped to the screen.
+unsafe fn show_cpu_popup(anchor_x: i32, placement: PopupPlacement) {
+    let (dpi, bar_height, screen_width) = {
+        let s = state().lock().unwrap();
+        (s.dpi, s.bar_height, s.screen_width)
+    };
+    let width = scale(CPU_POPUP_WIDTH_DIP, dpi);
+    let height = scale(cpu_popup_height_dip(), dpi);
+    let margin = scale(8, dpi);
+    let max_x = (screen_width - width - margin).max(margin);
+    let x = (anchor_x - width / 2).clamp(margin, max_x);
+    let y = popup_anchor_y(placement, height, dpi, bar_height);
+    let existing = state().lock().unwrap().cpu_popup_hwnd;
+    if !existing.is_null() && IsWindow(existing) != 0 {
+        SetWindowPos(
+            existing,
+            null_mut(),
+            x,
+            y,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        InvalidateRect(existing, null(), 1);
+        return;
+    }
+    let instance = GetModuleHandleW(null());
+    let popup = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        wide(CLASS_CPU).as_ptr(),
+        wide("LaiDeskLa CPU 详情").as_ptr(),
+        WS_POPUP,
+        x,
+        y,
+        width,
+        height,
+        null_mut_hwnd(),
+        null_mut(),
+        instance,
+        null(),
+    );
+    if popup.is_null() {
+        log_error("cpu popup: CreateWindowExW failed");
+        return;
+    }
+    state().lock().unwrap().cpu_popup_hwnd = popup;
+    ShowWindow(popup, SW_SHOWNORMAL);
+    SetForegroundWindow(popup);
+    SetFocus(popup);
+}
+
+unsafe extern "system" fn cpu_popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            paint_cpu_popup(hwnd);
+            0
+        }
+        WM_KEYDOWN if wp as u16 == VK_ESCAPE => {
+            destroy_cpu_popup(hwnd);
+            0
+        }
+        WM_ACTIVATE if (wp as u32 & 0xffff) == 0 => {
+            destroy_cpu_popup(hwnd);
+            0
+        }
+        WM_CLOSE => {
+            destroy_cpu_popup(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            let mut s = state().lock().unwrap();
+            if s.cpu_popup_hwnd == hwnd {
+                s.cpu_popup_hwnd = null_mut();
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// Draw the CPU details surface: live utilisation, current CPU temperature and
+/// the real-time temperature curve from the history ring buffer (or the CPU
+/// utilisation curve when no temperature sensor is available).
+unsafe fn paint_cpu_popup(hwnd: HWND) {
+    let mut paint: PAINTSTRUCT = zeroed();
+    let dc = BeginPaint(hwnd, &mut paint);
+    let mut client: RECT = zeroed();
+    GetClientRect(hwnd, &mut client);
+    let dpi = GetDpiForWindow(hwnd).max(96);
+    let palette = pal();
+    fill(dc, client, palette.menu_border);
+    let border = scale(1, dpi).max(1);
+    let inner = RECT {
+        left: client.left + border,
+        top: client.top + border,
+        right: client.right - border,
+        bottom: client.bottom - border,
+    };
+    fill(dc, inner, palette.menu_bg);
+    let left = inner.left + scale(14, dpi);
+    let right = inner.right - scale(14, dpi);
+    let top = inner.top;
+    let line_rect = |y_dip: i32, h_dip: i32| RECT {
+        left,
+        top: top + scale(y_dip, dpi),
+        right,
+        bottom: top + scale(y_dip + h_dip, dpi),
+    };
+    text(
+        dc,
+        line_rect(12, 22),
+        "CPU 详情",
+        palette.menu_text,
+        dpi,
+        15,
+        FONT_SEMIBOLD,
+        DT_LEFT,
+    );
+    let snapshot = laideskla::monitor::latest();
+    let history = laideskla::monitor::history();
+    let temps = history.cpu_temps();
+    let usage = history.cpu_usage();
+    let latest_temp = snapshot
+        .as_ref()
+        .and_then(|frame| frame.cpu_temp_c)
+        .or_else(|| {
+            temps
+                .iter()
+                .rev()
+                .flatten()
+                .next()
+                .map(|value| value.round() as i32)
+        });
+    let has_temp = latest_temp.is_some() || temps.iter().any(|value| value.is_some());
+    let usage_text = snapshot
+        .as_ref()
+        .and_then(|frame| frame.cpu_percent)
+        .filter(|value| value.is_finite())
+        .map(|value| format!("{}%", value.round().clamp(0.0, 100.0) as i32))
+        .unwrap_or_else(|| "--".to_owned());
+    let temp_text = latest_temp
+        .map(|value| format!("{value}°C"))
+        .unwrap_or_else(|| "--".to_owned());
+    text(
+        dc,
+        line_rect(40, 22),
+        &format!("CPU 占用率 {usage_text}    当前温度 {temp_text}"),
+        palette.menu_text,
+        dpi,
+        13,
+        FONT_NORMAL,
+        DT_LEFT,
+    );
+    let sep_top = top + scale(70, dpi);
+    fill(
+        dc,
+        RECT {
+            left,
+            top: sep_top,
+            right,
+            bottom: sep_top + scale(1, dpi).max(1),
+        },
+        palette.menu_separator,
+    );
+    let (heading, series, line_rgb, fixed_range) = if has_temp {
+        (
+            "CPU 温度曲线（最近 60 秒）",
+            temps,
+            monitor_chart::CHART_TEMP_LINE,
+            None,
+        )
+    } else {
+        (
+            "CPU 占用率曲线（最近 60 秒）",
+            usage,
+            monitor_chart::CHART_USAGE_LINE,
+            Some(monitor_chart::ChartRange {
+                min: 0.0,
+                max: 100.0,
+            }),
+        )
+    };
+    text(
+        dc,
+        line_rect(78, 18),
+        heading,
+        palette.menu_muted,
+        dpi,
+        12,
+        FONT_SEMIBOLD,
+        DT_LEFT,
+    );
+    let chart_y = top + scale(98, dpi);
+    let chart_h = scale(POPUP_CHART_HEIGHT_DIP, dpi);
+    let summary = paint_popup_chart(
+        dc,
+        left,
+        chart_y,
+        (right - left).max(1),
+        chart_h,
+        dpi,
+        &series,
+        line_rgb,
+        fixed_range,
+        if has_temp { "暂无温度读数" } else { "暂无占用率读数" },
+    );
+    let stats = if has_temp {
+        monitor_chart::temperature_stats_text(&summary.stats)
+    } else {
+        monitor_chart::percent_stats_text(&summary.stats)
+    };
+    text(
+        dc,
+        line_rect(180, 18),
+        &stats,
+        if summary.stats.valid == 0 {
+            palette.menu_muted
+        } else {
+            palette.menu_text
+        },
+        dpi,
+        12,
+        FONT_NORMAL,
+        DT_LEFT,
+    );
+    text(
+        dc,
+        line_rect(204, 18),
+        if has_temp {
+            "曲线为最近 60 个采样点；每次监控刷新记录一次。"
+        } else {
+            "未检测到 CPU 温度传感器，已改为显示占用率曲线。"
+        },
         palette.menu_muted,
         dpi,
         12,
@@ -6515,6 +10169,11 @@ unsafe fn show_box_window(hwnd: HWND, visible: bool) {
     if hwnd.is_null() {
         return;
     }
+    if shell_host::is_zone_host(hwnd) {
+        let fade = visible && state().lock().unwrap().config.partition_fade_enabled();
+        shell_host::set_host_visible(hwnd, visible, fade);
+        return;
+    }
     if !visible {
         ShowWindow(hwnd, SW_HIDE);
         return;
@@ -6553,7 +10212,7 @@ unsafe fn toggle_bar(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
-    let (registered, width, height, callback, fullscreen_hidden) = {
+    let (registered, width, height, callback, fullscreen_hidden, taskbar_left) = {
         let s = state().lock().unwrap();
         (
             s.appbar_registered,
@@ -6561,8 +10220,89 @@ unsafe fn toggle_bar(hwnd: HWND) {
             s.bar_height,
             s.appbar_callback,
             s.fullscreen_hidden,
+            s.config.top_bar_on_taskbar_left(),
         )
     };
+    // v2.10.17 §8: in taskbar-left mode there is no top AppBar reservation at
+    // all; toggling only shows/hides the embedded bar window.
+    // v2.10.18 hang fix: v2.10.17 called `place_bar_taskbar_left` (which does
+    // `SetWindowPos(..., SWP_FRAMECHANGED)` → synchronous WM_WINDOWPOSCHANGED
+    // → topbar_proc → `state().lock()`) and `register_appbar` **while holding
+    // the state mutex** — the same-thread self-deadlock that froze v2.10.17
+    // (the comment below documents the identical 2026-12-17 hide-bar hang).
+    // Update state under a short lock, drop the guard, then touch windows.
+    if taskbar_left {
+        ui_watchdog::stage_enter(ui_watchdog::STAGE_TOGGLE_BAR);
+        let (show, dpi, screen_width, bar_height, work_bottom, callback_now, document) = {
+            let mut s = state().lock().unwrap();
+            let show = !s.config.show_topbar();
+            s.config.set_show_topbar(show);
+            (
+                show,
+                s.dpi,
+                s.screen_width,
+                s.bar_height,
+                s.work_bottom,
+                s.appbar_callback,
+                s.config.clone(),
+            )
+        };
+        let mut appbar_registered = false;
+        if show {
+            if !place_bar_taskbar_left(hwnd, dpi) {
+                // fallback to top AppBar when taskbar unavailable
+                appbar_registered =
+                    win32_host::register_appbar(hwnd, screen_width, bar_height, callback_now)
+                        .is_ok();
+                if appbar_registered {
+                    apply_taskbar_left_layer(hwnd, false);
+                }
+            }
+        }
+        {
+            let mut s = state().lock().unwrap();
+            s.appbar_registered = appbar_registered;
+            s.layout = DesktopLayout::primary(
+                screen_width,
+                if appbar_registered { bar_height } else { 0 },
+                work_bottom,
+                dpi,
+            );
+        }
+        if let Err(error) = document.save() {
+            log_error(&format!(
+                "config save after toggling taskbar-left bar: {error}"
+            ));
+        }
+        ShowWindow(
+            hwnd,
+            if show && !fullscreen_hidden {
+                SW_SHOWNA
+            } else {
+                SW_HIDE
+            },
+        );
+        if show && !fullscreen_hidden && !appbar_registered {
+            let _ = ensure_taskbar_left_on_top(hwnd, "toggle-bar");
+            repaint_taskbar_left(hwnd);
+        }
+        let _ = ensure_embedded(true);
+        InvalidateRect(hwnd, null(), 0);
+        let snapshot = current_geometry(hwnd);
+        {
+            let mut s = state().lock().unwrap();
+            if s.appbar_registered {
+                s.geometry.note_applied(snapshot, Instant::now());
+            } else {
+                s.geometry.note_layout(snapshot);
+            }
+        }
+        ui_stage_log_exit(
+            ui_watchdog::STAGE_TOGGLE_BAR,
+            &format!("taskbar_left=1 show={show}"),
+        );
+        return;
+    }
     // ShowWindow synchronously sends WM_SHOWWINDOW/WM_WINDOWPOSCHANGED
     // into topbar_proc, which locks state first thing; holding the lock
     // across it deadlocks the UI thread (2026-12-17 hide-bar hang).
@@ -6622,7 +10362,23 @@ unsafe fn toggle_from_bar(hwnd: HWND, x: i32) {
             s.config.show_seconds(),
         )
     };
-    let block = bar_block_at(x, width, dpi, font_base, twelve_hour, date_format, show_seconds);
+    let block = bar_block_at(
+        x,
+        width,
+        dpi,
+        font_base,
+        twelve_hour,
+        date_format,
+        show_seconds,
+    );
+    if (2..=5).contains(&block) {
+        toggle_block_visibility(hwnd, block);
+    }
+}
+
+/// v2.10.17: shows/hides one partition block (shared by the top-bar buttons and
+/// the taskbar-left row-1 buttons).
+unsafe fn toggle_block_visibility(hwnd: HWND, block: u8) {
     if !(2..=5).contains(&block) {
         return;
     }
@@ -6641,8 +10397,8 @@ unsafe fn toggle_from_bar(hwnd: HWND, x: i32) {
     };
     if let Some((h, visible)) = shown {
         if visible {
-            // Hidden-at-startup boxes defer their tooltip until first shown.
-            sync_box_tooltips(block);
+            // Deferred hidden blocks may not have their native view yet.
+            attach_native_view(block);
         }
         show_box_window(h, visible);
         if !hwnd.is_null() {
@@ -6650,23 +10406,251 @@ unsafe fn toggle_from_bar(hwnd: HWND, x: i32) {
         }
     }
 }
+/// v2.10.22: flips `taskbarZoneNameMode` between `full` and `short`, saves
+/// and relayouts/repaints the taskbar-left bar. Used by the one-click menu
+/// entries in the shared tray menu and both partition context menus.
+fn toggle_zone_name_mode() {
+    let next = {
+        let mut s = state().lock().unwrap();
+        let next =
+            if s.config.taskbar_zone_name_mode() == laideskla::config::TASKBAR_ZONE_NAME_SHORT {
+                laideskla::config::TASKBAR_ZONE_NAME_FULL
+            } else {
+                laideskla::config::TASKBAR_ZONE_NAME_SHORT
+            };
+        s.config.set_taskbar_zone_name_mode(next);
+        if let Err(error) = s.config.save() {
+            log_error(&format!("config save after zone name toggle: {error}"));
+        }
+        next
+    };
+    unsafe {
+        refresh_taskbar_left_layout();
+        invalidate_topbar();
+    }
+    log_error(&format!("taskbarZoneNameMode -> {next}"));
+}
+
+fn zone_name_toggle_label() -> &'static str {
+    let short = state().lock().unwrap().config.taskbar_zone_name_mode()
+        == laideskla::config::TASKBAR_ZONE_NAME_SHORT;
+    if short {
+        "分区名：切换为全称"
+    } else {
+        "分区名：切换为 2 字"
+    }
+}
+
+/// v2.10.22: native Windows folder picker (`SHBrowseForFolderW`) with an
+/// initial selection. Must NEVER be called while holding `state()` — it runs
+/// a modal message loop that dispatches timers/`WM_PAINT` which re-lock state.
+unsafe extern "system" fn browse_folder_init_callback(
+    hwnd: HWND,
+    umsg: u32,
+    _lparam: LPARAM,
+    lpdata: LPARAM,
+) -> i32 {
+    if umsg == BFFM_INITIALIZED && lpdata != 0 {
+        SendMessageW(hwnd, BFFM_SETSELECTIONW, 1, lpdata);
+    }
+    0
+}
+
+unsafe fn pick_folder_dialog(owner: HWND, initial: &Path) -> Option<PathBuf> {
+    let initial_wide: Vec<u16> = initial
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let title = wide("选择此分区要显示的文件夹");
+    let mut display = [0u16; 260];
+    let info = BROWSEINFOW {
+        hwndOwner: owner,
+        pidlRoot: null_mut(),
+        pszDisplayName: display.as_mut_ptr(),
+        lpszTitle: title.as_ptr(),
+        ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX,
+        lpfn: Some(browse_folder_init_callback),
+        lParam: initial_wide.as_ptr() as LPARAM,
+        iImage: 0,
+    };
+    let pidl = SHBrowseForFolderW(&info as *const BROWSEINFOW);
+    if pidl.is_null() {
+        return None;
+    }
+    let mut buffer = [0u16; 260];
+    let ok = SHGetPathFromIDListW(pidl as *const _, buffer.as_mut_ptr());
+    CoTaskMemFree(pidl as *const c_void);
+    if ok == 0 {
+        return None;
+    }
+    let length = buffer
+        .iter()
+        .position(|ch| *ch == 0)
+        .unwrap_or(buffer.len());
+    if length == 0 {
+        return None;
+    }
+    Some(PathBuf::from(String::from_utf16_lossy(&buffer[..length])))
+}
+
+/// v2.10.22: 「选择文件夹…」 for one folder zone (blocks 2–5). Opens the modal
+/// picker with NO state lock held, then persists the chosen path (marked as a
+/// custom folder so the rescan keeps it), switches the native Shell view
+/// (saving the outgoing folder's icon positions first) and refreshes entries.
+unsafe fn choose_folder_for_block(block: u8, owner: HWND) {
+    let Some((current, locked)) = ({
+        let s = state().lock().unwrap();
+        s.boxes
+            .get(&block)
+            .map(|box_state| (box_state.fence.clone(), box_state.fence.locked))
+    }) else {
+        return;
+    };
+    if locked {
+        let title = wide("选择文件夹");
+        let message = wide("当前子分区已锁定，请先取消锁定再选择文件夹。");
+        MessageBoxW(
+            owner,
+            message.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONWARNING,
+        );
+        return;
+    }
+    let Some(target) = pick_folder_dialog(owner, &current.path) else {
+        return;
+    };
+    if !target.is_dir() {
+        let title = wide("选择文件夹");
+        let message = wide("所选文件夹不存在或无法访问。");
+        MessageBoxW(
+            owner,
+            message.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONWARNING,
+        );
+        return;
+    }
+    if target == current.path
+        || target
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&current.path.to_string_lossy())
+    {
+        return;
+    }
+    let mut document = state().lock().unwrap().config.clone();
+    document.update_fence(
+        block,
+        current.sub,
+        &current.title,
+        &target,
+        current.hidden,
+        current.locked,
+    );
+    document.set_fence_custom_folder(block, current.sub, true);
+    if let Err(error) = document.save() {
+        let title = wide("选择文件夹");
+        let message = wide(&format!("保存分区文件夹失败：{error}"));
+        MessageBoxW(
+            owner,
+            message.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+        return;
+    }
+    if let Err(error) = shell_host::switch_folder(block, &target, current.locked) {
+        log_error(&format!("choose folder block {block}: {error}"));
+        let title = wide("选择文件夹");
+        let message = wide(&format!("切换分区文件夹失败：{error}"));
+        MessageBoxW(
+            owner,
+            message.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+        return;
+    }
+    let entries = list_workspace_entries(&target);
+    let (box_hwnd, bar) = {
+        let mut s = state().lock().unwrap();
+        s.config = document;
+        let columns = s.layout.columns(block);
+        let positions = config_positions_for_sub(&s.config, block, current.sub);
+        let Some(box_state) = s.boxes.get_mut(&block) else {
+            return;
+        };
+        box_state.fence.sub = current.sub;
+        box_state.fence.path = target.clone();
+        box_state.fence.title = current.title.clone();
+        box_state.fence.hidden = current.hidden;
+        box_state.fence.locked = current.locked;
+        box_state.fence.item_positions = positions;
+        box_state.entries = entries;
+        sort_entries_by_positions(
+            &mut box_state.entries,
+            &box_state.fence.item_positions,
+            columns,
+        );
+        box_state.selected = None;
+        box_state.selection.clear();
+        box_state.selection_anchor = None;
+        (box_state.hwnd, s.bar_hwnd)
+    };
+    log_error(&format!(
+        "zone-folder block={block} sub={} path=\"{}\" custom=1",
+        current.sub,
+        target.display()
+    ));
+    attach_native_view(block);
+    if !box_hwnd.is_null() {
+        show_box_window(box_hwnd, !current.hidden);
+        sync_box_tooltips(block);
+        InvalidateRect(box_hwnd, null(), 0);
+    }
+    if !bar.is_null() {
+        InvalidateRect(bar, null(), 0);
+    }
+}
+
 unsafe fn bar_menu(hwnd: HWND, x: i32, y: i32) {
-    let (dpi, width, root, font_base, twelve_hour, date_format, show_seconds) = {
+    let (dpi, width, font_base, twelve_hour, date_format, show_seconds) = {
         let s = state().lock().unwrap();
         (
             s.dpi,
             s.screen_width,
-            s.root.clone(),
             s.config.topbar_font_size(),
             s.config.clock_format() == "12h",
             monitor_bar::DateFormat::parse(&s.config.date_format()),
             s.config.show_seconds(),
         )
     };
-    let block = bar_block_at(x, width, dpi, font_base, twelve_hour, date_format, show_seconds);
+    let block = bar_block_at(
+        x,
+        width,
+        dpi,
+        font_base,
+        twelve_hour,
+        date_format,
+        show_seconds,
+    );
     if block == 0 {
         return;
     }
+    let mut pt = POINT { x, y };
+    if ClientToScreen(hwnd, &mut pt) == 0 {
+        return;
+    }
+    show_partition_menu(hwnd, block, pt);
+}
+
+/// v2.10.24: shared partition right-click menu (sub-partition switch with
+/// saved icon positions, 锁定/解锁, 选择文件夹… with lock prompt, zone-name
+/// toggle). Used by the top-bar partition buttons and by the taskbar-left
+/// zone chips / big buttons so both entry points behave identically.
+unsafe fn show_partition_menu(hwnd: HWND, block: u8, pt: POINT) {
+    let root = state().lock().unwrap().root.clone();
     let parts = scan_block(&root, block).unwrap_or_default();
     let mut entries = Vec::new();
     for (i, part) in parts.iter().enumerate() {
@@ -6682,58 +10666,65 @@ unsafe fn bar_menu(hwnd: HWND, x: i32, y: i32) {
     }
     entries.push(MenuEntry::separator());
     entries.push(MenuEntry::item(2000, "锁定/解锁"));
-    let mut pt = POINT { x, y };
-    if ClientToScreen(hwnd, &mut pt) == 0 {
-        return;
-    }
-    // Themed (dark/light) popup below the partition button.
+    entries.push(MenuEntry::item(2002, "选择文件夹…"));
+    entries.push(MenuEntry::item(2001, zone_name_toggle_label()));
+    // Themed (dark/light) popup anchored below the clicked button/chip.
     let chosen = win32_menu::show_menu(hwnd, &entries, MenuPlacement::BelowPoint(pt))
         .map(|id| id as i32)
         .unwrap_or(0);
     if chosen == 0 {
         return;
     }
-    let mut s = state().lock().unwrap();
-    let columns = s.layout.columns(block);
-    let selected_part = if chosen == 2000 {
-        None
-    } else {
-        parts.get((chosen - 1000) as usize)
-    };
-    let selected_positions =
-        selected_part.map(|part| config_positions_for_sub(&s.config, block, part.id.sub));
-    let (f, box_hwnd, switched) = {
-        let Some(b) = s.boxes.get_mut(&block) else {
-            return;
-        };
-        if chosen == 2000 {
-            b.fence.locked = !b.fence.locked;
-        } else if !b.fence.locked {
-            let index = (chosen - 1000) as usize;
-            let Some(part) = parts.get(index) else {
+    if chosen == 2001 {
+        toggle_zone_name_mode();
+        return;
+    }
+    if chosen == 2002 {
+        // v2.10.22: modal folder picker with no state lock held.
+        choose_folder_for_block(block, hwnd);
+        return;
+    }
+    if chosen == 2000 {
+        let (fence, box_hwnd) = {
+            let mut s = state().lock().unwrap();
+            let Some(b) = s.boxes.get_mut(&block) else {
                 return;
             };
-            b.fence.sub = part.id.sub;
-            b.fence.path = part.path.clone();
-            b.fence.title = part.title.clone();
-            b.fence.item_positions = selected_positions.unwrap_or_default();
-            b.entries = list_workspace_entries(&part.path);
-            sort_entries_by_positions(&mut b.entries, &b.fence.item_positions, columns);
-        } else {
-            return;
+            b.fence.locked = !b.fence.locked;
+            let fence = b.fence.clone();
+            let hwnd = b.hwnd;
+            s.config.update_fence(
+                block,
+                fence.sub,
+                &fence.title,
+                &fence.path,
+                fence.hidden,
+                fence.locked,
+            );
+            if let Err(e) = s.config.save() {
+                log_error(&format!("config save: {e}"));
+            }
+            (fence, hwnd)
+        };
+        // v2.10.0: the lock flag is enforced by the native host (blocks sub
+        // switches and swallows view left-button input) and shown on the bar.
+        shell_host::set_locked(block, fence.locked);
+        if !box_hwnd.is_null() {
+            InvalidateRect(box_hwnd, null(), 0);
         }
-        (b.fence.clone(), b.hwnd, chosen != 2000)
-    };
-    s.config
-        .update_fence(block, f.sub, &f.title, &f.path, f.hidden, f.locked);
-    if let Err(e) = s.config.save() {
-        log_error(&format!("config save: {e}"));
+        InvalidateRect(hwnd, null(), 0);
+        return;
     }
-    drop(s);
-    if switched && !box_hwnd.is_null() {
-        show_box_window(box_hwnd, !f.hidden);
-        sync_box_tooltips(block);
-        InvalidateRect(box_hwnd, null(), 0);
+    let index = (chosen - 1000) as usize;
+    let Some(part) = parts.get(index) else {
+        return;
+    };
+    // v2.10.0: switching a sub-partition goes through select_partition, which
+    // saves the outgoing folder's icon positions, rebuilds the native Shell
+    // view for the new folder and restores its saved positions.
+    if let Err(error) = select_partition(block, part.id.sub) {
+        log_error(&format!("switch partition block {block}: {error}"));
+        return;
     }
     InvalidateRect(hwnd, null(), 0);
 }
@@ -7056,6 +11047,15 @@ fn log_timestamp() -> String {
 fn log_error(s: &str) {
     let _ = laideskla::logging::append_timestamped(&ui_log_path(), &log_timestamp(), s);
 }
+/// v2.10.11: label of a top-bar partition button — the sub-partition title and,
+/// when locked, the lock glyph. v2.10.0–v2.10.10 appended the overflow count
+/// (` +N`) after the title; that trailing text is not part of the status-bar
+/// design (C# v1.4.3 / v2.2.1–v2.9.9 showed only title [+ 🔒]) and is removed,
+/// so「工作分区」no longer shows stray text after it.
+fn topbar_partition_label(title: &str, locked: bool) -> String {
+    format!("{}{}", title, if locked { " 🔒" } else { "" })
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_button(
     dc: windows_sys::Win32::Graphics::Gdi::HDC,
@@ -7389,11 +11389,22 @@ const SETTINGS_PAGE_GENERAL: usize = 0;
 const SETTINGS_PAGE_UI: usize = 1;
 const SETTINGS_PAGE_PARTITIONS: usize = 2;
 const SETTINGS_PAGE_TOPBAR: usize = 3;
-const SETTINGS_PAGE_SEARCH: usize = 4;
-const SETTINGS_PAGE_BACKUP: usize = 5;
-const SETTINGS_PAGE_ABOUT: usize = 6;
+/// v2.10.19: 「任务栏显示」 — taskbar-left layout A/B + display items.
+const SETTINGS_PAGE_TASKBAR: usize = 4;
+const SETTINGS_PAGE_SEARCH: usize = 5;
+const SETTINGS_PAGE_BACKUP: usize = 6;
+const SETTINGS_PAGE_MENU: usize = 7;
+const SETTINGS_PAGE_ABOUT: usize = 8;
 const SETTINGS_PAGE_COUNT: usize = laideskla::settings_layout::PAGE_COUNT;
 const SETTINGS_CONTROL_LIMIT: usize = 2200;
+/// v2.10.20: settings window maximize support.
+const WM_GETMINMAXINFO_MESSAGE: u32 = 0x0024;
+/// Posted to self after a size/maximize change that moved the centered
+/// content column, so the child controls are rebuilt at the new offset.
+const SETTINGS_RELAYOUT_MESSAGE: u32 = 0x8000 + 43;
+/// Horizontal offset (physical px) applied to page controls when the settings
+/// window is wider than its 900 DIP design width (centered content column).
+static SETTINGS_CONTENT_OFFSET_X: AtomicI32 = AtomicI32::new(0);
 const BS_OWNERDRAW_STYLE: u32 = 0x000b;
 const CBS_DROPDOWNLIST_STYLE: u32 = 0x0003;
 const CB_ADDSTRING: u32 = 0x0143;
@@ -7463,6 +11474,7 @@ unsafe fn apply_settings_dark_frame(hwnd: HWND) {
 unsafe fn apply_theme_runtime(dark: bool) {
     theme::set_dark(dark);
     theme::apply_preferred_app_mode(dark);
+    shell_host::set_color(zone_color(), dark);
     let settings_hwnd = settings_state().settings_hwnd;
     if !settings_hwnd.is_null() && IsWindow(settings_hwnd) != 0 {
         apply_settings_dark_frame(settings_hwnd);
@@ -7472,7 +11484,7 @@ unsafe fn apply_theme_runtime(dark: bool) {
         retheme_settings_controls(settings_hwnd);
         InvalidateRect(settings_hwnd, null(), 1);
     }
-    let (bar, edit, popup, traffic, gpu, disk) = {
+    let (bar, edit, popup, traffic, gpu, disk, cpu) = {
         let s = state().lock().unwrap();
         (
             s.bar_hwnd,
@@ -7481,6 +11493,7 @@ unsafe fn apply_theme_runtime(dark: bool) {
             s.traffic_popup_hwnd,
             s.gpu_popup_hwnd,
             s.disk_popup_hwnd,
+            s.cpu_popup_hwnd,
         )
     };
     if !bar.is_null() {
@@ -7506,6 +11519,9 @@ unsafe fn apply_theme_runtime(dark: bool) {
     }
     if !disk.is_null() && IsWindow(disk) != 0 {
         InvalidateRect(disk, null(), 1);
+    }
+    if !cpu.is_null() && IsWindow(cpu) != 0 {
+        InvalidateRect(cpu, null(), 1);
     }
     invalidate_boxes();
     log_error(&format!(
@@ -7662,54 +11678,6 @@ fn settings_is_check(id: usize) -> bool {
     })
 }
 
-/// v2.9.9 (#5196): one two-segment language capsule per monitored item.
-/// `(config item, English label, Chinese label)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CapsuleSpec {
-    item: &'static str,
-    en: &'static str,
-    zh: &'static str,
-}
-
-fn settings_capsule_spec(id: usize) -> Option<CapsuleSpec> {
-    let spec = |item, en, zh| { Some(CapsuleSpec { item, en, zh }) };
-    match id {
-        settings_layout::CAPSULE_CPU => spec("cpu", "CPU", "CPU"),
-        settings_layout::CAPSULE_DISK => spec("disk", "DISK", "硬盘"),
-        settings_layout::CAPSULE_GPU => spec("gpu", "GPU", "显卡"),
-        settings_layout::CAPSULE_MEM => spec("mem", "MEM", "内存"),
-        _ => None,
-    }
-}
-
-/// Resolve a capsule half control id: the slot id is the left (English) half,
-/// `id + CAPSULE_RIGHT_OFFSET` is the right (Chinese) half. Returns the spec,
-/// the language code and whether this is the right half.
-fn settings_capsule_half(id: usize) -> Option<(CapsuleSpec, &'static str, bool)> {
-    if let Some(spec) = settings_capsule_spec(id) {
-        return Some((spec, "en", false));
-    }
-    if id > settings_layout::CAPSULE_RIGHT_OFFSET {
-        let base = id - settings_layout::CAPSULE_RIGHT_OFFSET;
-        if let Some(spec) = settings_capsule_spec(base) {
-            return Some((spec, "zh", true));
-        }
-    }
-    None
-}
-
-fn settings_is_capsule(id: usize) -> bool {
-    settings_capsule_half(id).is_some()
-}
-
-/// True when the capsule half `id` matches the item's saved label language.
-fn settings_capsule_selected(id: usize) -> bool {
-    let Some((spec, lang, _)) = settings_capsule_half(id) else {
-        return false;
-    };
-    settings_state().config.monitor_item_label_lang(spec.item) == lang
-}
-
 /// Text role by control id: title, subtitle, section, hint or body.
 /// Sizes derive from the user's `settingsFontSize` setting.
 fn settings_text_style(id: usize) -> (u32, i32, i32) {
@@ -7735,6 +11703,34 @@ unsafe fn settings_dpi(hwnd: HWND) -> u32 {
     dpi.max(96)
 }
 
+/// v2.10.20: horizontal offset that centers the 710 DIP content column in
+/// the space right of the fixed 190 DIP navigation column. At the default
+/// 900 × 640 DIP window size this is 0 (existing layout tests unchanged).
+unsafe fn settings_content_offset_x(hwnd: HWND) -> i32 {
+    if hwnd.is_null() {
+        return 0;
+    }
+    let mut client: RECT = zeroed();
+    if GetClientRect(hwnd, &mut client) == 0 {
+        return 0;
+    }
+    let dpi = settings_dpi(hwnd);
+    let nav_right = scale(laideskla::settings_layout::NAV_WIDTH, dpi);
+    let design_remaining = scale(
+        laideskla::settings_layout::WINDOW_WIDTH - laideskla::settings_layout::NAV_WIDTH,
+        dpi,
+    );
+    let remaining = client.right - nav_right;
+    ((remaining - design_remaining) / 2).max(0)
+}
+
+/// Recomputes and stores the content offset; returns `true` when it changed.
+unsafe fn refresh_settings_content_offset(hwnd: HWND) -> bool {
+    let new_offset = settings_content_offset_x(hwnd);
+    let old = SETTINGS_CONTENT_OFFSET_X.swap(new_offset, Ordering::Relaxed);
+    new_offset != old
+}
+
 unsafe fn show_settings(_owner: HWND) {
     let existing = settings_state().settings_hwnd;
     if !existing.is_null() {
@@ -7757,7 +11753,7 @@ unsafe fn show_settings(_owner: HWND) {
         WS_EX_TOOLWINDOW,
         wide(CLASS_SETTINGS).as_ptr(),
         wide("LaiDeskLa 设置").as_ptr(),
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME,
         100,
         100,
         width,
@@ -7789,11 +11785,15 @@ unsafe fn settings_proc_dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         WM_CREATE => {
             settings_log(&format!("WM_CREATE enter hwnd=0x{:x}", hwnd as usize));
             apply_settings_dark_frame(hwnd);
+            let _ = refresh_settings_content_offset(hwnd);
             settings_log("WM_CREATE dark frame applied");
             build_settings_nav(hwnd);
             settings_log("WM_CREATE nav built");
             rebuild_settings_page(hwnd, SETTINGS_PAGE_GENERAL);
             settings_log("WM_CREATE general page built");
+            // v2.10.17: watch for newly discovered shell-menu items while the
+            // 右键菜单 page is open (first right-click in a zone syncs them).
+            SetTimer(hwnd, SETTINGS_MENU_TIMER, 800, None);
             0
         }
         WM_ERASEBKGND => 1,
@@ -7872,7 +11872,48 @@ unsafe fn settings_proc_dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             settings_command(hwnd, id, notify, lp);
             0
         }
+        WM_GETMINMAXINFO_MESSAGE => {
+            // v2.10.20: the settings window can be maximized/resized, but never
+            // shrunk below its 900 × 640 DIP design size.
+            if lp != 0 {
+                let info = &mut *(lp as *mut MINMAXINFO);
+                let dpi = settings_dpi(hwnd);
+                // Never smaller than the 900 × 640 DIP design outer size.
+                info.ptMinTrackSize.x = scale(laideskla::settings_layout::WINDOW_WIDTH, dpi);
+                info.ptMinTrackSize.y = scale(laideskla::settings_layout::WINDOW_HEIGHT, dpi);
+            }
+            0
+        }
+        WM_SIZE => {
+            // v2.10.20: keep the 190 DIP nav column fixed and center the
+            // content column in the extra width; defer the control rebuild to
+            // a posted message so no control is destroyed inside WM_SIZE.
+            if refresh_settings_content_offset(hwnd)
+                && !GetDlgItem(hwnd, SETTINGS_NAV_BASE as i32).is_null()
+            {
+                PostMessageW(hwnd, SETTINGS_RELAYOUT_MESSAGE, 0, 0);
+            }
+            InvalidateRect(hwnd, null(), 1);
+            0
+        }
+        SETTINGS_RELAYOUT_MESSAGE => {
+            settings_log(&format!(
+                "settings relayout offset={} page={}",
+                SETTINGS_CONTENT_OFFSET_X.load(Ordering::Relaxed),
+                SETTINGS_PAGE.load(Ordering::Relaxed)
+            ));
+            clear_child_controls(
+                hwnd,
+                SETTINGS_NAV_BASE,
+                SETTINGS_NAV_BASE + SETTINGS_PAGE_COUNT,
+            );
+            build_settings_nav(hwnd);
+            rebuild_settings_page(hwnd, SETTINGS_PAGE.load(Ordering::Relaxed));
+            InvalidateRect(hwnd, null(), 1);
+            0
+        }
         WM_DPICHANGED_MESSAGE => {
+            let _ = refresh_settings_content_offset(hwnd);
             settings_log(&format!("WM_DPICHANGED new-dpi={}", wp & 0xffff));
             let suggested = lp as *const RECT;
             if !suggested.is_null() {
@@ -7899,6 +11940,24 @@ unsafe fn settings_proc_dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             InvalidateRect(hwnd, null(), 1);
             0
         }
+        WM_TIMER if wp == SETTINGS_MENU_TIMER => {
+            if SETTINGS_PAGE.load(Ordering::Relaxed) == SETTINGS_PAGE_MENU {
+                let items = laideskla::native_zone::shell_menu::settings_items();
+                let now = items
+                    .iter()
+                    .map(|(label, _, _)| label.clone())
+                    .collect::<Vec<_>>()
+                    .join("\u{1}");
+                let changed = MENU_PAGE_SIGNATURE
+                    .lock()
+                    .map(|sig| *sig != now)
+                    .unwrap_or(false);
+                if changed {
+                    rebuild_settings_page(hwnd, SETTINGS_PAGE_MENU);
+                }
+            }
+            0
+        }
         WM_CLOSE => {
             settings_log("WM_CLOSE");
             ShowWindow(hwnd, SW_HIDE);
@@ -7906,6 +11965,7 @@ unsafe fn settings_proc_dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         }
         WM_DESTROY => {
             settings_log("WM_DESTROY");
+            KillTimer(hwnd, SETTINGS_MENU_TIMER);
             let mut s = settings_state();
             if s.settings_hwnd == hwnd {
                 s.settings_hwnd = null_mut();
@@ -7996,14 +12056,16 @@ unsafe fn paint_settings_window(hwnd: HWND) {
         FONT_NORMAL,
         DT_LEFT,
     );
-    // Header rule under the page title/subtitle.
+    // Header rule under the page title/subtitle (follows the centered
+    // content column offset when the window is wider than 900 DIP).
+    let offset_x = SETTINGS_CONTENT_OFFSET_X.load(Ordering::Relaxed);
     let rule_y = scale(laideskla::settings_layout::HEADER_RULE_Y, dpi);
     fill(
         dc,
         RECT {
-            left: scale(laideskla::settings_layout::CONTENT_LEFT, dpi),
+            left: scale(laideskla::settings_layout::CONTENT_LEFT, dpi) + offset_x,
             top: rule_y,
-            right: client.right - scale(20, dpi),
+            right: scale(laideskla::settings_layout::CONTENT_RIGHT, dpi) + offset_x,
             bottom: rule_y + scale(1, dpi).max(1),
         },
         pal().bar_border,
@@ -8014,9 +12076,19 @@ unsafe fn paint_settings_window(hwnd: HWND) {
 unsafe fn build_settings_nav(hwnd: HWND) {
     settings_log("build_settings_nav begin");
     let body = settings_body_font();
-    for (index, label) in ["通用", "界面", "分区", "状态栏", "搜索", "备份", "关于"]
-        .iter()
-        .enumerate()
+    for (index, label) in [
+        "通用",
+        "界面",
+        "分区",
+        "顶部显示",
+        "任务栏显示",
+        "搜索",
+        "备份",
+        "右键菜单",
+        "关于",
+    ]
+    .iter()
+    .enumerate()
     {
         let (x, y, w, h) = laideskla::settings_layout::nav_button_rect(index);
         create_setting_control(
@@ -8043,8 +12115,10 @@ unsafe fn rebuild_settings_page(hwnd: HWND, page: usize) {
         SETTINGS_PAGE_UI => build_ui_page(hwnd),
         SETTINGS_PAGE_PARTITIONS => build_partitions_page(hwnd),
         SETTINGS_PAGE_TOPBAR => build_topbar_page(hwnd),
+        SETTINGS_PAGE_TASKBAR => build_taskbar_page(hwnd),
         SETTINGS_PAGE_SEARCH => build_search_page(hwnd),
         SETTINGS_PAGE_BACKUP => build_backup_page(hwnd),
+        SETTINGS_PAGE_MENU => build_menu_page(hwnd),
         _ => build_about_page(hwnd),
     }
     // The navigation highlights the current page.
@@ -8071,13 +12145,18 @@ unsafe fn create_setting_control(
 ) -> HWND {
     let (x, y, width, height) = rect;
     let dpi = settings_dpi(parent);
+    let offset_x = if id >= SETTINGS_PAGE_BASE {
+        SETTINGS_CONTENT_OFFSET_X.load(Ordering::Relaxed)
+    } else {
+        0
+    };
     let instance = GetModuleHandleW(null());
     let control = CreateWindowExW(
         0,
         wide(class).as_ptr(),
         wide(label).as_ptr(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | style,
-        scale(x, dpi),
+        scale(x, dpi) + offset_x,
         scale(y, dpi),
         scale(width, dpi),
         scale(height, dpi),
@@ -8095,7 +12174,7 @@ unsafe fn create_setting_control(
         settings_log(&format!(
             "create control class={class} id={id} hwnd=0x{:x} dpi={dpi} rect=({},{},{},{})",
             control as usize,
-            scale(x, dpi),
+            scale(x, dpi) + offset_x,
             scale(y, dpi),
             scale(width, dpi),
             scale(height, dpi)
@@ -8152,41 +12231,97 @@ unsafe fn setting_check(hwnd: HWND, page: usize, id: usize, label: &str, checked
     );
 }
 
-/// Owner-drawn two-segment language capsule (v2.9.9, #5196): the layout slot
-/// spans both 60 DIP halves; the left button (slot id) shows the English label
-/// and the right button (`id + CAPSULE_RIGHT_OFFSET`) shows the Chinese label.
-unsafe fn setting_capsule(hwnd: HWND, page: usize, id: usize) {
-    let Some(slot) = laideskla::settings_layout::slot(page, id) else {
-        log_error(&format!(
-            "settings: layout slot {id} missing on page {page}; capsule skipped"
-        ));
-        return;
+/// v2.10.25: capsule pill groups (`settings_layout::SEGMENT_PILLS`) — the
+/// selected segment index of the pill control `id` belongs to, read from the
+/// live config. `None` when `id` is not a segment or its pill has no state.
+fn settings_segment_pill_index(id: usize) -> Option<usize> {
+    let group = settings_layout::segment_pill_of(id)?;
+    let _own = group.iter().position(|control| *control == id)?;
+    let config = &settings_state().config;
+    let first = group[0];
+    let current = if first == settings_layout::ZONE_POSITION_SEGMENT {
+        usize::from(config.top_bar_position() == laideskla::config::TOPBAR_POSITION_TASKBAR_LEFT)
+    } else if first == settings_layout::THEME_SEG_IDS[0] {
+        match config.theme_mode().as_str() {
+            laideskla::config::THEME_MODE_LIGHT => 1,
+            laideskla::config::THEME_MODE_SYSTEM => 2,
+            _ => 0,
+        }
+    } else if first == settings_layout::CLOCK_FORMAT_SEG_IDS[0] {
+        if config.clock_format() == "12h" {
+            0
+        } else {
+            1
+        }
+    } else if first == settings_layout::MONITOR_LABEL_STYLE_SEG_IDS[0] {
+        let style = config.monitor_label_style();
+        laideskla::config::MONITOR_LABEL_STYLE_OPTIONS
+            .iter()
+            .position(|(code, _)| *code == style)
+            .unwrap_or(0)
+    } else if first == settings_layout::TASKBAR_LAYOUT_SEG_IDS[0] {
+        let layout = config.taskbar_left_layout();
+        laideskla::config::TASKBAR_LEFT_LAYOUT_OPTIONS
+            .iter()
+            .position(|(code, _)| *code == layout)
+            .unwrap_or(0)
+    } else if first == settings_layout::TASKBAR_NAME_SEG_IDS[0] {
+        let mode = config.taskbar_zone_name_mode();
+        laideskla::config::TASKBAR_ZONE_NAME_OPTIONS
+            .iter()
+            .position(|(code, _)| *code == mode)
+            .unwrap_or(0)
+    } else if first == settings_layout::TASKBAR_TIME_FORMAT_SEG_IDS[0] {
+        let format = config.taskbar_time_format();
+        laideskla::config::TASKBAR_TIME_FORMAT_OPTIONS
+            .iter()
+            .position(|(code, _)| *code == format)
+            .unwrap_or(0)
+    } else {
+        return None;
     };
-    let Some(spec) = settings_capsule_spec(id) else {
-        return;
+    Some(current.min(group.len().saturating_sub(1)))
+}
+
+/// True for every capsule segment control id.
+fn settings_is_segment(id: usize) -> bool {
+    settings_layout::is_segment_pill_id(id)
+}
+
+/// Whether the capsule segment control `id` is the selected option.
+fn settings_segment_selected(id: usize) -> bool {
+    let Some(group) = settings_layout::segment_pill_of(id) else {
+        return false;
     };
+    let Some(index) = group.iter().position(|control| *control == id) else {
+        return false;
+    };
+    settings_segment_pill_index(id) == Some(index)
+}
+
+/// v2.10.25: creates every segment button of one capsule pill group on `page`.
+/// All segments are owner-drawn BUTTONs whose rects come from the layout
+/// table (legacy zone-position right half 2106 derives from slot 2105).
+unsafe fn setting_segment_pill(hwnd: HWND, page: usize, ids: &[usize], labels: &[&str]) {
     let body = settings_body_font();
-    let half_w = slot.w / 2;
-    create_setting_control(
-        hwnd,
-        "BUTTON",
-        spec.en,
-        id,
-        (slot.x, slot.y, half_w, slot.h),
-        BS_OWNERDRAW_STYLE,
-        body,
-        FONT_NORMAL,
-    );
-    create_setting_control(
-        hwnd,
-        "BUTTON",
-        spec.zh,
-        id + settings_layout::CAPSULE_RIGHT_OFFSET,
-        (slot.x + half_w, slot.y, slot.w - half_w, slot.h),
-        BS_OWNERDRAW_STYLE,
-        body,
-        FONT_NORMAL,
-    );
+    for (id, label) in ids.iter().zip(labels.iter()) {
+        let Some((x, y, w, h)) = settings_layout::segment_control_rect(page, *id) else {
+            log_error(&format!(
+                "settings: segment rect {id} missing on page {page}; segment skipped"
+            ));
+            continue;
+        };
+        create_setting_control(
+            hwnd,
+            "BUTTON",
+            label,
+            *id,
+            (x, y, w, h),
+            BS_OWNERDRAW_STYLE,
+            body,
+            FONT_NORMAL,
+        );
+    }
 }
 
 unsafe fn setting_edit(hwnd: HWND, page: usize, id: usize, value: &str) {
@@ -8404,71 +12539,55 @@ unsafe fn draw_settings_item(hwnd: HWND, item: &windows_sys::Win32::UI::Controls
         );
         return;
     }
-    if let Some((spec, _lang, is_zh)) = settings_capsule_half(id) {
-        let selected = settings_capsule_selected(id);
-        let label = if is_zh { spec.zh } else { spec.en };
+    if settings_layout::is_segment_pill_id(id) {
+        let page = SETTINGS_PAGE.load(Ordering::Relaxed);
+        let selected = settings_segment_selected(id);
         let w = rect.right - rect.left;
         let h = rect.bottom - rect.top;
-        // The full pill spans both halves; each half control paints the whole
-        // pill clipped to its own window so the outer ends stay semicircular
-        // and the middle seam is a straight vertical divider.
-        let full = if is_zh {
-            RECT {
-                left: rect.left - w,
+        // Every segment paints the full pill track clipped to its own child
+        // window, so the outer ends stay semicircular and the seams straight.
+        let full = match (
+            settings_layout::segment_control_rect(page, id),
+            settings_layout::segment_pill_bounds(page, id),
+        ) {
+            (Some((x, _, w_dip, _)), Some((gx, _, gw, _))) => RECT {
+                left: rect.left - scale((x - gx).max(0), dpi),
                 top: rect.top,
-                right: rect.right,
+                right: rect.right + scale((gx + gw - x - w_dip).max(0), dpi),
                 bottom: rect.bottom,
-            }
-        } else {
-            RECT {
+            },
+            _ => RECT {
                 left: rect.left,
                 top: rect.top,
                 right: rect.right + w,
                 bottom: rect.bottom,
-            }
+            },
         };
         let thick = scale(1, dpi).max(1);
-        draw_settings_pill(
-            dc,
-            full,
-            if selected {
-                pal().accent
-            } else {
-                pal().field_bg
-            },
-            pal().field_border,
-            h,
-            thick,
-        );
-        if is_zh {
-            fill(
-                dc,
-                RECT {
-                    left: rect.left,
-                    top: rect.top + scale(2, dpi),
-                    right: rect.left + thick,
-                    bottom: rect.bottom - scale(2, dpi),
-                },
-                pal().field_border,
-            );
+        let track = if theme::is_dark() {
+            0x002A_2A2A
         } else {
-            fill(
-                dc,
-                RECT {
-                    left: rect.right - thick,
-                    top: rect.top + scale(2, dpi),
-                    right: rect.right,
-                    bottom: rect.bottom - scale(2, dpi),
-                },
-                pal().field_border,
-            );
+            0x00E4_E4E4
+        };
+        draw_settings_pill(dc, full, track, pal().field_border, h, thick);
+        if selected {
+            let inset = scale(2, dpi).max(1);
+            let thumb = RECT {
+                left: rect.left + inset,
+                top: rect.top + inset,
+                right: rect.right - inset,
+                bottom: rect.bottom - inset,
+            };
+            let thumb_h = (thumb.bottom - thumb.top).max(1);
+            // #3A7AFE accent thumb, white label.
+            draw_settings_pill(dc, thumb, 0x00FE_7A3A, 0x00FE_7A3A, thumb_h, 1);
         }
         text(
             dc,
             rect,
-            label,
+            &label,
             if selected {
-                pal().bar_bg
+                0x00FF_FFFF
             } else {
                 pal().text_muted
             },
@@ -8565,7 +12684,15 @@ unsafe fn draw_settings_pill(
     if !brush.is_null() && !pen.is_null() {
         let old_brush = SelectObject(dc, brush as _);
         let old_pen = SelectObject(dc, pen as _);
-        RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, corner, corner);
+        RoundRect(
+            dc,
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom,
+            corner,
+            corner,
+        );
         SelectObject(dc, old_brush);
         SelectObject(dc, old_pen);
     }
@@ -8666,26 +12793,14 @@ unsafe fn build_general_page(hwnd: HWND) {
 
 unsafe fn build_ui_page(hwnd: HWND) {
     let page = SETTINGS_PAGE_UI;
-    build_page_header(hwnd, page, "界面", "字号与主题修改后立即应用并写入配置。");
-    let config = settings_state().config.clone();
-    setting_section(hwnd, page, 2080, "状态栏");
-    setting_label(hwnd, page, 2090, "状态栏字体大小（10–16 DIP）");
-    if let Some(combo) = setting_combo(hwnd, page, 2091) {
-        for size in TOPBAR_FONT_MIN..=TOPBAR_FONT_MAX {
-            let label = format!("{size} DIP");
-            SendMessageW(combo, CB_ADDSTRING, 0, wide(&label).as_ptr() as LPARAM);
-        }
-        let selected = (config.topbar_font_size() - TOPBAR_FONT_MIN)
-            .clamp(0, TOPBAR_FONT_MAX - TOPBAR_FONT_MIN);
-        SendMessageW(combo, CB_SETCURSEL, selected as usize, 0);
-    }
-    setting_label(
+    build_page_header(
         hwnd,
         page,
-        2094,
-        "控制顶栏标题、分区按钮、监控、版本号与时钟的文字大小。",
+        "界面",
+        "设置页字体与外观修改后立即应用并写入配置。",
     );
-    setting_section(hwnd, page, 2081, "设置页");
+    let config = settings_state().config.clone();
+    setting_section(hwnd, page, 2080, "设置页");
     setting_label(hwnd, page, 2092, "设置页字体大小（12–16 DIP）");
     if let Some(combo) = setting_combo(hwnd, page, 2093) {
         for size in SETTINGS_FONT_MIN..=SETTINGS_FONT_MAX {
@@ -8702,24 +12817,86 @@ unsafe fn build_ui_page(hwnd: HWND) {
         2095,
         "控制设置页正文与控件文字；改动后设置页立即按新字号重绘。",
     );
-    setting_section(hwnd, page, 2082, "外观");
+    setting_section(hwnd, page, 2081, "外观");
     setting_label(hwnd, page, 2096, "主题模式");
-    if let Some(combo) = setting_combo(hwnd, page, 2097) {
-        for label in ["深色（默认）", "浅色", "跟随系统"] {
-            SendMessageW(combo, CB_ADDSTRING, 0, wide(label).as_ptr() as LPARAM);
-        }
-        let selected = match config.theme_mode().as_str() {
-            laideskla::config::THEME_MODE_LIGHT => 1usize,
-            laideskla::config::THEME_MODE_SYSTEM => 2usize,
-            _ => 0usize,
-        };
-        SendMessageW(combo, CB_SETCURSEL, selected, 0);
-    }
+    // v2.10.25: 主题模式 is now a 3-segment capsule (深色 | 浅色 | 跟随系统).
+    setting_segment_pill(
+        hwnd,
+        page,
+        &settings_layout::THEME_SEG_IDS,
+        &["深色", "浅色", "跟随系统"],
+    );
     setting_label(
         hwnd,
         page,
         2098,
         "切换后顶栏、分区框、设置窗口和右键菜单立即生效。",
+    );
+    setting_section(hwnd, page, 2082, "分区背景");
+    setting_label(
+        hwnd,
+        page,
+        settings_layout::ZONE_ALPHA_LABEL,
+        "分区背景透明度（80–255）",
+    );
+    if let Some(combo) = setting_combo(hwnd, page, settings_layout::ZONE_ALPHA_COMBO) {
+        for alpha in nz::ZONE_ALPHA_OPTIONS {
+            let label = if alpha == nz::ZONE_ALPHA_DEFAULT {
+                format!("{alpha}（默认）")
+            } else {
+                format!("{alpha}（{}%）", nz::alpha_percent(alpha))
+            };
+            let index =
+                SendMessageW(combo, CB_ADDSTRING, 0, wide(&label).as_ptr() as LPARAM) as usize;
+            SendMessageW(combo, CB_SETITEMDATA, index, alpha as isize);
+        }
+        let current = config.zone_alpha();
+        let selected = nz::ZONE_ALPHA_OPTIONS
+            .iter()
+            .position(|alpha| *alpha == current)
+            .unwrap_or_else(|| nz::ZONE_ALPHA_OPTIONS.len() - 1);
+        SendMessageW(combo, CB_SETCURSEL, selected, 0);
+    }
+    setting_label(
+        hwnd,
+        page,
+        settings_layout::ZONE_ALPHA_HINT,
+        "默认 255（不透明，图标原亮度）；调低会整体淡化分区及图标。",
+    );
+    // v2.10.20: 状态栏位置 lives here as a rounded segmented pill.
+    setting_section(
+        hwnd,
+        page,
+        settings_layout::ZONE_POSITION_SECTION,
+        "状态栏位置",
+    );
+    setting_label(
+        hwnd,
+        page,
+        settings_layout::ZONE_POSITION_LABEL,
+        "状态栏位置",
+    );
+    setting_segment_pill(
+        hwnd,
+        page,
+        &[
+            settings_layout::ZONE_POSITION_SEGMENT,
+            settings_layout::ZONE_POSITION_SEG_RIGHT,
+        ],
+        &["顶部", "任务栏左侧"],
+    );
+    setting_label(
+        hwnd,
+        page,
+        settings_layout::ZONE_POSITION_HINT,
+        "「顶部」为经典 AppBar；「任务栏左侧」嵌入任务栏左端空白区。",
+    );
+    // v2.10.19: the top-bar / taskbar-left display pages are independent.
+    setting_label(
+        hwnd,
+        page,
+        settings_layout::UI_TIP_HINT,
+        "状态栏字体与显示项请到「顶部显示」「任务栏显示」页设置。",
     );
 }
 
@@ -8778,6 +12955,668 @@ unsafe fn build_partitions_page(hwnd: HWND) {
     setting_edit(hwnd, page, 2022, "");
     setting_button(hwnd, page, 2023, "新建子分区");
     setting_button(hwnd, page, 2024, "重命名当前");
+    // v2.10.19: 2-character short name shown by the taskbar-left bar.
+    let short_title = settings_state()
+        .config
+        .fence_short_title_for(block, current_sub);
+    setting_label(
+        hwnd,
+        page,
+        settings_layout::SHORT_TITLE_SECTION,
+        "任务栏短名",
+    );
+    setting_label(
+        hwnd,
+        page,
+        settings_layout::SHORT_TITLE_LABEL,
+        "短名（2字，任务栏大按键显示）",
+    );
+    setting_edit(hwnd, page, settings_layout::SHORT_TITLE_EDIT, &short_title);
+    setting_button(hwnd, page, settings_layout::SHORT_TITLE_SAVE, "保存短名");
+    setting_label(
+        hwnd,
+        page,
+        settings_layout::SHORT_TITLE_HINT,
+        "留空则自动取分区名称前 2 个字；保存后任务栏立即生效。",
+    );
+}
+
+const CLASS_PILL_BOARD: &str = "LaiDeskLaPillBoardV21023";
+/// #3A7AFE accent (COLORREF `0x00BBGGRR`) used for enabled pills / insertion line.
+const BOARD_ACCENT_COLORREF: u32 = 0x00FE_7A3A;
+const BOARD_WHITE: u32 = 0x00FF_FFFF;
+/// Darker blue behind an off `[°C]` chip on an enabled pill.
+const BOARD_CHIP_OFF_BLUE: u32 = 0x00C8_581C;
+const BOARD_TRACK_DARK: u32 = 0x002A_2A2A;
+const BOARD_TRACK_LIGHT: u32 = 0x00E4_E4E4;
+
+struct PillPress {
+    key: String,
+    on_temp: bool,
+    start_x: i32,
+    start_y: i32,
+    dragging: bool,
+}
+
+#[derive(Default)]
+struct PillBoardUiState {
+    press: Option<PillPress>,
+    drop_preview: Option<(usize, usize)>,
+    /// v2.10.24: pointer position (DIP) while dragging — paints the ghost capsule.
+    pointer: Option<(i32, i32)>,
+}
+
+static PILL_BOARD_UI: OnceLock<Mutex<PillBoardUiState>> = OnceLock::new();
+
+fn pill_board_ui() -> &'static Mutex<PillBoardUiState> {
+    PILL_BOARD_UI.get_or_init(|| Mutex::new(PillBoardUiState::default()))
+}
+
+fn board_px_to_dip(px: i32, dpi: u32) -> i32 {
+    ((px as i64) * 96 / dpi.max(1) as i64) as i32
+}
+
+/// v2.10.23: reads the live config into the pure pill-board model. Paint and
+/// hit-testing call this same function, so capsules and hit rectangles match.
+unsafe fn pill_board_layout_for(hwnd: HWND) -> (laideskla::pill_board::PillBoardLayout, u32) {
+    let dpi = settings_dpi(hwnd);
+    let mut rc: RECT = zeroed();
+    GetClientRect(hwnd, &mut rc);
+    let width_dip = board_px_to_dip(rc.right - rc.left, dpi).max(120);
+    let config = settings_state().config.clone();
+    let split = config.taskbar_left_split();
+    let specs = laideskla::pill_board::build_board_specs(&config, split);
+    let body = settings_body_font();
+    let layout = laideskla::pill_board::layout_pill_board_at(&specs, split, width_dip, body);
+    (layout, dpi)
+}
+
+/// v2.10.23: paints the settings monitor pill board: rounded capsules (blue =
+/// enabled, grey = disabled), inner `[°C]` chips for CPU/GPU/disk, the 上行 /
+/// 下行 lanes in layout B, and the insertion line while dragging.
+unsafe fn paint_pill_board(hwnd: HWND) {
+    let mut paint: PAINTSTRUCT = zeroed();
+    let dc = BeginPaint(hwnd, &mut paint);
+    let mut rc: RECT = zeroed();
+    GetClientRect(hwnd, &mut rc);
+    fill(dc, rc, pal().bar_bg);
+    SetBkMode(dc, TRANSPARENT as i32);
+    let (layout, dpi) = pill_board_layout_for(hwnd);
+    let body = settings_body_font();
+    let (pressed_key, dragging_key, drop_preview, pointer) = {
+        let ui = settings_lock(pill_board_ui());
+        (
+            ui.press.as_ref().map(|press| press.key.clone()),
+            ui.press
+                .as_ref()
+                .filter(|press| press.dragging)
+                .map(|press| press.key.clone()),
+            ui.drop_preview,
+            ui.pointer,
+        )
+    };
+    let thick = scale(1, dpi).max(1);
+    let track = if theme::is_dark() {
+        BOARD_TRACK_DARK
+    } else {
+        BOARD_TRACK_LIGHT
+    };
+    for lane in &layout.lanes {
+        let lane_rect = dip_rect(lane.rect.x, lane.rect.y, lane.rect.w, lane.rect.h, dpi);
+        draw_settings_pill(
+            dc,
+            lane_rect,
+            track,
+            pal().field_border,
+            scale(12, dpi),
+            thick,
+        );
+        if !lane.label.is_empty() {
+            let label_rect = dip_rect(
+                lane.rect.x + pill_board::LANE_PAD_DIP,
+                lane.rect.y,
+                pill_board::LANE_LABEL_W_DIP - 4,
+                lane.rect.h,
+                dpi,
+            );
+            text(
+                dc,
+                label_rect,
+                &lane.label,
+                pal().text_muted,
+                dpi,
+                body,
+                FONT_SEMIBOLD,
+                DT_LEFT,
+            );
+        }
+    }
+    let radius = scale(pill_board::PILL_HEIGHT_DIP / 2, dpi);
+    for pill in &layout.pills {
+        let pill_rect = dip_rect(pill.rect.x, pill.rect.y, pill.rect.w, pill.rect.h, dpi);
+        let dragging = dragging_key.as_deref() == Some(pill.key.as_str());
+        let pressed = pressed_key.as_deref() == Some(pill.key.as_str());
+        let (fill_color, border_color, label_color) = if pill.enabled {
+            (
+                BOARD_ACCENT_COLORREF,
+                if dragging {
+                    BOARD_WHITE
+                } else {
+                    BOARD_ACCENT_COLORREF
+                },
+                BOARD_WHITE,
+            )
+        } else {
+            (
+                pal().field_bg,
+                if dragging {
+                    BOARD_ACCENT_COLORREF
+                } else {
+                    pal().field_border
+                },
+                pal().text_muted,
+            )
+        };
+        let fill_color = if pressed && !dragging && pill.enabled {
+            0x00E0_6E30
+        } else {
+            fill_color
+        };
+        draw_settings_pill(dc, pill_rect, fill_color, border_color, radius, thick);
+        if let Some(temp) = pill.temp_rect {
+            let temp_rect = dip_rect(temp.x, temp.y, temp.w, temp.h, dpi);
+            let (chip_fill, chip_border, chip_text) = if pill.enabled {
+                if pill.temp_enabled {
+                    (BOARD_WHITE, BOARD_WHITE, BOARD_ACCENT_COLORREF)
+                } else {
+                    (BOARD_CHIP_OFF_BLUE, BOARD_CHIP_OFF_BLUE, 0x00D0_D8E8)
+                }
+            } else if pill.temp_enabled {
+                (BOARD_ACCENT_COLORREF, BOARD_ACCENT_COLORREF, BOARD_WHITE)
+            } else {
+                (pal().field_bg, pal().field_border, pal().text_muted)
+            };
+            draw_settings_pill(dc, temp_rect, chip_fill, chip_border, scale(11, dpi), thick);
+            text(
+                dc,
+                temp_rect,
+                "°C",
+                chip_text,
+                dpi,
+                (body - 1).max(10),
+                FONT_SEMIBOLD,
+                DT_CENTER,
+            );
+        }
+        let text_left = pill.rect.x + pill_board::PILL_PAD_X_DIP;
+        let text_right = pill
+            .temp_rect
+            .map(|temp| temp.x - 2)
+            .unwrap_or(pill.rect.right() - 4);
+        let label_rect = dip_rect(
+            text_left,
+            pill.rect.y,
+            (text_right - text_left).max(1),
+            pill.rect.h,
+            dpi,
+        );
+        text(
+            dc,
+            label_rect,
+            &pill.label,
+            label_color,
+            dpi,
+            body,
+            FONT_SEMIBOLD,
+            DT_LEFT,
+        );
+    }
+    if let Some((lane, index)) = drop_preview {
+        // Highlight the target lane so crossing between 独立 / 上行 / 下行 is obvious.
+        if let Some(lane_box) = layout.lanes.iter().find(|item| item.index == lane) {
+            draw_settings_outline(
+                dc,
+                dip_rect(lane_box.rect.x, lane_box.rect.y, lane_box.rect.w, lane_box.rect.h, dpi),
+                BOARD_ACCENT_COLORREF,
+                (thick + 1).max(2),
+            );
+        }
+        // v2.10.24: the dragged pill itself is excluded from the insertion line.
+        let lane_pills: Vec<&laideskla::pill_board::PillBox> = layout
+            .pills
+            .iter()
+            .filter(|pill| {
+                pill.lane == lane && Some(pill.key.as_str()) != dragging_key.as_deref()
+            })
+            .collect();
+        let x = if index < lane_pills.len() {
+            lane_pills[index].rect.x - pill_board::PILL_GAP_DIP / 2
+        } else if let Some(last) = lane_pills.last() {
+            last.rect.right() + pill_board::PILL_GAP_DIP / 2
+        } else {
+            pill_board::LANE_PAD_DIP + pill_board::LANE_LABEL_W_DIP
+        };
+        let lane_rect = layout.lanes.iter().find(|item| item.index == lane).map(|item| item.rect).unwrap_or(
+            laideskla::pill_board::PillRect::new(0, 0, layout.width, layout.height),
+        );
+        let line_rect = dip_rect(x - 1, lane_rect.y + 4, 3, (lane_rect.h - 8).max(4), dpi);
+        fill(dc, line_rect, BOARD_ACCENT_COLORREF);
+    }
+    // v2.10.24: ghost capsule following the pointer while dragging.
+    if let (Some(key), Some((px, py))) = (dragging_key.as_deref(), pointer) {
+        if let Some(pill) = layout.pills.iter().find(|pill| pill.key == key) {
+            let ghost_w = pill.rect.w;
+            let ghost_h = pill.rect.h;
+            let gx = (px - ghost_w / 2).clamp(0, (layout.width - ghost_w).max(0));
+            let gy = (py - ghost_h / 2).clamp(0, (layout.height - ghost_h).max(0));
+            let ghost_rect = dip_rect(gx, gy, ghost_w, ghost_h, dpi);
+            draw_settings_pill(
+                dc,
+                ghost_rect,
+                pal().bar_bg,
+                BOARD_ACCENT_COLORREF,
+                radius,
+                (thick + 1).max(2),
+            );
+            let label_rect = dip_rect(gx + pill_board::PILL_PAD_X_DIP, gy, ghost_w - 2 * pill_board::PILL_PAD_X_DIP, ghost_h, dpi);
+            text(
+                dc,
+                label_rect,
+                &pill.label,
+                pal().text_main,
+                dpi,
+                body,
+                FONT_SEMIBOLD,
+                DT_CENTER,
+            );
+        }
+    }
+    EndPaint(hwnd, &paint);
+}
+
+/// v2.10.23: persists a pill-board edit (toggle / temp toggle / drop), applies
+/// it to the live taskbar-left bar immediately and repaints the board.
+unsafe fn commit_pill_board_document(hwnd: HWND, updated: ConfigDocument, log_message: &str) {
+    let saved = updated.save();
+    if let Err(error) = &saved {
+        log_error(&format!("pill-board save failed: {error}"));
+    }
+    settings_state().config = updated;
+    log_error(log_message);
+    refresh_taskbar_left_layout();
+    invalidate_topbar();
+    if !hwnd.is_null() {
+        InvalidateRect(hwnd, null(), 1);
+    }
+}
+
+unsafe fn pill_board_handle_release(hwnd: HWND, x_px: i32, y_px: i32) {
+    let (layout, dpi) = pill_board_layout_for(hwnd);
+    let dip_x = board_px_to_dip(x_px, dpi);
+    let dip_y = board_px_to_dip(y_px, dpi);
+    let press = settings_lock(pill_board_ui()).press.take();
+    {
+        let mut ui = settings_lock(pill_board_ui());
+        ui.drop_preview = None;
+        ui.pointer = None;
+    }
+    let Some(press) = press else {
+        return;
+    };
+    let config = settings_state().config.clone();
+    if press.on_temp {
+        // Temp chip click: only toggle when released on a `[°C]` chip of the same pill.
+        let same_chip = match layout.hit(dip_x, dip_y) {
+            Some(laideskla::pill_board::PillHit::Temp(index)) => {
+                layout.pills[index].key == press.key
+            }
+            _ => false,
+        };
+        if same_chip {
+            if let Some(pill) = layout.pills.iter().find(|pill| pill.key == press.key) {
+                if let Some(temp_key) = pill.temp_key {
+                    let updated = laideskla::pill_board::apply_temp_toggle(&config, temp_key);
+                    let on = updated.taskbar_left_item(temp_key);
+                    commit_pill_board_document(
+                        hwnd,
+                        updated,
+                        &format!("pill-board temp {temp_key} -> {on}"),
+                    );
+                }
+            }
+        }
+        return;
+    }
+    if press.dragging {
+        let dragged = layout.pills.iter().position(|pill| pill.key == press.key);
+        let Some(dragged) = dragged else {
+            return;
+        };
+        let (lane, index) = layout.drop_target(dragged, dip_x, dip_y);
+        let split = config.taskbar_left_split();
+        let updated =
+            laideskla::pill_board::apply_pill_drop(&config, split, &press.key, lane, index);
+        if updated.as_value() != config.as_value() {
+            commit_pill_board_document(
+                hwnd,
+                updated,
+                &format!(
+                    "pill-board drop key={} lane={lane} index={index}",
+                    press.key
+                ),
+            );
+        }
+        return;
+    }
+    // Plain click on the capsule body toggles the item on/off.
+    let updated = laideskla::pill_board::apply_pill_toggle(&config, &press.key);
+    let on = updated.taskbar_left_item(&press.key);
+    commit_pill_board_document(
+        hwnd,
+        updated,
+        &format!("pill-board toggle {} -> {on}", press.key),
+    );
+}
+
+unsafe fn pill_board_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let x_px = (lp as u32 & 0xffff) as i16 as i32;
+    let y_px = ((lp as u32 >> 16) & 0xffff) as i16 as i32;
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            paint_pill_board(hwnd);
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let _ = wp;
+            SetFocus(hwnd);
+            let (layout, dpi) = pill_board_layout_for(hwnd);
+            let dip_x = board_px_to_dip(x_px, dpi);
+            let dip_y = board_px_to_dip(y_px, dpi);
+            let hit = layout.hit(dip_x, dip_y);
+            let mut ui = settings_lock(pill_board_ui());
+            ui.drop_preview = None;
+            ui.pointer = None;
+            ui.press = match hit {
+                Some(laideskla::pill_board::PillHit::Body(index)) => Some(PillPress {
+                    key: layout.pills[index].key.clone(),
+                    on_temp: false,
+                    start_x: dip_x,
+                    start_y: dip_y,
+                    dragging: false,
+                }),
+                Some(laideskla::pill_board::PillHit::Temp(index)) => Some(PillPress {
+                    key: layout.pills[index].key.clone(),
+                    on_temp: true,
+                    start_x: dip_x,
+                    start_y: dip_y,
+                    dragging: false,
+                }),
+                None => None,
+            };
+            if ui.press.is_some() {
+                SetCapture(hwnd);
+            }
+            drop(ui);
+            InvalidateRect(hwnd, null(), 0);
+            0
+        }
+        WM_MOUSEMOVE => {
+            let (layout, dpi) = pill_board_layout_for(hwnd);
+            let dip_x = board_px_to_dip(x_px, dpi);
+            let dip_y = board_px_to_dip(y_px, dpi);
+            let mut changed = false;
+            let mut ui = settings_lock(pill_board_ui());
+            let (dragging_now, press_key) = {
+                if let Some(press) = ui.press.as_mut() {
+                    if !press.on_temp
+                        && !press.dragging
+                        && ((dip_x - press.start_x).abs() >= 4
+                            || (dip_y - press.start_y).abs() >= 4)
+                    {
+                        press.dragging = true;
+                        changed = true;
+                    }
+                    (press.dragging, Some(press.key.clone()))
+                } else {
+                    (false, None)
+                }
+            };
+            if dragging_now {
+                if ui.pointer != Some((dip_x, dip_y)) {
+                    ui.pointer = Some((dip_x, dip_y));
+                    changed = true;
+                }
+                if let Some(key) = press_key {
+                    if let Some(dragged) = layout.pills.iter().position(|p| p.key == key) {
+                        let target = layout.drop_target(dragged, dip_x, dip_y);
+                        if ui.drop_preview != Some(target) {
+                            ui.drop_preview = Some(target);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            drop(ui);
+            if changed {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            // Read the press state first: ReleaseCapture sends WM_CAPTURECHANGED
+            // synchronously, which clears a still-pending press.
+            pill_board_handle_release(hwnd, x_px, y_px);
+            if GetCapture() == hwnd {
+                ReleaseCapture();
+            }
+            InvalidateRect(hwnd, null(), 0);
+            0
+        }
+        WM_CAPTURECHANGED => {
+            let mut ui = settings_lock(pill_board_ui());
+            if ui.press.is_some() || ui.drop_preview.is_some() || ui.pointer.is_some() {
+                ui.press = None;
+                ui.drop_preview = None;
+                ui.pointer = None;
+                drop(ui);
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_DESTROY => {
+            let mut ui = settings_lock(pill_board_ui());
+            ui.press = None;
+            ui.drop_preview = None;
+            ui.pointer = None;
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe extern "system" fn pill_board_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pill_board_proc_inner(hwnd, msg, wp, lp)
+    })) {
+        Ok(result) => result,
+        Err(payload) => {
+            log_error(&format!(
+                "pill-board: panic while handling message 0x{msg:04x}: {}",
+                panic_payload_text(payload.as_ref())
+            ));
+            0
+        }
+    }
+}
+
+/// v2.10.23: creates the native pill board child window on the 「任务栏显示」 page.
+unsafe fn setting_pill_board(hwnd: HWND, page: usize) {
+    let Some(rect) = setting_slot_rect(page, settings_layout::TASKBAR_PILL_BOARD) else {
+        return;
+    };
+    let instance = GetModuleHandleW(null());
+    let _ = register_class(instance, CLASS_PILL_BOARD, Some(pill_board_proc));
+    let body = settings_body_font();
+    create_setting_control(
+        hwnd,
+        CLASS_PILL_BOARD,
+        "",
+        settings_layout::TASKBAR_PILL_BOARD,
+        rect,
+        0,
+        body,
+        FONT_NORMAL,
+    );
+}
+
+unsafe fn build_taskbar_page(hwnd: HWND) {
+    let page = SETTINGS_PAGE_TASKBAR;
+    build_page_header(
+        hwnd,
+        page,
+        "任务栏显示",
+        "仅影响嵌入任务栏左侧的状态栏；布局与监控项修改立即生效并写入配置。",
+    );
+    let config = settings_state().config.clone();
+    // ── ① 布局与分区名 ────────────────────────────────────────────────────
+    setting_section(
+        hwnd,
+        page,
+        settings_layout::TASKBAR_SECTION_LAYOUT,
+        "布局与分区名",
+    );
+    setting_label(
+        hwnd,
+        page,
+        settings_layout::TASKBAR_LAYOUT_LABEL,
+        "任务栏布局",
+    );
+    // v2.10.25: 任务栏布局 2-segment capsule (上下两行 | 左右分区).
+    setting_segment_pill(
+        hwnd,
+        page,
+        &settings_layout::TASKBAR_LAYOUT_SEG_IDS,
+        &["上下两行", "左右分区"],
+    );
+    setting_label(
+        hwnd,
+        page,
+        settings_layout::TASKBAR_NAME_LABEL,
+        "分区名显示",
+    );
+    // v2.10.25: 分区名 2-segment capsule (全称 | 2字).
+    setting_segment_pill(
+        hwnd,
+        page,
+        &settings_layout::TASKBAR_NAME_SEG_IDS,
+        &["全称", "2字"],
+    );
+    setting_check(
+        hwnd,
+        page,
+        settings_layout::TASKBAR_ZONES_CHECK,
+        "显示分区名",
+        config.taskbar_left_item("zones"),
+    );
+    // v2.10.24 / v2.10.25: 时间格式 got its own row for a 4-segment capsule
+    // (24 小时制 | +秒 | 12 小时制 | +秒).
+    setting_label(
+        hwnd,
+        page,
+        settings_layout::TASKBAR_TIME_FORMAT_LABEL,
+        "时间格式",
+    );
+    setting_segment_pill(
+        hwnd,
+        page,
+        &settings_layout::TASKBAR_TIME_FORMAT_SEG_IDS,
+        &["24 小时制", "24 小时制+秒", "12 小时制", "12 小时制+秒"],
+    );
+    setting_label(
+        hwnd,
+        page,
+        settings_layout::TASKBAR_LAYOUT_HINT,
+        "A：上下两行（上分区+版本号，下监控）；B：左监控两行+右分区大按键。",
+    );
+    // ── ② 监控项排序与开关（胶囊拖放区） ──────────────────────────────────
+    setting_section(
+        hwnd,
+        page,
+        settings_layout::TASKBAR_SECTION_BOARD,
+        "监控项排序与开关",
+    );
+    setting_label(
+        hwnd,
+        page,
+        settings_layout::TASKBAR_PILL_HINT,
+        "点击切换显示，拖动排序；布局 B 把版本号拖入上行/下行即内嵌；[°C] 切温度。",
+    );
+    setting_pill_board(hwnd, page);
+    // ── ③ 三段字体大小 ────────────────────────────────────────────────────
+    setting_section(
+        hwnd,
+        page,
+        settings_layout::TASKBAR_SECTION_FONTS,
+        "三段字体大小",
+    );
+    setting_label(
+        hwnd,
+        page,
+        settings_layout::TASKBAR_VERSION_FONT_LABEL,
+        "版本号字号",
+    );
+    if let Some(combo) = setting_combo(hwnd, page, settings_layout::TASKBAR_VERSION_FONT_COMBO) {
+        for (_, label) in laideskla::config::TASKBAR_SEGMENT_FONT_OPTIONS {
+            SendMessageW(combo, CB_ADDSTRING, 0, wide(label).as_ptr() as LPARAM);
+        }
+        let current = config.taskbar_version_font_size();
+        let selected = laideskla::config::TASKBAR_SEGMENT_FONT_OPTIONS
+            .iter()
+            .position(|(value, _)| *value == current)
+            .unwrap_or(0);
+        SendMessageW(combo, CB_SETCURSEL, selected as usize, 0);
+    }
+    setting_label(
+        hwnd,
+        page,
+        settings_layout::TASKBAR_MONITOR_FONT_LABEL,
+        "监控字号",
+    );
+    if let Some(combo) = setting_combo(hwnd, page, settings_layout::TASKBAR_MONITOR_FONT_COMBO) {
+        for (_, label) in laideskla::config::TASKBAR_SEGMENT_FONT_OPTIONS {
+            SendMessageW(combo, CB_ADDSTRING, 0, wide(label).as_ptr() as LPARAM);
+        }
+        let current = config.taskbar_monitor_font_size();
+        let selected = laideskla::config::TASKBAR_SEGMENT_FONT_OPTIONS
+            .iter()
+            .position(|(value, _)| *value == current)
+            .unwrap_or(0);
+        SendMessageW(combo, CB_SETCURSEL, selected as usize, 0);
+    }
+    setting_label(
+        hwnd,
+        page,
+        settings_layout::TASKBAR_ZONE_FONT_LABEL,
+        "分区字号",
+    );
+    if let Some(combo) = setting_combo(hwnd, page, settings_layout::TASKBAR_ZONE_FONT_COMBO) {
+        for (_, label) in laideskla::config::TASKBAR_SEGMENT_FONT_OPTIONS {
+            SendMessageW(combo, CB_ADDSTRING, 0, wide(label).as_ptr() as LPARAM);
+        }
+        let current = config.taskbar_zone_font_size();
+        let selected = laideskla::config::TASKBAR_SEGMENT_FONT_OPTIONS
+            .iter()
+            .position(|(value, _)| *value == current)
+            .unwrap_or(0);
+        SendMessageW(combo, CB_SETCURSEL, selected as usize, 0);
+    }
+    setting_label(
+        hwnd,
+        page,
+        settings_layout::TASKBAR_FONT_HINT,
+        "自动填满按字形实际高度贴合行高；其余档位按 DIP 显示，改动立即生效。",
+    );
 }
 
 unsafe fn build_topbar_page(hwnd: HWND) {
@@ -8785,18 +13624,36 @@ unsafe fn build_topbar_page(hwnd: HWND) {
     build_page_header(
         hwnd,
         page,
-        "状态栏",
-        "时钟和指标只影响状态栏显示；采样周期会安全重启监控线程。",
+        "顶部显示",
+        "顶部状态栏的文字大小、时钟与监控项目；采样周期会安全重启监控线程。",
     );
     let value = settings_state().config.clone();
-    setting_section(hwnd, page, 2080, "时钟");
-    setting_check(hwnd, page, 2030, "显示时钟", value.clock_visible());
-    setting_check(
+    setting_section(hwnd, page, 2080, "状态栏字体");
+    setting_label(hwnd, page, 2090, "状态栏字体大小（10–16 DIP）");
+    if let Some(combo) = setting_combo(hwnd, page, 2091) {
+        for size in TOPBAR_FONT_MIN..=TOPBAR_FONT_MAX {
+            let label = format!("{size} DIP");
+            SendMessageW(combo, CB_ADDSTRING, 0, wide(&label).as_ptr() as LPARAM);
+        }
+        let selected = (value.topbar_font_size() - TOPBAR_FONT_MIN)
+            .clamp(0, TOPBAR_FONT_MAX - TOPBAR_FONT_MIN);
+        SendMessageW(combo, CB_SETCURSEL, selected as usize, 0);
+    }
+    setting_label(
         hwnd,
         page,
-        2031,
-        "使用 12 小时制",
-        value.clock_format() == "12h",
+        2094,
+        "控制顶部状态栏标题、分区按钮、监控、版本号与时钟的文字大小。",
+    );
+    // v2.10.20: 状态栏位置 moved to the 「界面」 page (segmented pill).
+    setting_section(hwnd, page, 2081, "时钟");
+    setting_check(hwnd, page, 2030, "显示时钟", value.clock_visible());
+    // v2.10.25: 12/24 小时制 is a 2-segment capsule (12 小时制 | 24 小时制).
+    setting_segment_pill(
+        hwnd,
+        page,
+        &settings_layout::CLOCK_FORMAT_SEG_IDS,
+        &["12 小时制", "24 小时制"],
     );
     setting_check(hwnd, page, 2032, "显示日期", value.show_date());
     setting_check(hwnd, page, 2033, "显示星期", value.show_weekday());
@@ -8825,29 +13682,47 @@ unsafe fn build_topbar_page(hwnd: HWND) {
         "显示秒",
         value.show_seconds(),
     );
-    setting_section(hwnd, page, 2081, "监控项目");
+    setting_section(hwnd, page, 2082, "监控项目");
+    // v2.10.22: one unified label style selector (英文 / 中文 / 单字极简) shared
+    // by the top bar and the taskbar-left monitor line; replaces the four
+    // per-item EN|ZH capsules so the two pages can never disagree.
+    setting_label(
+        hwnd,
+        page,
+        settings_layout::MONITOR_LABEL_STYLE_LABEL,
+        "监控标签风格",
+    );
+    // v2.10.25: 监控标签风格 3-segment capsule (英文 | 中文 | 单字).
+    setting_segment_pill(
+        hwnd,
+        page,
+        &settings_layout::MONITOR_LABEL_STYLE_SEG_IDS,
+        &["英文", "中文", "单字"],
+    );
+    setting_label(
+        hwnd,
+        page,
+        settings_layout::MONITOR_LABEL_STYLE_HINT,
+        "顶部与任务栏共用",
+    );
     let items = value.monitor_items();
     let checked = |key: &str| items.get(key).copied().unwrap_or(true);
     // Network row: master switch plus independent upload/download aligned
-    // with the shared check columns x=404 / x=504 (v2.9.9, #5214).
+    // with the shared check columns x=404 / x=504 (v2.10.21).
     setting_check(hwnd, page, 2036, "网速总开关", checked("network"));
     setting_check(hwnd, page, 2044, "上行", checked("networkUpload"));
     setting_check(hwnd, page, 2045, "下行", checked("networkDownload"));
-    // Unified rows in top-bar order: CPU → 内存 → 硬盘 → GPU (v2.9.9 #5227).
-    // Each row: 224 label | 272 two-segment language capsule | 404 占用 | 504 温度.
+    // Unified rows in top-bar order: CPU → 内存 → 硬盘 → GPU.
+    // Each row: 224 label | 404 占用 | 504 温度 | 604 设备选择.
     setting_label(hwnd, page, 2048, "CPU");
-    setting_capsule(hwnd, page, settings_layout::CAPSULE_CPU);
     setting_check(hwnd, page, 2037, "占用", checked("cpu"));
     setting_check(hwnd, page, 2041, "温度", checked("cpuTemperature"));
     setting_label(hwnd, page, settings_layout::MEM_LABEL, "内存");
-    setting_capsule(hwnd, page, settings_layout::CAPSULE_MEM);
     setting_check(hwnd, page, 2038, "占用", checked("memory"));
     setting_label(hwnd, page, 2049, "硬盘");
-    setting_capsule(hwnd, page, settings_layout::CAPSULE_DISK);
     setting_check(hwnd, page, 2039, "占用", checked("disk"));
     setting_check(hwnd, page, 2046, "温度", checked("diskTemperature"));
     setting_label(hwnd, page, 2083, "GPU");
-    setting_capsule(hwnd, page, settings_layout::CAPSULE_GPU);
     setting_check(hwnd, page, 2040, "占用", checked("gpu"));
     setting_check(hwnd, page, 2047, "温度", checked("gpuTemperature"));
     setting_label(hwnd, page, 2042, "刷新间隔（毫秒）");
@@ -9003,6 +13878,96 @@ unsafe fn build_backup_page(hwnd: HWND) {
     setting_button(hwnd, page, 2073, "重置布局…");
 }
 
+/// v2.10.16: 右键菜单 page — checkboxes for every configurable item of the
+/// shared right-click menu (tray icon + top-bar「来桌面啦」label). Changes are
+/// persisted immediately and the next right-click uses the new layout;
+/// 「设置」 and 「退出」 are locked on so the user can never be locked out.
+unsafe fn build_menu_page(hwnd: HWND) {
+    let page = SETTINGS_PAGE_MENU;
+    build_page_header(
+        hwnd,
+        page,
+        "右键菜单",
+        "勾选托盘图标与顶栏「来桌面啦」右键菜单中要显示的项；修改立即保存，下次右键生效。",
+    );
+    setting_section(hwnd, page, 2080, "托盘 / 顶栏菜单");
+    setting_label(
+        hwnd,
+        page,
+        settings_layout::MENU_HINT_TOP,
+        "默认精简常用项；设置、退出始终显示，防止锁死。",
+    );
+    let visible = settings_state().config.context_menu_items();
+    for (key, id) in settings_layout::MENU_CHECK_IDS {
+        let Some(item) = laideskla::config::context_menu_item(key) else {
+            continue;
+        };
+        let checked = visible.get(key).copied().unwrap_or(item.default_visible);
+        let label = if item.always_visible {
+            format!("{}（始终显示）", item.label)
+        } else {
+            format!("{}（{}）", item.label, item.group)
+        };
+        setting_check(hwnd, page, id, &label, checked);
+    }
+    setting_label(
+        hwnd,
+        page,
+        settings_layout::MENU_HINT_BOTTOM,
+        "工具类项默认隐藏（崩溃后恢复、复查、修复图标、关于），可在此勾选开启。",
+    );
+    // v2.10.17 §5: second group — partition-file right-click menu, completely
+    // separate from the tray/top-bar group above.
+    setting_section(
+        hwnd,
+        page,
+        settings_layout::SHELL_MENU_SECTION,
+        "分区文件右键菜单（与托盘菜单分开）",
+    );
+    setting_label(
+        hwnd,
+        page,
+        settings_layout::SHELL_MENU_HINT,
+        "「打开」「属性」始终显示；首次在分区内右键后同步真机完整项清单。",
+    );
+    let config = settings_state().config.clone();
+    let shell_items = laideskla::native_zone::shell_menu::settings_items();
+    {
+        let mut sig = MENU_PAGE_SIGNATURE.lock().unwrap();
+        *sig = shell_items
+            .iter()
+            .map(|(label, _, _)| label.clone())
+            .collect::<Vec<_>>()
+            .join("\u{1}");
+    }
+    for (index, id) in settings_layout::SHELL_MENU_CHECK_IDS.iter().enumerate() {
+        let Some((label, default_checked, locked)) = shell_items.get(index) else {
+            // Keep the slot populated (hidden) so the page always owns all 24
+            // controls; items appear once the first right-click syncs them.
+            setting_check(hwnd, page, *id, "", false);
+            let control = GetDlgItem(hwnd, *id as i32);
+            if !control.is_null() {
+                ShowWindow(control, SW_HIDE);
+            }
+            continue;
+        };
+        let checked = config.shell_context_menu_visible(label) || *locked;
+        let text = if *locked {
+            format!("{label}（始终显示）")
+        } else {
+            label.clone()
+        };
+        let _ = default_checked;
+        setting_check(hwnd, page, *id, &text, checked);
+    }
+}
+
+/// v2.10.17: cache of the shell-menu item labels shown on the 右键菜单 page;
+/// the settings timer rebuilds the page when a first right-click in a zone
+/// discovers new real-machine menu items.
+static MENU_PAGE_SIGNATURE: Mutex<String> = Mutex::new(String::new());
+const SETTINGS_MENU_TIMER: usize = 0x5101;
+
 unsafe fn build_about_page(hwnd: HWND) {
     let page = SETTINGS_PAGE_ABOUT;
     build_page_header(
@@ -9031,6 +13996,10 @@ where
     update(&mut document);
     document.save().map_err(|error| error.to_string())?;
     settings_state().config = document;
+    // v2.10.17 §5: keep the live Shell-menu filter in sync with the config.
+    laideskla::native_zone::shell_menu::load_overrides(
+        settings_state().config.shell_context_menu_overrides(),
+    );
     Ok(())
 }
 
@@ -9093,6 +14062,121 @@ unsafe fn settings_open_path(hwnd: HWND, path: &std::path::Path) -> Result<(), S
     Ok(())
 }
 
+/// v2.10.25: applies a click on one segment of a rounded capsule pill group:
+/// saves the chosen option immediately (same effect as the old dropdown) and
+/// repaints every segment of that pill. Errors are shown in the usual settings
+/// message box.
+unsafe fn apply_settings_segment_pill(hwnd: HWND, id: usize) {
+    let Some(group) = settings_layout::segment_pill_of(id) else {
+        return;
+    };
+    let index = group.iter().position(|control| *control == id).unwrap_or(0);
+    let first = group[0];
+    if first == settings_layout::ZONE_POSITION_SEGMENT {
+        let code = if index == 1 {
+            laideskla::config::TOPBAR_POSITION_TASKBAR_LEFT
+        } else {
+            laideskla::config::TOPBAR_POSITION_TOP
+        };
+        if settings_state().config.top_bar_position() != code {
+            if let Err(error) = update_config(|document| document.set_top_bar_position(code)) {
+                settings_error(hwnd, "设置状态栏位置", &error);
+                return;
+            }
+            let bar = settings_state().bar_hwnd;
+            if bar.is_null() || IsWindow(bar) == 0 {
+                log_error("settings: status-bar window not available; position saved only");
+            } else if let Err(error) = apply_top_bar_position(bar) {
+                settings_error(hwnd, "应用状态栏位置", &error);
+                return;
+            }
+            log_error(&format!("settings: topBarPosition -> {code}"));
+        }
+    } else if first == settings_layout::THEME_SEG_IDS[0] {
+        let mode = match index {
+            1 => laideskla::config::THEME_MODE_LIGHT,
+            2 => laideskla::config::THEME_MODE_SYSTEM,
+            _ => laideskla::config::THEME_MODE_DARK,
+        };
+        if let Err(error) = update_config(|document| document.set_theme_mode(mode)) {
+            settings_error(hwnd, "设置主题模式", &error);
+            return;
+        }
+        let dark = laideskla::config::resolved_dark_theme(mode, win32_system::system_prefers_dark());
+        if dark != theme::is_dark() {
+            apply_theme_runtime(dark);
+        }
+        log_error(&format!("settings: themeMode -> {mode}"));
+    } else if first == settings_layout::CLOCK_FORMAT_SEG_IDS[0] {
+        let format = if index == 0 { "12h" } else { "24h" };
+        if let Err(error) = update_config(|document| document.set_option_string("clockFormat", format))
+        {
+            settings_error(hwnd, "设置时钟格式", &error);
+            return;
+        }
+        // 12h AM/PM widens the clock slot, so the whole right cluster and the
+        // monitor band must re-layout.
+        refresh_topbar_fonts();
+        log_error(&format!("settings: clockFormat -> {format}"));
+    } else if first == settings_layout::MONITOR_LABEL_STYLE_SEG_IDS[0] {
+        let code = laideskla::config::MONITOR_LABEL_STYLE_OPTIONS
+            .get(index)
+            .map(|(code, _)| *code)
+            .unwrap_or("en");
+        if let Err(error) = update_config(|document| document.set_monitor_label_style(code)) {
+            settings_error(hwnd, "设置监控标签风格", &error);
+            return;
+        }
+        invalidate_topbar();
+        refresh_taskbar_left_layout();
+        log_error(&format!("settings: monitorLabelStyle -> {code}"));
+    } else if first == settings_layout::TASKBAR_LAYOUT_SEG_IDS[0] {
+        let code = laideskla::config::TASKBAR_LEFT_LAYOUT_OPTIONS
+            .get(index)
+            .map(|(code, _)| *code)
+            .unwrap_or("stacked");
+        if let Err(error) = update_config(|document| document.set_taskbar_left_layout(code)) {
+            settings_error(hwnd, "设置任务栏布局", &error);
+            return;
+        }
+        refresh_taskbar_left_layout();
+        rebuild_settings_page(hwnd, SETTINGS_PAGE_TASKBAR);
+        log_error(&format!("settings: taskbarLeftLayout -> {code}"));
+    } else if first == settings_layout::TASKBAR_NAME_SEG_IDS[0] {
+        let code = laideskla::config::TASKBAR_ZONE_NAME_OPTIONS
+            .get(index)
+            .map(|(code, _)| *code)
+            .unwrap_or(laideskla::config::TASKBAR_ZONE_NAME_FULL);
+        if let Err(error) = update_config(|document| document.set_taskbar_zone_name_mode(code)) {
+            settings_error(hwnd, "设置分区名显示", &error);
+            return;
+        }
+        refresh_taskbar_left_layout();
+        log_error(&format!("settings: taskbarZoneNameMode -> {code}"));
+    } else if first == settings_layout::TASKBAR_TIME_FORMAT_SEG_IDS[0] {
+        let code = laideskla::config::TASKBAR_TIME_FORMAT_OPTIONS
+            .get(index)
+            .map(|(code, _)| *code)
+            .unwrap_or(laideskla::config::TASKBAR_TIME_FORMAT_24H);
+        // Always persist the clicked format explicitly, even when it equals
+        // the current effective value derived from the top-bar clock fallback.
+        if let Err(error) = update_config(|document| document.set_taskbar_time_format(code)) {
+            settings_error(hwnd, "设置时间格式", &error);
+            return;
+        }
+        refresh_taskbar_left_layout();
+        log_error(&format!("settings: taskbarTimeFormat -> {code}"));
+    } else {
+        return;
+    }
+    for control_id in group {
+        let control = GetDlgItem(hwnd, *control_id as i32);
+        if !control.is_null() {
+            InvalidateRect(control, null(), 1);
+        }
+    }
+}
+
 unsafe fn settings_command(hwnd: HWND, id: usize, notify: usize, _lp: LPARAM) {
     if id == 2091 && notify == CBN_SELCHANGE {
         let combo = GetDlgItem(hwnd, 2091);
@@ -9107,24 +14191,18 @@ unsafe fn settings_command(hwnd: HWND, id: usize, notify: usize, _lp: LPARAM) {
         }
         return;
     }
-    if id == 2097 && notify == CBN_SELCHANGE {
-        let combo = GetDlgItem(hwnd, 2097);
+    if id == settings_layout::ZONE_ALPHA_COMBO && notify == CBN_SELCHANGE {
+        let combo = GetDlgItem(hwnd, settings_layout::ZONE_ALPHA_COMBO as i32);
         let selected = SendMessageW(combo, CB_GETCURSEL, 0, 0);
         if selected >= 0 {
-            let mode = match selected as usize {
-                1 => laideskla::config::THEME_MODE_LIGHT,
-                2 => laideskla::config::THEME_MODE_SYSTEM,
-                _ => laideskla::config::THEME_MODE_DARK,
-            };
-            if let Err(error) = update_config(|document| document.set_theme_mode(mode)) {
-                settings_error(hwnd, "设置主题模式", &error);
+            let alpha = SendMessageW(combo, CB_GETITEMDATA, selected as usize, 0) as i64;
+            if let Err(error) = update_config(|document| document.set_zone_alpha(alpha)) {
+                settings_error(hwnd, "设置分区背景透明度", &error);
                 return;
             }
-            let dark =
-                laideskla::config::resolved_dark_theme(mode, win32_system::system_prefers_dark());
-            if dark != theme::is_dark() {
-                apply_theme_runtime(dark);
-            }
+            let clamped = nz::clamp_zone_alpha(alpha);
+            shell_host::set_alpha(clamped);
+            log_error(&format!("settings: zoneAlpha -> {clamped}"));
         }
         return;
     }
@@ -9164,9 +14242,7 @@ unsafe fn settings_command(hwnd: HWND, id: usize, notify: usize, _lp: LPARAM) {
                     .map(|snapshot| snapshot.disks)
                     .unwrap_or_default();
                 match disks.get(selected as usize - 1) {
-                    Some(disk) => {
-                        laideskla::monitor::model::normalize_disk_drive(&disk.mount)
-                    }
+                    Some(disk) => laideskla::monitor::model::normalize_disk_drive(&disk.mount),
                     None => "auto".to_owned(),
                 }
             };
@@ -9200,32 +14276,115 @@ unsafe fn settings_command(hwnd: HWND, id: usize, notify: usize, _lp: LPARAM) {
         }
         return;
     }
-    if settings_is_capsule(id) && notify == BN_CLICKED {
-        // v2.9.9 (#5196): each capsule half saves that item's own label
-        // language (cpuLabel/memLabel/diskLabel/gpuLabel) at once, repaints
-        // both halves and the top bar so the new label shows immediately.
-        let Some((spec, lang, _)) = settings_capsule_half(id) else {
-            return;
-        };
-        if let Err(error) =
-            update_config(|document| document.set_monitor_item_label_lang(spec.item, lang))
-        {
-            settings_error(hwnd, "设置标签语言", &error);
+    if settings_is_segment(id) && notify == BN_CLICKED {
+        // v2.10.20 / v2.10.25: every rounded capsule pill group (状态栏位置、
+        // 主题模式、时钟 12/24 小时制、监控标签风格、任务栏布局、分区名、时间格式)
+        // — clicking a segment saves immediately and repaints the whole pill.
+        apply_settings_segment_pill(hwnd, id);
+        return;
+    }
+    if id == settings_layout::TASKBAR_ZONES_CHECK && notify == BN_CLICKED {
+        // v2.10.23: 显示分区名 switch moved into section ① 布局与分区名.
+        let checked = setting_is_checked(hwnd, id);
+        if let Err(error) = update_config(|document| {
+            document.set_taskbar_left_item("zones", checked);
+        }) {
+            settings_error(hwnd, "设置分区名显示开关", &error);
             return;
         }
-        invalidate_topbar();
-        let base = if id >= 2000 + settings_layout::CAPSULE_RIGHT_OFFSET {
-            id - settings_layout::CAPSULE_RIGHT_OFFSET
-        } else {
-            id
-        };
-        for control_id in [base, base + settings_layout::CAPSULE_RIGHT_OFFSET] {
-            let control = GetDlgItem(hwnd, control_id as i32);
-            if !control.is_null() {
-                InvalidateRect(control, null(), 1);
+        refresh_taskbar_left_layout();
+        log_error(&format!("settings: taskbarLeftItems.zones -> {checked}"));
+        return;
+    }
+    // v2.10.23: three taskbar font segments (0 = automatic cap-height row fill).
+    if let Some((key, setter_label)) = match id {
+        settings_layout::TASKBAR_VERSION_FONT_COMBO => {
+            Some(("taskbarVersionFontSize", "版本号字号"))
+        }
+        settings_layout::TASKBAR_MONITOR_FONT_COMBO => Some(("taskbarMonitorFontSize", "监控字号")),
+        settings_layout::TASKBAR_ZONE_FONT_COMBO => Some(("taskbarZoneFontSize", "分区字号")),
+        _ => None,
+    } {
+        if notify == CBN_SELCHANGE {
+            let combo = GetDlgItem(hwnd, id as i32);
+            let selected = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+            if selected >= 0 {
+                let size = laideskla::config::TASKBAR_SEGMENT_FONT_OPTIONS
+                    .get(selected as usize)
+                    .map(|(value, _)| *value)
+                    .unwrap_or(0);
+                if let Err(error) = update_config(|document| match key {
+                    "taskbarVersionFontSize" => document.set_taskbar_version_font_size(size),
+                    "taskbarMonitorFontSize" => document.set_taskbar_monitor_font_size(size),
+                    _ => document.set_taskbar_zone_font_size(size),
+                }) {
+                    settings_error(hwnd, &format!("设置{setter_label}"), &error);
+                    return;
+                }
+                refresh_taskbar_left_layout();
+                log_error(&format!("settings: {key} -> {size}"));
             }
         }
-        log_error(&format!("settings: {}Label -> {lang}", spec.item));
+        return;
+    }
+    if let Some(index) = settings_layout::SHELL_MENU_CHECK_IDS
+        .iter()
+        .position(|control| *control == id)
+    {
+        if notify == BN_CLICKED {
+            // v2.10.17 §5: partition-file menu item visibility (second group).
+            let items = laideskla::native_zone::shell_menu::settings_items();
+            let Some((label, _, locked)) = items.get(index).cloned() else {
+                return;
+            };
+            let checked = setting_is_checked(hwnd, id);
+            if locked && !checked {
+                settings_set_check_state(id, true);
+                let control = GetDlgItem(hwnd, id as i32);
+                if !control.is_null() {
+                    InvalidateRect(control, null(), 1);
+                }
+                log_error(&format!(
+                    "settings: shellContextMenu {label} locked-always-visible"
+                ));
+                return;
+            }
+            if let Err(error) = update_config(|document| {
+                document.set_shell_context_menu_visible(&label, checked);
+            }) {
+                settings_error(hwnd, "设置分区文件右键菜单项", &error);
+                return;
+            }
+            log_error(&format!("settings: shellContextMenu.{label} -> {checked}"));
+        }
+        return;
+    }
+    if let Some(key) = settings_layout::menu_check_key(id) {
+        if notify == BN_CLICKED {
+            // v2.10.16: shared right-click-menu item visibility saved at once.
+            let checked = setting_is_checked(hwnd, id);
+            let item = laideskla::config::context_menu_item(key);
+            let locked = item.is_some_and(|item| item.always_visible);
+            if locked {
+                // Locked items stay checked; tell the user why nothing changed.
+                settings_set_check_state(id, true);
+                let control = GetDlgItem(hwnd, id as i32);
+                if !control.is_null() {
+                    InvalidateRect(control, null(), 1);
+                }
+                log_error(&format!(
+                    "settings: contextMenu {key} locked-always-visible"
+                ));
+                return;
+            }
+            if let Err(error) = update_config(|document| {
+                document.set_context_menu_visible(key, checked);
+            }) {
+                settings_error(hwnd, "设置右键菜单项", &error);
+                return;
+            }
+            log_error(&format!("settings: contextMenu.{key} -> {checked}"));
+        }
         return;
     }
     if id == 2093 && notify == CBN_SELCHANGE {
@@ -9394,26 +14553,10 @@ unsafe fn settings_command(hwnd: HWND, id: usize, notify: usize, _lp: LPARAM) {
             }
         }
         2030 => set_topbar_option(hwnd, "clockVisible", setting_is_checked(hwnd, id)),
-        2031 => {
-            let format = if setting_is_checked(hwnd, id) {
-                "12h"
-            } else {
-                "24h"
-            };
-            if let Err(error) =
-                update_config(|document| document.set_option_string("clockFormat", format))
-            {
-                settings_error(hwnd, "设置时钟格式", &error);
-            } else {
-                // v2.9.9: the 12h AM/PM suffix widens the clock slot, so the
-                // search box and monitor band must be re-laid out as well.
-                refresh_topbar_fonts();
-            }
-        }
         settings_layout::SHOW_SECONDS_CHECK => {
-            if let Err(error) = update_config(|document| {
-                document.set_show_seconds(setting_is_checked(hwnd, id))
-            }) {
+            if let Err(error) =
+                update_config(|document| document.set_show_seconds(setting_is_checked(hwnd, id)))
+            {
                 settings_error(hwnd, "设置显示秒", &error);
             } else {
                 refresh_topbar_fonts();
@@ -9585,6 +14728,24 @@ unsafe fn set_topbar_option(hwnd: HWND, key: &str, enabled: bool) {
 unsafe fn invalidate_topbar() {
     let bar = settings_state().bar_hwnd;
     if !bar.is_null() {
+        InvalidateRect(bar, null(), 0);
+    }
+}
+
+/// v2.10.20: re-applies the taskbar-left layout/geometry after a taskbar
+/// display setting changed (width depends on the configured content). In
+/// classic top-bar mode it only repaints.
+unsafe fn refresh_taskbar_left_layout() {
+    let bar = settings_state().bar_hwnd;
+    if bar.is_null() || IsWindow(bar) == 0 {
+        return;
+    }
+    let taskbar_left = settings_state().config.top_bar_on_taskbar_left();
+    if taskbar_left {
+        if let Err(error) = apply_top_bar_position(bar) {
+            log_error(&format!("settings: taskbar-left relayout failed: {error}"));
+        }
+    } else {
         InvalidateRect(bar, null(), 0);
     }
 }
@@ -9860,6 +15021,7 @@ fn apply_loaded_document(document: ConfigDocument) -> Result<(), String> {
     let (bar, registered) = {
         let mut s = settings_state();
         s.config = document;
+        laideskla::native_zone::shell_menu::load_overrides(s.config.shell_context_menu_overrides());
         for (block, _old, fence) in &replacements {
             let positions = config_positions_for_sub(&s.config, *block, fence.sub);
             let entries = list_workspace_entries(&fence.path);
@@ -9880,6 +15042,26 @@ fn apply_loaded_document(document: ConfigDocument) -> Result<(), String> {
         }
         (s.bar_hwnd, s.appbar_registered)
     };
+    let native_sync = replacements.clone();
+    unsafe {
+        for (block, old, fence) in &native_sync {
+            if old.path != fence.path || old.sub != fence.sub {
+                if let Err(error) = shell_host::switch_folder_migrating(
+                    *block,
+                    &fence.path,
+                    fence.locked,
+                    &old.path,
+                ) {
+                    log_error(&format!("native zone config reload block {block}: {error}"));
+                }
+            } else {
+                shell_host::set_locked(*block, fence.locked);
+            }
+            attach_native_view(*block);
+        }
+        // v2.10.0: an imported/restored config may change zoneAlpha.
+        shell_host::set_alpha(settings_state().config.zone_alpha());
+    }
     let show_topbar = settings_state().config.show_topbar();
     unsafe {
         if show_topbar != registered {
@@ -9894,6 +15076,9 @@ fn apply_loaded_document(document: ConfigDocument) -> Result<(), String> {
                     SW_HIDE
                 },
             );
+        }
+        if !bar.is_null() {
+            let _ = apply_top_bar_position(bar);
         }
     }
     let monitor_enabled = settings_state().config.show_monitor();
@@ -9914,7 +15099,10 @@ fn apply_loaded_document(document: ConfigDocument) -> Result<(), String> {
     unsafe {
         for (block, window, hidden) in box_windows {
             if !window.is_null() {
-                ShowWindow(window, if hidden { SW_HIDE } else { SW_SHOWNA });
+                if !hidden {
+                    attach_native_view(block);
+                }
+                show_box_window(window, !hidden);
                 sync_box_tooltips(block);
                 InvalidateRect(window, null(), 0);
             }
@@ -9923,7 +15111,11 @@ fn apply_loaded_document(document: ConfigDocument) -> Result<(), String> {
             let mut s = settings_state();
             s.layout = DesktopLayout::primary(
                 width,
-                if show_topbar { height } else { 0 },
+                if show_topbar && !s.config.top_bar_on_taskbar_left() {
+                    height
+                } else {
+                    0
+                },
                 s.work_bottom,
                 dpi,
             );
@@ -10188,7 +15380,14 @@ fn select_partition(block: u8, sub: u32) -> Result<(), String> {
         .unwrap_or(block != 5);
     let locked = previous.as_ref().map(|fence| fence.locked).unwrap_or(false);
     document.update_fence(block, sub, &part.title, &part.path, hidden, locked);
+    document.set_fence_custom_folder(block, sub, false);
     document.save().map_err(|error| error.to_string())?;
+    // v2.10.0: save the old folder's positions, rebuild the native Shell view
+    // for the new folder and restore its saved positions (locked blocks were
+    // already refused above).
+    if let Err(error) = unsafe { shell_host::switch_folder(block, &part.path, locked) } {
+        return Err(error);
+    }
     let positions = config_positions_for_sub(&document, block, sub);
     let entries = list_workspace_entries(&part.path);
     let (box_hwnd, bar) = {
@@ -10249,6 +15448,7 @@ unsafe fn set_partition_locked(hwnd: HWND, locked: bool) {
     if let Some(box_state) = state().lock().unwrap().boxes.get_mut(&block) {
         box_state.fence.locked = locked;
     }
+    unsafe { shell_host::set_locked(block, locked) };
     invalidate_topbar();
 }
 
@@ -10283,6 +15483,9 @@ unsafe fn set_partition_hidden(hwnd: HWND, hidden: bool) {
         box_state.fence.hidden = hidden;
         (box_state.hwnd, s.bar_hwnd)
     };
+    if !hidden {
+        unsafe { attach_native_view(block) };
+    }
     if !box_hwnd.is_null() {
         show_box_window(box_hwnd, !hidden);
     }
@@ -10383,6 +15586,9 @@ fn rename_current_partition(title: &str) -> Result<(), String> {
         return Err(format!("目标名称已存在，不会覆盖：{}", target.display()));
     }
     fs::rename(&old.path, &target).map_err(|error| error.to_string())?;
+    let old_path_for_switch = old.path.clone();
+    let locked_for_switch = old.locked;
+    let target_for_switch = target.clone();
     let mut document = state().lock().unwrap().config.clone();
     document.update_fence(
         block,
@@ -10413,6 +15619,17 @@ fn rename_current_partition(title: &str) -> Result<(), String> {
         (box_state.hwnd, s.bar_hwnd)
     };
     unsafe {
+        // v2.10.0: the folder was renamed — rebuild the native view on the
+        // new path, migrating its saved icon positions to the new folder key.
+        if let Err(error) = shell_host::switch_folder_migrating(
+            block,
+            &target_for_switch,
+            locked_for_switch,
+            &old_path_for_switch,
+        ) {
+            log_error(&format!("native zone rename block {block}: {error}"));
+        }
+        attach_native_view(block);
         if !box_hwnd.is_null() {
             sync_box_tooltips(block);
             InvalidateRect(box_hwnd, null(), 0);
@@ -10449,6 +15666,7 @@ fn change_partition_root(new_root: &std::path::Path) -> Result<(), String> {
     if replacements.is_empty() {
         return Err("当前没有可切换的分区窗口".into());
     }
+    let native_sync = replacements.clone();
     let bar = state().lock().unwrap().bar_hwnd;
     let watcher = if bar.is_null() {
         None
@@ -10468,6 +15686,7 @@ fn change_partition_root(new_root: &std::path::Path) -> Result<(), String> {
             old.hidden,
             old.locked,
         );
+        document.set_fence_custom_folder(*block, part.id.sub, false);
     }
     document.set_option_string("partitionRoot", &new_root.to_string_lossy());
     if let Err(error) = document.save() {
@@ -10500,9 +15719,19 @@ fn change_partition_root(new_root: &std::path::Path) -> Result<(), String> {
     }
     unsafe {
         drop(old_watcher);
+        for (block, old, part) in &native_sync {
+            if old.path != part.path {
+                if let Err(error) =
+                    shell_host::switch_folder_migrating(*block, &part.path, old.locked, &old.path)
+                {
+                    log_error(&format!("native zone root change block {block}: {error}"));
+                }
+            }
+            attach_native_view(*block);
+        }
         for (block, window, hidden) in windows {
             if !window.is_null() {
-                ShowWindow(window, if hidden { SW_HIDE } else { SW_SHOWNA });
+                show_box_window(window, !hidden);
                 sync_box_tooltips(block);
                 InvalidateRect(window, null(), 0);
             }
@@ -10668,6 +15897,7 @@ mod settings_window_tests {
                 traffic_popup_hwnd: null_mut(),
                 gpu_popup_hwnd: null_mut(),
                 disk_popup_hwnd: null_mut(),
+                cpu_popup_hwnd: null_mut(),
                 settings_hwnd: null_mut(),
                 monitor: None,
                 tray_registered: false,
@@ -10694,6 +15924,20 @@ mod settings_window_tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// v2.10.11: the status-bar work-partition button must show only the
+    /// sub-partition title (plus 🔒 when locked) — never a trailing `+N`
+    /// overflow suffix (v2.10.0 appended it; it showed as stray text after
+    /// 「工作分区」).
+    #[test]
+    fn topbar_partition_label_has_no_trailing_overflow_text() {
+        assert_eq!(topbar_partition_label("工作分区", false), "工作分区");
+        assert_eq!(topbar_partition_label("工作分区", true), "工作分区 🔒");
+        assert_eq!(topbar_partition_label("游戏", false), "游戏");
+        let label = topbar_partition_label("工作分区", false);
+        assert!(!label.contains('+'), "label={label}");
+        assert_eq!(label.chars().count(), 4);
     }
 
     /// Opens the real settings window on Windows, forces WM_PAINT / WM_DRAWITEM
@@ -10730,31 +15974,63 @@ mod settings_window_tests {
                 let nav = GetDlgItem(hwnd, (SETTINGS_NAV_BASE + index) as i32);
                 assert!(!nav.is_null(), "nav button {index} missing");
             }
-            // UI page combos expose the documented font size presets.
+            // UI page combos expose the documented presets (v2.10.19: the
+            // top-bar font combo 2091 moved to the 「顶部显示」 page).
             rebuild_settings_page(hwnd, laideskla::settings_layout::PAGE_UI);
             UpdateWindow(hwnd);
             pump_messages(80);
             const CB_GETCOUNT: u32 = 0x0146;
-            let topbar_combo = GetDlgItem(hwnd, 2091);
             let settings_combo = GetDlgItem(hwnd, 2093);
-            assert_eq!(
-                SendMessageW(topbar_combo, CB_GETCOUNT, 0, 0),
-                (TOPBAR_FONT_MAX - TOPBAR_FONT_MIN + 1) as isize
-            );
             assert_eq!(
                 SendMessageW(settings_combo, CB_GETCOUNT, 0, 0),
                 (SETTINGS_FONT_MAX - SETTINGS_FONT_MIN + 1) as isize
             );
-            let theme_combo = GetDlgItem(hwnd, 2097);
-            assert_eq!(
-                SendMessageW(theme_combo, CB_GETCOUNT, 0, 0),
-                laideskla::config::THEME_MODES.len() as isize
+            // v2.10.25: 主题模式 is a 3-segment capsule (深色 | 浅色 | 跟随系统)
+            // replacing the old combo 2097.
+            assert!(GetDlgItem(hwnd, 2097).is_null(), "theme combo must be gone");
+            for (id, label) in settings_layout::THEME_SEG_IDS
+                .iter()
+                .zip(["深色", "浅色", "跟随系统"])
+            {
+                let segment = GetDlgItem(hwnd, *id as i32);
+                assert!(!segment.is_null(), "theme segment {id} missing");
+                assert_eq!(settings_control_text(segment), label);
+            }
+            // v2.10.19 / v2.10.25: the 「任务栏显示」 page offers the two layout
+            // options as a 2-segment capsule (上下两行 | 左右分区).
+            rebuild_settings_page(hwnd, laideskla::settings_layout::PAGE_TASKBAR);
+            UpdateWindow(hwnd);
+            pump_messages(40);
+            assert!(
+                GetDlgItem(hwnd, 2148).is_null(),
+                "old layout combo must be gone"
             );
-            // The status-bar page always offers at least the automatic GPU
-            // adapter choice, even without DXGI enumeration results.
+            for (id, label) in settings_layout::TASKBAR_LAYOUT_SEG_IDS
+                .iter()
+                .zip(["上下两行", "左右分区"])
+            {
+                let segment = GetDlgItem(hwnd, *id as i32);
+                assert!(!segment.is_null(), "layout segment {id} missing");
+                assert_eq!(settings_control_text(segment), label);
+            }
+            for (id, label) in settings_layout::TASKBAR_TIME_FORMAT_SEG_IDS
+                .iter()
+                .zip(["24 小时制", "24 小时制+秒", "12 小时制", "12 小时制+秒"])
+            {
+                let segment = GetDlgItem(hwnd, *id as i32);
+                assert!(!segment.is_null(), "time format segment {id} missing");
+                assert_eq!(settings_control_text(segment), label);
+            }
+            // The 顶部显示 page always offers the top-bar font presets and at
+            // least the automatic GPU adapter choice, even without DXGI results.
             rebuild_settings_page(hwnd, laideskla::settings_layout::PAGE_TOPBAR);
             UpdateWindow(hwnd);
             pump_messages(40);
+            let topbar_combo = GetDlgItem(hwnd, 2091);
+            assert_eq!(
+                SendMessageW(topbar_combo, CB_GETCOUNT, 0, 0),
+                (TOPBAR_FONT_MAX - TOPBAR_FONT_MIN + 1) as isize
+            );
             let gpu_combo = GetDlgItem(hwnd, 2099);
             assert!(
                 SendMessageW(gpu_combo, 0x0146, 0, 0) >= 1,
@@ -10766,8 +16042,9 @@ mod settings_window_tests {
                 SendMessageW(disk_combo, 0x0146, 0, 0) >= 1,
                 "disk combo must at least offer 自动"
             );
-            // v2.9.9 (#5196): each monitored item has an owner-drawn two-segment
-            // capsule: left English half (slot id) + right Chinese half (id+100).
+            // v2.10.22 / v2.10.25: a single unified monitor label style
+            // selector (英文 / 中文 / 单字) replaces the four per-item capsules
+            // and is now a 3-segment capsule instead of a combo.
             let class_of = |control: HWND| -> String {
                 let mut buffer = [0u16; 32];
                 let length = GetClassNameW(control, buffer.as_mut_ptr(), buffer.len() as i32).max(0)
@@ -10779,31 +16056,44 @@ mod settings_window_tests {
                 GetWindowRect(control, &mut rect);
                 rect
             };
-            let cpu_cap_en = GetDlgItem(hwnd, 2087);
-            let cpu_cap_zh = GetDlgItem(hwnd, 2187);
-            let mem_cap_en = GetDlgItem(hwnd, 2084);
-            let mem_cap_zh = GetDlgItem(hwnd, 2184);
-            let disk_cap_en = GetDlgItem(hwnd, 2088);
-            let disk_cap_zh = GetDlgItem(hwnd, 2188);
-            let gpu_cap_en = GetDlgItem(hwnd, 2089);
-            let gpu_cap_zh = GetDlgItem(hwnd, 2189);
-            for (control, text) in [
-                (cpu_cap_en, "CPU"),
-                (cpu_cap_zh, "CPU"),
-                (mem_cap_en, "MEM"),
-                (mem_cap_zh, "内存"),
-                (disk_cap_en, "DISK"),
-                (disk_cap_zh, "硬盘"),
-                (gpu_cap_en, "GPU"),
-                (gpu_cap_zh, "显卡"),
-            ] {
-                assert!(!control.is_null(), "capsule half {text} missing");
-                assert_eq!(class_of(control), "Button");
-                assert_eq!(settings_control_text(control), text);
-                assert_eq!(
-                    SendMessageW(control, 0x0146, 0, 0),
-                    0,
-                    "capsules must not be combos"
+            let style_label = GetDlgItem(hwnd, settings_layout::MONITOR_LABEL_STYLE_LABEL as i32);
+            let style_hint = GetDlgItem(hwnd, settings_layout::MONITOR_LABEL_STYLE_HINT as i32);
+            assert!(!style_label.is_null() && !style_hint.is_null());
+            assert!(
+                GetDlgItem(hwnd, 2182).is_null(),
+                "old label style combo must be gone"
+            );
+            assert!(
+                GetDlgItem(hwnd, 2031).is_null(),
+                "old 12h checkbox must be gone"
+            );
+            assert_eq!(settings_control_text(style_label), "监控标签风格");
+            assert_eq!(settings_control_text(style_hint), "顶部与任务栏共用");
+            let style_segments: Vec<HWND> = settings_layout::MONITOR_LABEL_STYLE_SEG_IDS
+                .iter()
+                .map(|id| GetDlgItem(hwnd, *id as i32))
+                .collect();
+            for (segment, label) in style_segments
+                .iter()
+                .zip(["英文", "中文", "单字"])
+            {
+                assert!(!segment.is_null(), "label style segment missing");
+                assert_eq!(class_of(*segment), "Button");
+                assert_eq!(settings_control_text(*segment), label);
+            }
+            // v2.10.25: clock format 12/24 小时制 is a 2-segment capsule too.
+            for (id, label) in settings_layout::CLOCK_FORMAT_SEG_IDS
+                .iter()
+                .zip(["12 小时制", "24 小时制"])
+            {
+                let segment = GetDlgItem(hwnd, *id as i32);
+                assert!(!segment.is_null(), "clock segment {id} missing");
+                assert_eq!(settings_control_text(segment), label);
+            }
+            for capsule_id in [2087i32, 2088, 2089, 2084] {
+                assert!(
+                    GetDlgItem(hwnd, capsule_id).is_null(),
+                    "old per-item capsule {capsule_id} must be gone"
                 );
             }
             // v2.9.9 (#5273/#5276/#5284): clock date format dropdown + 显示秒.
@@ -10851,28 +16141,30 @@ mod settings_window_tests {
             assert_eq!(date_combo_rect.top, seconds_rect.top);
             assert!(date_label_rect.right < date_combo_rect.left);
             assert!(date_combo_rect.right < seconds_rect.left);
-            // Unified monitor columns v2.9.9 (#5196/#5214/#5227):
-            // label x=224 w=44 | capsule x=272 w=120 | 占用 x=404 | 温度 x=504.
+            // v2.10.22 topbar rows: 224 label | 404 占用 | 504 温度 | 604 picker.
             let content_left = rect_of(cpu_label).left;
-            let content_top = rect_of(cpu_label).top - scale(344, 96);
-            for (label, cap_en, cap_zh, usage, temp) in [
-                (cpu_label, cpu_cap_en, cpu_cap_zh, cpu_usage, Some(cpu_temp)),
-                (mem_label, mem_cap_en, mem_cap_zh, mem_usage, None),
-                (disk_label, disk_cap_en, disk_cap_zh, disk_usage, Some(disk_temp)),
-                (gpu_label, gpu_cap_en, gpu_cap_zh, gpu_usage, Some(gpu_temp)),
+            let content_top = rect_of(cpu_label).top - scale(390, 96);
+            let style_label_rect = rect_of(style_label);
+            let style_first_rect = rect_of(style_segments[0]);
+            let style_last_rect = rect_of(style_segments[2]);
+            let style_hint_rect = rect_of(style_hint);
+            assert_eq!(style_label_rect.left - content_left, 0);
+            assert_eq!(style_label_rect.top, style_first_rect.top);
+            assert_eq!(style_first_rect.left - content_left, scale(136, 96));
+            assert_eq!(style_last_rect.right - style_first_rect.left, scale(200, 96));
+            assert_eq!(style_first_rect.top, style_last_rect.top);
+            assert!(style_last_rect.right < style_hint_rect.left);
+            assert!(style_hint_rect.right - content_left <= scale(652, 96));
+            for (label, usage, temp) in [
+                (cpu_label, cpu_usage, Some(cpu_temp)),
+                (mem_label, mem_usage, None),
+                (disk_label, disk_usage, Some(disk_temp)),
+                (gpu_label, gpu_usage, Some(gpu_temp)),
             ] {
                 let label_rect = rect_of(label);
-                let en_rect = rect_of(cap_en);
-                let zh_rect = rect_of(cap_zh);
                 let usage_rect = rect_of(usage);
                 assert_eq!(label_rect.left - content_left, 0);
                 assert_eq!(label_rect.right - label_rect.left, scale(44, 96));
-                assert_eq!(en_rect.left - content_left, scale(48, 96));
-                assert_eq!(en_rect.right - en_rect.left, scale(60, 96));
-                assert_eq!(zh_rect.left, en_rect.right, "capsule halves touch");
-                assert_eq!(zh_rect.right - zh_rect.left, scale(60, 96));
-                assert_eq!(en_rect.top, usage_rect.top);
-                assert_eq!(zh_rect.top, usage_rect.top);
                 assert_eq!(usage_rect.left - content_left, scale(180, 96));
                 assert_eq!(usage_rect.right - usage_rect.left, scale(92, 96));
                 assert_eq!(settings_control_text(usage), "占用");
@@ -10896,35 +16188,37 @@ mod settings_window_tests {
             assert_eq!(up_rect.right - up_rect.left, scale(92, 96));
             assert_eq!(down_rect.right - down_rect.left, scale(92, 96));
             assert!(net_rect.right < up_rect.left);
-            // Pickers: both x=272..876 on their own rows directly below 硬盘/GPU.
+            // Pickers sit on the same row as 硬盘 / GPU at x=604..876 (272 DIP).
             let disk_combo_rect = rect_of(disk_combo);
             let gpu_combo_rect = rect_of(gpu_combo);
-            assert!(disk_combo_rect.top > rect_of(disk_temp).bottom);
-            assert_eq!(disk_combo_rect.left - content_left, scale(48, 96));
+            assert_eq!(disk_combo_rect.top, rect_of(disk_temp).top);
+            assert_eq!(disk_combo_rect.left - content_left, scale(380, 96));
             assert_eq!(disk_combo_rect.right - content_left, scale(652, 96));
-            assert_eq!(disk_combo_rect.right - disk_combo_rect.left, scale(604, 96));
-            assert!(gpu_combo_rect.top > rect_of(gpu_temp).bottom);
-            assert_eq!(gpu_combo_rect.left - content_left, scale(48, 96));
+            assert_eq!(disk_combo_rect.right - disk_combo_rect.left, scale(272, 96));
+            assert_eq!(gpu_combo_rect.top, rect_of(gpu_temp).top);
+            assert_eq!(gpu_combo_rect.left - content_left, scale(380, 96));
             assert_eq!(gpu_combo_rect.right - content_left, scale(652, 96));
-            assert_eq!(gpu_combo_rect.right - gpu_combo_rect.left, scale(604, 96));
+            assert_eq!(gpu_combo_rect.right - gpu_combo_rect.left, scale(272, 96));
             assert_eq!(disk_combo_rect.left, gpu_combo_rect.left);
             assert_eq!(disk_combo_rect.right, gpu_combo_rect.right);
-            // Vertical order: CPU -> 内存 -> 硬盘 -> 显示硬盘 -> GPU -> 显示显卡 -> 刷新.
+            // Vertical order: CPU → 内存 → 硬盘(+picker) → GPU(+picker) → 刷新.
             let order = [
                 rect_of(cpu_usage).top,
                 rect_of(mem_usage).top,
                 rect_of(disk_usage).top,
-                disk_combo_rect.top,
                 rect_of(gpu_usage).top,
-                gpu_combo_rect.top,
                 rect_of(refresh_edit).top,
             ];
-            assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "order {order:?}");
+            assert!(
+                order.windows(2).all(|pair| pair[0] < pair[1]),
+                "order {order:?}"
+            );
+            assert_eq!(disk_combo_rect.top, rect_of(disk_usage).top);
+            assert_eq!(gpu_combo_rect.top, rect_of(gpu_usage).top);
             assert_eq!(rect_of(refresh_edit).left - content_left, scale(180, 96));
-            assert!(rect_of(refresh_edit).bottom - content_top <= scale(600, 96));
-            // Clicking a capsule half saves that item's own label language
-            // immediately; the two halves derive their selected state from the
-            // saved config. Also verify the date format combo and 显示秒.
+            assert!(rect_of(refresh_edit).bottom - content_top <= scale(740, 96));
+            // Unified label style, date format, 显示秒, taskbar display items,
+            // order controls and status-bar position all save immediately.
             {
                 let capsule_dir = std::env::temp_dir().join(format!(
                     "laideskla-settings-capsule-test-{}",
@@ -10945,64 +16239,60 @@ mod settings_window_tests {
                     .source()
                     .expect("temp config document must have a source")
                     .to_path_buf();
-                let saved = |key: &str| -> String {
+                let saved_value = |key: &str| -> serde_json::Value {
                     fs::read_to_string(&config_file)
                         .ok()
                         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
                         .and_then(|value| value.get(key).cloned())
-                        .and_then(|value| match value {
-                            serde_json::Value::String(text) => Some(text),
-                            other => Some(other.to_string()),
-                        })
-                        .unwrap_or_default()
+                        .unwrap_or(serde_json::Value::Null)
                 };
-                assert_eq!(settings_state().config.monitor_item_label_lang("cpu"), "en");
-                assert!(settings_capsule_selected(2087) && !settings_capsule_selected(2187));
-                assert!(settings_capsule_selected(2084) && !settings_capsule_selected(2184));
-                assert!(settings_capsule_selected(2088) && !settings_capsule_selected(2188));
-                assert!(settings_capsule_selected(2089) && !settings_capsule_selected(2189));
-                // Click MEM -> 内存 (right half 2184).
-                SendMessageW(
-                    hwnd,
-                    WM_COMMAND,
-                    (BN_CLICKED << 16) | 2184,
-                    mem_cap_zh as LPARAM,
-                );
-                pump_messages(40);
-                assert_eq!(settings_state().config.monitor_item_label_lang("mem"), "zh");
-                assert_eq!(settings_state().config.monitor_item_label_lang("cpu"), "en");
-                assert_eq!(settings_state().config.monitor_item_label_lang("gpu"), "en");
-                assert!(settings_capsule_selected(2184) && !settings_capsule_selected(2084));
-                assert_eq!(saved("memLabel"), "zh");
-                // Click GPU -> 显卡 (right half 2189), DISK -> 硬盘 (2188), CPU -> CPU zh (2187).
-                for (half_id, control, item, key) in [
-                    (2189, gpu_cap_zh, "gpu", "gpuLabel"),
-                    (2188, disk_cap_zh, "disk", "diskLabel"),
-                    (2187, cpu_cap_zh, "cpu", "cpuLabel"),
-                ] {
+                let saved = |key: &str| -> String {
+                    match saved_value(key) {
+                        serde_json::Value::String(text) => text,
+                        other => other.to_string(),
+                    }
+                };
+                assert_eq!(settings_state().config.monitor_label_style(), "en");
+                // Select 单字极简 (index 2) in the unified style combo.
+                // v2.10.25: click the 单字 segment (index 2) of the label-style
+                // capsule → saves immediately and persists.
+                let click_segment = |hwnd: HWND, id: usize| {
+                    let control = GetDlgItem(hwnd, id as i32);
                     SendMessageW(
                         hwnd,
                         WM_COMMAND,
-                        (BN_CLICKED << 16) | half_id,
+                        (BN_CLICKED << 16) | id,
                         control as LPARAM,
                     );
-                    pump_messages(40);
-                    assert_eq!(settings_state().config.monitor_item_label_lang(item), "zh");
-                    assert_eq!(saved(key), "zh");
-                }
-                // Independent switch back: CPU -> left half 2087 => en only for CPU.
-                SendMessageW(
-                    hwnd,
-                    WM_COMMAND,
-                    (BN_CLICKED << 16) | 2087,
-                    cpu_cap_en as LPARAM,
-                );
+                };
+                click_segment(hwnd, settings_layout::MONITOR_LABEL_STYLE_SEG_IDS[2]);
                 pump_messages(40);
-                assert_eq!(settings_state().config.monitor_item_label_lang("cpu"), "en");
-                assert_eq!(settings_state().config.monitor_item_label_lang("mem"), "zh");
-                assert_eq!(settings_state().config.monitor_item_label_lang("gpu"), "zh");
-                assert_eq!(settings_state().config.monitor_item_label_lang("disk"), "zh");
-                assert_eq!(saved("cpuLabel"), "en");
+                assert_eq!(settings_state().config.monitor_label_style(), "short");
+                assert_eq!(saved("monitorLabelStyle"), "short");
+                for item in ["cpu", "mem", "disk", "gpu"] {
+                    assert_eq!(
+                        settings_state().config.monitor_item_label_lang(item),
+                        "short"
+                    );
+                }
+                // 中文 (index 1), then back to 英文 (index 0).
+                for (index, code) in [(1usize, "zh"), (0usize, "en")] {
+                    click_segment(hwnd, settings_layout::MONITOR_LABEL_STYLE_SEG_IDS[index]);
+                    pump_messages(40);
+                    assert_eq!(settings_state().config.monitor_label_style(), code);
+                    assert_eq!(saved("monitorLabelStyle"), code);
+                }
+                // v2.10.25: 12 小时制 / 24 小时制 capsule saves immediately.
+                click_segment(hwnd, settings_layout::CLOCK_FORMAT_SEG_IDS[0]);
+                pump_messages(40);
+                assert_eq!(settings_state().config.clock_format(), "12h");
+                assert_eq!(saved("clockFormat"), "12h");
+                assert!(settings_segment_selected(settings_layout::CLOCK_FORMAT_SEG_IDS[0]));
+                assert!(!settings_segment_selected(settings_layout::CLOCK_FORMAT_SEG_IDS[1]));
+                click_segment(hwnd, settings_layout::CLOCK_FORMAT_SEG_IDS[1]);
+                pump_messages(40);
+                assert_eq!(settings_state().config.clock_format(), "24h");
+                assert_eq!(saved("clockFormat"), "24h");
                 // Date format combo: select ymd_zh (index 3) and save immediately.
                 SendMessageW(date_combo, CB_SETCURSEL, 3, 0);
                 SendMessageW(
@@ -11034,6 +16324,283 @@ mod settings_window_tests {
                 pump_messages(40);
                 assert!(settings_state().config.show_seconds());
                 assert_eq!(saved("showSeconds"), "true");
+                // v2.10.23: 任务栏显示页 — pill drag-and-drop board replaces the
+                // old display-item checkboxes, order combo/buttons and row checks.
+                rebuild_settings_page(hwnd, laideskla::settings_layout::PAGE_TASKBAR);
+                pump_messages(40);
+                assert!(!settings_state().config.taskbar_left_item("time"));
+                assert!(settings_state().config.taskbar_left_item("version"));
+                assert!(settings_state().config.taskbar_left_item("disk"));
+                let board = GetDlgItem(hwnd, settings_layout::TASKBAR_PILL_BOARD as i32);
+                assert!(!board.is_null(), "pill board control missing");
+                assert_eq!(class_of(board), CLASS_PILL_BOARD);
+                let (board_layout, board_dpi) = pill_board_layout_for(board);
+                let pill_keys: Vec<&str> = board_layout
+                    .pills
+                    .iter()
+                    .map(|pill| pill.key.as_str())
+                    .collect();
+                assert_eq!(
+                    pill_keys,
+                    vec!["version", "cpu", "gpu", "mem", "disk", "netUp", "netDown", "time"]
+                );
+                assert!(
+                    board_layout.pills[1].temp_rect.is_some(),
+                    "CPU pill has [°C]"
+                );
+                assert!(
+                    board_layout.pills[2].temp_rect.is_some(),
+                    "GPU pill has [°C]"
+                );
+                assert!(
+                    board_layout.pills[4].temp_rect.is_some(),
+                    "DISK pill has [°C]"
+                );
+                assert!(board_layout.pills[0].temp_rect.is_none());
+                let press_rect = |rect: pill_board::PillRect| -> LPARAM {
+                    let x = scale(rect.x + rect.w / 2, board_dpi);
+                    let y = scale(rect.y + rect.h / 2, board_dpi);
+                    ((x as u32 & 0xffff) | ((y as u32 & 0xffff) << 16)) as LPARAM
+                };
+                // Click the 时间 capsule body → toggles shown + persists.
+                let time_rect = board_layout
+                    .pills
+                    .iter()
+                    .find(|pill| pill.key == "time")
+                    .map(|pill| pill.rect)
+                    .unwrap();
+                let lp = press_rect(time_rect);
+                SendMessageW(board, WM_LBUTTONDOWN, 0, lp);
+                SendMessageW(board, WM_LBUTTONUP, 0, lp);
+                pump_messages(40);
+                assert!(settings_state().config.taskbar_left_item("time"));
+                assert_eq!(
+                    saved_value("taskbarLeftItems")["time"],
+                    serde_json::json!(true)
+                );
+                // Click again → hidden again.
+                SendMessageW(board, WM_LBUTTONDOWN, 0, lp);
+                SendMessageW(board, WM_LBUTTONUP, 0, lp);
+                pump_messages(40);
+                assert!(!settings_state().config.taskbar_left_item("time"));
+                assert_eq!(
+                    saved_value("taskbarLeftItems")["time"],
+                    serde_json::json!(false)
+                );
+                // Click the disk pill's inner [°C] chip → diskTemp off + persisted
+                // while the disk usage switch stays on.
+                let (board_layout, _) = pill_board_layout_for(board);
+                let disk_chip = board_layout
+                    .pills
+                    .iter()
+                    .find(|pill| pill.key == "disk")
+                    .and_then(|pill| pill.temp_rect)
+                    .unwrap();
+                let lp = press_rect(disk_chip);
+                SendMessageW(board, WM_LBUTTONDOWN, 0, lp);
+                SendMessageW(board, WM_LBUTTONUP, 0, lp);
+                pump_messages(40);
+                assert!(settings_state().config.taskbar_left_item("disk"));
+                assert!(!settings_state().config.taskbar_left_item("diskTemp"));
+                assert_eq!(
+                    saved_value("taskbarLeftItems")["diskTemp"],
+                    serde_json::json!(false)
+                );
+                SendMessageW(board, WM_LBUTTONDOWN, 0, lp);
+                SendMessageW(board, WM_LBUTTONUP, 0, lp);
+                pump_messages(40);
+                assert!(settings_state().config.taskbar_left_item("diskTemp"));
+                // Drag the 版本号 pill to the far right (past 时间) → order persists.
+                let (board_layout, board_dpi) = pill_board_layout_for(board);
+                let version_rect = board_layout
+                    .pills
+                    .iter()
+                    .find(|pill| pill.key == "version")
+                    .map(|pill| pill.rect)
+                    .unwrap();
+                let time_rect = board_layout
+                    .pills
+                    .iter()
+                    .find(|pill| pill.key == "time")
+                    .map(|pill| pill.rect)
+                    .unwrap();
+                let from = press_rect(version_rect);
+                let to_x = scale(time_rect.right() + 4, board_dpi);
+                let to_y = scale(time_rect.y + time_rect.h / 2, board_dpi);
+                let to = ((to_x as u32 & 0xffff) | ((to_y as u32 & 0xffff) << 16)) as LPARAM;
+                SendMessageW(board, WM_LBUTTONDOWN, 0, from);
+                SendMessageW(board, WM_MOUSEMOVE, 0, to);
+                SendMessageW(board, WM_LBUTTONUP, 0, to);
+                pump_messages(40);
+                let moved_pills = settings_state().config.taskbar_pill_order();
+                assert_eq!(moved_pills.last().map(String::as_str), Some("version"));
+                assert_eq!(
+                    saved_value("taskbarItemOrder")
+                        .as_array()
+                        .and_then(|items| items.last()),
+                    Some(&serde_json::json!("version"))
+                );
+                // Restore the default order for the remaining checks.
+                update_config(|document| {
+                    let defaults: Vec<String> = laideskla::config::TASKBAR_PILL_ORDER_DEFAULT
+                        .iter()
+                        .map(|key| (*key).to_owned())
+                        .collect();
+                    document.set_taskbar_pill_order(&defaults);
+                })
+                .unwrap();
+                // 显示分区名 switch in section ①.
+                let zones_check = GetDlgItem(hwnd, settings_layout::TASKBAR_ZONES_CHECK as i32);
+                assert!(!zones_check.is_null(), "显示分区名 checkbox missing");
+                SendMessageW(
+                    hwnd,
+                    WM_COMMAND,
+                    (BN_CLICKED << 16) | settings_layout::TASKBAR_ZONES_CHECK,
+                    zones_check as LPARAM,
+                );
+                pump_messages(40);
+                assert!(!settings_state().config.taskbar_left_item("zones"));
+                assert_eq!(
+                    saved_value("taskbarLeftItems")["zones"],
+                    serde_json::json!(false)
+                );
+                SendMessageW(
+                    hwnd,
+                    WM_COMMAND,
+                    (BN_CLICKED << 16) | settings_layout::TASKBAR_ZONES_CHECK,
+                    zones_check as LPARAM,
+                );
+                pump_messages(40);
+                assert!(settings_state().config.taskbar_left_item("zones"));
+                // v2.10.25: taskbar layout / zone name / time format capsules
+                // save immediately (they replaced the three dropdowns).
+                click_segment(hwnd, settings_layout::TASKBAR_NAME_SEG_IDS[1]);
+                pump_messages(40);
+                assert_eq!(settings_state().config.taskbar_zone_name_mode(), "short");
+                assert_eq!(saved("taskbarZoneNameMode"), "short");
+                click_segment(hwnd, settings_layout::TASKBAR_NAME_SEG_IDS[0]);
+                pump_messages(40);
+                assert_eq!(settings_state().config.taskbar_zone_name_mode(), "full");
+                click_segment(hwnd, settings_layout::TASKBAR_TIME_FORMAT_SEG_IDS[1]);
+                pump_messages(40);
+                assert_eq!(settings_state().config.taskbar_time_format(), "24h_s");
+                assert_eq!(saved("taskbarTimeFormat"), "24h_s");
+                click_segment(hwnd, settings_layout::TASKBAR_TIME_FORMAT_SEG_IDS[3]);
+                pump_messages(40);
+                assert_eq!(settings_state().config.taskbar_time_format(), "12h_s");
+                click_segment(hwnd, settings_layout::TASKBAR_TIME_FORMAT_SEG_IDS[0]);
+                pump_messages(40);
+                assert_eq!(settings_state().config.taskbar_time_format(), "24h");
+                click_segment(hwnd, settings_layout::TASKBAR_LAYOUT_SEG_IDS[1]);
+                pump_messages(40);
+                assert_eq!(settings_state().config.taskbar_left_layout(), "split");
+                assert_eq!(saved("taskbarLeftLayout"), "split");
+                // The layout click rebuilt the page: re-fetch and switch back.
+                click_segment(hwnd, settings_layout::TASKBAR_LAYOUT_SEG_IDS[0]);
+                pump_messages(40);
+                assert_eq!(settings_state().config.taskbar_left_layout(), "stacked");
+                // Three font segment combos offer the 7 presets and save at once.
+                for (combo_id, key, pick, expected) in [
+                    (
+                        settings_layout::TASKBAR_VERSION_FONT_COMBO,
+                        "taskbarVersionFontSize",
+                        3usize,
+                        16i32,
+                    ),
+                    (
+                        settings_layout::TASKBAR_MONITOR_FONT_COMBO,
+                        "taskbarMonitorFontSize",
+                        4usize,
+                        18i32,
+                    ),
+                    (
+                        settings_layout::TASKBAR_ZONE_FONT_COMBO,
+                        "taskbarZoneFontSize",
+                        5usize,
+                        22i32,
+                    ),
+                ] {
+                    let combo = GetDlgItem(hwnd, combo_id as i32);
+                    assert!(!combo.is_null(), "font segment combo {combo_id} missing");
+                    assert_eq!(
+                        SendMessageW(combo, 0x0146, 0, 0),
+                        laideskla::config::TASKBAR_SEGMENT_FONT_OPTIONS.len() as isize
+                    );
+                    SendMessageW(combo, CB_SETCURSEL, pick, 0);
+                    SendMessageW(
+                        hwnd,
+                        WM_COMMAND,
+                        (CBN_SELCHANGE << 16) | combo_id,
+                        combo as LPARAM,
+                    );
+                    pump_messages(40);
+                    assert_eq!(saved_value(key), serde_json::json!(expected));
+                }
+                assert_eq!(settings_state().config.taskbar_version_font_size(), 16);
+                assert_eq!(settings_state().config.taskbar_monitor_font_size(), 18);
+                assert_eq!(settings_state().config.taskbar_zone_font_size(), 22);
+                // Back to 自动填满 (index 0 → 0) for the max-font walk.
+                for combo_id in [
+                    settings_layout::TASKBAR_VERSION_FONT_COMBO,
+                    settings_layout::TASKBAR_MONITOR_FONT_COMBO,
+                    settings_layout::TASKBAR_ZONE_FONT_COMBO,
+                ] {
+                    let combo = GetDlgItem(hwnd, combo_id as i32);
+                    SendMessageW(combo, CB_SETCURSEL, 0, 0);
+                    SendMessageW(
+                        hwnd,
+                        WM_COMMAND,
+                        (CBN_SELCHANGE << 16) | combo_id,
+                        combo as LPARAM,
+                    );
+                }
+                pump_messages(40);
+                assert_eq!(settings_state().config.taskbar_monitor_font_size(), 0);
+                // 状态栏位置 segmented pill lives on the 界面 page.
+                rebuild_settings_page(hwnd, laideskla::settings_layout::PAGE_UI);
+                pump_messages(40);
+                let seg_top = GetDlgItem(hwnd, settings_layout::ZONE_POSITION_SEGMENT as i32);
+                let seg_taskbar = GetDlgItem(hwnd, settings_layout::ZONE_POSITION_SEG_RIGHT as i32);
+                assert!(!seg_top.is_null() && !seg_taskbar.is_null());
+                assert_eq!(settings_control_text(seg_top), "顶部");
+                assert_eq!(settings_control_text(seg_taskbar), "任务栏左侧");
+                assert!(settings_segment_selected(
+                    settings_layout::ZONE_POSITION_SEGMENT
+                ));
+                assert!(!settings_segment_selected(
+                    settings_layout::ZONE_POSITION_SEG_RIGHT
+                ));
+                SendMessageW(
+                    hwnd,
+                    WM_COMMAND,
+                    (BN_CLICKED << 16) | settings_layout::ZONE_POSITION_SEG_RIGHT as usize,
+                    seg_taskbar as LPARAM,
+                );
+                pump_messages(40);
+                assert_eq!(settings_state().config.top_bar_position(), "taskbar-left");
+                assert_eq!(saved("topBarPosition"), "taskbar-left");
+                SendMessageW(
+                    hwnd,
+                    WM_COMMAND,
+                    (BN_CLICKED << 16) | settings_layout::ZONE_POSITION_SEGMENT as usize,
+                    GetDlgItem(hwnd, settings_layout::ZONE_POSITION_SEGMENT as i32) as LPARAM,
+                );
+                pump_messages(40);
+                assert_eq!(settings_state().config.top_bar_position(), "top");
+                // v2.10.25: theme capsule (深色 | 浅色 | 跟随系统) saves immediately.
+                assert!(settings_segment_selected(settings_layout::THEME_SEG_IDS[0]));
+                click_segment(hwnd, settings_layout::THEME_SEG_IDS[1]);
+                pump_messages(40);
+                assert_eq!(settings_state().config.theme_mode(), "light");
+                assert_eq!(saved("themeMode"), "light");
+                assert!(settings_segment_selected(settings_layout::THEME_SEG_IDS[1]));
+                click_segment(hwnd, settings_layout::THEME_SEG_IDS[2]);
+                pump_messages(40);
+                assert_eq!(settings_state().config.theme_mode(), "system");
+                click_segment(hwnd, settings_layout::THEME_SEG_IDS[0]);
+                pump_messages(40);
+                assert_eq!(settings_state().config.theme_mode(), "dark");
+                assert_eq!(saved("themeMode"), "dark");
                 let _ = fs::remove_dir_all(&capsule_dir);
             }
             // Apply the largest sizes in memory, rebuild the navigation and every
@@ -11087,14 +16654,21 @@ mod settings_window_tests {
                     let inset_dip = match slot.kind {
                         laideskla::settings_layout::SlotKind::Check => 29,
                         laideskla::settings_layout::SlotKind::Capsule => 8,
+                        laideskla::settings_layout::SlotKind::Segment => 6,
                         laideskla::settings_layout::SlotKind::Button => 12,
                         laideskla::settings_layout::SlotKind::Combo => 10,
                         laideskla::settings_layout::SlotKind::Edit => 8,
                         laideskla::settings_layout::SlotKind::Label => 0,
+                        laideskla::settings_layout::SlotKind::Board => 0,
                     };
                     // A capsule slot spans both 60 DIP halves; its text is drawn
-                    // inside one half, so measure against the half width.
-                    let slot_w = if slot.kind == laideskla::settings_layout::SlotKind::Capsule {
+                    // inside one half, so measure against the half width. v2.10.25
+                    // capsule segments (except the legacy 2105 zone-position
+                    // slot) are already one segment wide.
+                    let slot_w = if slot.kind == laideskla::settings_layout::SlotKind::Capsule
+                        || (slot.kind == laideskla::settings_layout::SlotKind::Segment
+                            && slot.id == settings_layout::ZONE_POSITION_SEGMENT)
+                    {
                         slot.w / 2
                     } else {
                         slot.w
@@ -11106,6 +16680,19 @@ mod settings_window_tests {
                         "150% dpi max font: page {page} slot {} text {label:?} needs {used_px}px > {available_px}px",
                         slot.id
                     );
+                    if slot.id == settings_layout::ZONE_POSITION_SEGMENT {
+                        let right = GetDlgItem(
+                            hwnd,
+                            settings_layout::ZONE_POSITION_SEG_RIGHT as i32,
+                        );
+                        assert!(!right.is_null(), "zone-position right half missing");
+                        let right_label = settings_control_text(right);
+                        let used_right = measure_text_px(144, size, weight, &right_label);
+                        assert!(
+                            used_right <= available_px,
+                            "150% dpi max font: page {page} zone-position right text {right_label:?} needs {used_right}px > {available_px}px"
+                        );
+                    }
                     if slot.kind == laideskla::settings_layout::SlotKind::Capsule {
                         let right_id = slot.id + laideskla::settings_layout::CAPSULE_RIGHT_OFFSET;
                         let right = GetDlgItem(hwnd, right_id as i32);
@@ -11178,7 +16765,7 @@ mod settings_window_tests {
             // v2.9.6 disk details popup: opens below the bar, paints its empty
             // state (no snapshot yet) and closes through destroy_disk_popup.
             let _ = register_class(instance, CLASS_DISK, Some(disk_popup_proc));
-            show_disk_popup(scale(400, 96));
+            show_disk_popup(scale(400, 96), PopupPlacement::BelowTopBar);
             pump_messages(80);
             let disk_popup = state().lock().unwrap().disk_popup_hwnd;
             assert!(!disk_popup.is_null(), "disk popup handle was not stored");
@@ -11190,6 +16777,35 @@ mod settings_window_tests {
                 state().lock().unwrap().disk_popup_hwnd.is_null(),
                 "disk popup handle must clear on destroy"
             );
+            // v2.10.25 CPU details popup: opens, paints (summary + chart +
+            // stats/note), toggles and closes cleanly.
+            let _ = register_class(instance, CLASS_CPU, Some(cpu_popup_proc));
+            show_cpu_popup(scale(400, 96), PopupPlacement::BelowTopBar);
+            pump_messages(80);
+            let cpu_popup = state().lock().unwrap().cpu_popup_hwnd;
+            assert!(!cpu_popup.is_null(), "cpu popup handle was not stored");
+            UpdateWindow(cpu_popup);
+            pump_messages(40);
+            // A second toggle from the taskbar anchor closes the same popup.
+            toggle_cpu_popup(scale(400, 96), PopupPlacement::AboveTaskbar);
+            pump_messages(80);
+            assert!(
+                state().lock().unwrap().cpu_popup_hwnd.is_null(),
+                "toggling the CPU cell again must close the popup"
+            );
+            // Opening CPU details then GPU details keeps only one popup open.
+            let _ = register_class(instance, CLASS_GPU, Some(gpu_popup_proc));
+            toggle_cpu_popup(scale(400, 96), PopupPlacement::AboveTaskbar);
+            pump_messages(60);
+            toggle_gpu_popup(scale(400, 96), PopupPlacement::AboveTaskbar);
+            pump_messages(60);
+            assert!(state().lock().unwrap().cpu_popup_hwnd.is_null());
+            let gpu_popup = state().lock().unwrap().gpu_popup_hwnd;
+            assert!(!gpu_popup.is_null());
+            UpdateWindow(gpu_popup);
+            pump_messages(40);
+            destroy_gpu_popup(gpu_popup);
+            pump_messages(80);
         }
     }
 
@@ -11203,25 +16819,54 @@ mod settings_window_tests {
 
     #[test]
     fn gpu_popup_height_covers_header_and_every_adapter() {
-        assert_eq!(gpu_popup_height_dip(0), 182);
-        assert_eq!(gpu_popup_height_dip(1), 182);
-        assert_eq!(gpu_popup_height_dip(2), 228);
-        assert_eq!(gpu_popup_height_dip(3), 274);
+        // v2.10.25: + 136 DIP for the real-time temperature curve block.
+        assert_eq!(gpu_popup_height_dip(0), 318);
+        assert_eq!(gpu_popup_height_dip(1), 318);
+        assert_eq!(gpu_popup_height_dip(2), 364);
+        assert_eq!(gpu_popup_height_dip(3), 410);
         assert!(gpu_popup_height_dip(3) > gpu_popup_height_dip(1));
         // Same 46 DIP row stride as the detailed-traffic popup.
-        assert_eq!(traffic_popup_height_dip(2) - traffic_popup_height_dip(1), 46);
+        assert_eq!(
+            traffic_popup_height_dip(2) - traffic_popup_height_dip(1),
+            46
+        );
         assert_eq!(gpu_popup_height_dip(2) - gpu_popup_height_dip(1), 46);
+        // The curve block sits above the adapter list (title 12 + summary 40
+        // + chart block 72..192 + separator 204 + list heading 212 + one row
+        // 236..282 + footer 286..306 + 12 margin) so it never overlaps the rows.
+        assert_eq!(gpu_popup_height_dip(1), 272 + 46);
+        assert_eq!(
+            gpu_popup_height_dip(1),
+            72 + (20 + POPUP_CHART_HEIGHT_DIP + 4 + 18) + 12 + 8 + 20 + 4 + 46 + 4 + 20 + 12
+        );
+        assert_eq!(POPUP_CHART_HEIGHT_DIP, 78);
     }
 
     #[test]
     fn disk_popup_height_covers_header_rates_and_every_volume() {
-        assert_eq!(disk_popup_height_dip(0), 212);
-        assert_eq!(disk_popup_height_dip(1), 212);
-        assert_eq!(disk_popup_height_dip(2), 258);
-        assert_eq!(disk_popup_height_dip(3), 304);
+        // v2.10.25: + 124 DIP for the real-time temperature curve block.
+        assert_eq!(disk_popup_height_dip(0), 336);
+        assert_eq!(disk_popup_height_dip(1), 336);
+        assert_eq!(disk_popup_height_dip(2), 382);
+        assert_eq!(disk_popup_height_dip(3), 428);
         assert!(disk_popup_height_dip(3) > disk_popup_height_dip(1));
         // Same 46 DIP row stride as the detailed-traffic and GPU popups.
         assert_eq!(disk_popup_height_dip(2) - disk_popup_height_dip(1), 46);
+        assert_eq!(disk_popup_height_dip(1), 290 + 46);
+        assert_eq!(
+            disk_popup_height_dip(1),
+            90 + (20 + POPUP_CHART_HEIGHT_DIP + 4 + 18) + 12 + 8 + 20 + 4 + 46 + 4 + 20 + 12
+        );
+    }
+
+    #[test]
+    fn cpu_popup_height_covers_summary_curve_stats_and_note() {
+        // Title 12..34, summary 40..62, chart heading 78..96, chart 98..176,
+        // stats 180..198, note 204..222, bottom margin 10 → 232 DIP.
+        assert_eq!(cpu_popup_height_dip(), 232);
+        assert_eq!(CPU_POPUP_WIDTH_DIP, 420);
+        assert!(cpu_popup_height_dip() > 98 + POPUP_CHART_HEIGHT_DIP);
+        assert!(cpu_popup_height_dip() >= 204 + 18 + 10);
     }
 
     #[test]
@@ -11240,30 +16885,58 @@ mod settings_window_tests {
         // v2.9.9 (#5273/#5276/#5284): year formats and seconds widen the clock
         // slot and push the whole right cluster / monitor band left together.
         for base in TOPBAR_FONT_MIN..=TOPBAR_FONT_MAX {
-            let dot = monitor_bar::topbar_clock_width(base, false, monitor_bar::DateFormat::Dot, false);
-            let ymd = monitor_bar::topbar_clock_width(base, false, monitor_bar::DateFormat::YmdZh, false);
-            let secs = monitor_bar::topbar_clock_width(base, false, monitor_bar::DateFormat::Dot, true);
-            let all = monitor_bar::topbar_clock_width(base, true, monitor_bar::DateFormat::YmdZh, true);
-            assert_eq!(ymd - dot, (48 * base + 6) / 13, "year format width at base {base}");
-            assert_eq!(secs - dot, (28 * base + 6) / 13, "seconds width at base {base}");
+            let dot =
+                monitor_bar::topbar_clock_width(base, false, monitor_bar::DateFormat::Dot, false);
+            let ymd =
+                monitor_bar::topbar_clock_width(base, false, monitor_bar::DateFormat::YmdZh, false);
+            let secs =
+                monitor_bar::topbar_clock_width(base, false, monitor_bar::DateFormat::Dot, true);
+            let all =
+                monitor_bar::topbar_clock_width(base, true, monitor_bar::DateFormat::YmdZh, true);
+            assert_eq!(
+                ymd - dot,
+                (48 * base + 6) / 13,
+                "year format width at base {base}"
+            );
+            assert_eq!(
+                secs - dot,
+                (28 * base + 6) / 13,
+                "seconds width at base {base}"
+            );
             assert!(ymd > dot && secs > dot);
             if base == 13 {
                 assert!(ymd - dot >= 40 && secs - dot >= 28);
             }
             assert!(all > ymd && all > secs);
-            let right_dot = bar_monitor_right(1920, 96, base, false, monitor_bar::DateFormat::Dot, false, true);
-            let right_all = bar_monitor_right(1920, 96, base, true, monitor_bar::DateFormat::YmdZh, true, true);
+            let right_dot = bar_monitor_right(
+                1920,
+                96,
+                base,
+                false,
+                monitor_bar::DateFormat::Dot,
+                false,
+                true,
+            );
+            let right_all = bar_monitor_right(
+                1920,
+                96,
+                base,
+                true,
+                monitor_bar::DateFormat::YmdZh,
+                true,
+                true,
+            );
             assert_eq!(right_dot - right_all, all - dot);
             let left = bar_monitor_left(1920, 96, base);
-            assert!(right_all > left, "clock must never overlap the monitor band");
+            assert!(
+                right_all > left,
+                "clock must never overlap the monitor band"
+            );
         }
         // 100% and 150% DPI: the monitor band fits between partition buttons
         // and version slot for every clock style, with the search box shown or
         // hidden, and the fixed-width line is centred in it.
-        let formats = [
-            monitor_bar::DateFormat::Dot,
-            monitor_bar::DateFormat::YmdZh,
-        ];
+        let formats = [monitor_bar::DateFormat::Dot, monitor_bar::DateFormat::YmdZh];
         for (width, dpi) in [(1920, 96), (2560, 144)] {
             for base in [TOPBAR_FONT_MIN, 13, TOPBAR_FONT_MAX] {
                 for date_format in formats {

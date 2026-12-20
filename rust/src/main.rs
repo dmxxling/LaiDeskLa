@@ -3,12 +3,14 @@
 use laideskla::{config::ConfigDocument, selftest};
 #[cfg(any(windows, test))]
 mod bounded_cache;
-pub(crate) const VERSION_LABEL: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+pub(crate) use laideskla::VERSION_LABEL;
 
 #[cfg(windows)]
 mod theme;
 #[cfg(windows)]
 mod win32_host;
+#[cfg(windows)]
+mod win32_icon_repair;
 #[cfg(windows)]
 mod win32_menu;
 #[cfg(windows)]

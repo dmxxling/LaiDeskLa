@@ -1,20 +1,29 @@
 pub mod config;
 pub mod file_ops;
 pub mod geometry;
+pub mod icon_repair;
 pub mod layout;
 pub mod logging;
 pub mod messages;
 pub mod monitor;
+pub mod native_zone;
 pub mod partitions;
+pub mod pill_board;
 pub mod recovery;
 pub mod search;
 pub mod settings_layout;
 pub mod shortcuts;
+pub mod ui_watchdog;
 
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Compile-time version label (`v` + `Cargo.toml` version), e.g. `v2.10.11`.
+/// Shared by the binary (status bar / settings) and the library layout code
+/// that reserves the status-bar version slot (`monitor::bar`).
+pub const VERSION_LABEL: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 /// Returns the number of complete icon rows that fit under the legacy C# rule.
 pub fn visible_grid_rows(box_height_dip: f64, cell_height_dip: f64) -> usize {

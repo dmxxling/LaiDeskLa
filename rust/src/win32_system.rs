@@ -1,5 +1,6 @@
 #![cfg(windows)]
 
+use std::collections::BTreeMap;
 use std::env;
 use std::mem::{size_of, zeroed};
 use std::os::windows::process::CommandExt;
@@ -39,7 +40,10 @@ pub(crate) const MENU_TOGGLE_MONITOR: u32 = 0x5005;
 pub(crate) const MENU_SETTINGS: u32 = 0x5006;
 pub(crate) const MENU_TOGGLE_WATCHDOG: u32 = 0x5007;
 pub(crate) const MENU_SHORTCUT_REVIEW: u32 = 0x5008;
+pub(crate) const MENU_REPAIR_ICONS: u32 = 0x500A;
 pub(crate) const MENU_ABOUT: u32 = 0x5009;
+/// v2.10.22: one-click toggle between full zone names and 2-character names.
+pub(crate) const MENU_TOGGLE_ZONE_NAME: u32 = 0x500B;
 
 /// True when Windows is set to dark app mode (`AppsUseLightTheme` = 0).
 /// Missing/unreadable registry values fall back to dark, the app's default.
@@ -375,8 +379,10 @@ pub enum TrayAction {
     ToggleWatchdog,
     ToggleAutoStart,
     ShortcutReview,
+    RepairBrokenIcons,
     OpenSettings,
     OpenAbout,
+    ToggleZoneName,
     Exit,
     None,
 }
@@ -388,19 +394,76 @@ pub fn tray_menu_entries(
     dividers_shown: bool,
     monitor_shown: bool,
     watchdog_enabled: bool,
+    visible: &BTreeMap<String, bool>,
+    zone_name_short: bool,
 ) -> Vec<MenuEntry> {
-    vec![
-        MenuEntry::item(MENU_TOGGLE_BAR, "显示/隐藏顶栏"),
-        MenuEntry::check(MENU_TOGGLE_DIVIDERS, "分割线", dividers_shown),
-        MenuEntry::check(MENU_TOGGLE_MONITOR, "系统监控", monitor_shown),
-        MenuEntry::check(MENU_TOGGLE_WATCHDOG, "崩溃后自动恢复", watchdog_enabled),
-        MenuEntry::check(MENU_TOGGLE_AUTOSTART, "自启动", auto_start_enabled()),
-        MenuEntry::separator(),
-        MenuEntry::item(MENU_SHORTCUT_REVIEW, "快捷方式复查"),
-        MenuEntry::item(MENU_SETTINGS, "设置"),
-        MenuEntry::item(MENU_ABOUT, "关于"),
-        MenuEntry::item(MENU_EXIT, "退出"),
-    ]
+    // v2.10.16: filtered by persisted per-item visibility (`contextMenu` in
+    // config.json). `settings` and `exit` are always shown even if the map
+    // marks them hidden (no lockout). A separator is emitted only when both
+    // groups are non-empty. Missing keys default to visible so direct callers
+    // without a config map keep the full legacy menu.
+    let shown = |key: &str| -> bool { visible.get(key).copied().unwrap_or(true) };
+    let mut group_one = Vec::new();
+    if shown("toggleBar") {
+        group_one.push(MenuEntry::item(MENU_TOGGLE_BAR, "显示/隐藏顶栏"));
+    }
+    if shown("dividers") {
+        group_one.push(MenuEntry::check(
+            MENU_TOGGLE_DIVIDERS,
+            "分割线",
+            dividers_shown,
+        ));
+    }
+    if shown("monitor") {
+        group_one.push(MenuEntry::check(
+            MENU_TOGGLE_MONITOR,
+            "系统监控",
+            monitor_shown,
+        ));
+    }
+    // v2.10.22: quick full / 2-character zone-name toggle, always available in
+    // the shared menu (tray, top-bar label and taskbar-left right-click).
+    group_one.push(MenuEntry::item(
+        MENU_TOGGLE_ZONE_NAME,
+        if zone_name_short {
+            "分区名：切换为全称"
+        } else {
+            "分区名：切换为 2 字"
+        },
+    ));
+    if shown("watchdog") {
+        group_one.push(MenuEntry::check(
+            MENU_TOGGLE_WATCHDOG,
+            "崩溃后自动恢复",
+            watchdog_enabled,
+        ));
+    }
+    if shown("autostart") {
+        group_one.push(MenuEntry::check(
+            MENU_TOGGLE_AUTOSTART,
+            "自启动",
+            auto_start_enabled(),
+        ));
+    }
+    let mut group_two = Vec::new();
+    if shown("shortcutReview") {
+        group_two.push(MenuEntry::item(MENU_SHORTCUT_REVIEW, "快捷方式复查"));
+    }
+    if shown("repairIcons") {
+        group_two.push(MenuEntry::item(MENU_REPAIR_ICONS, "修复失效图标"));
+    }
+    // Locked entries are always present regardless of the map value.
+    group_two.push(MenuEntry::item(MENU_SETTINGS, "设置"));
+    if shown("about") {
+        group_two.push(MenuEntry::item(MENU_ABOUT, "关于"));
+    }
+    group_two.push(MenuEntry::item(MENU_EXIT, "退出"));
+    let mut entries = group_one;
+    if !entries.is_empty() && !group_two.is_empty() {
+        entries.push(MenuEntry::separator());
+    }
+    entries.extend(group_two);
+    entries
 }
 
 pub fn tray_action_from_id(id: Option<u32>) -> TrayAction {
@@ -411,8 +474,10 @@ pub fn tray_action_from_id(id: Option<u32>) -> TrayAction {
         Some(MENU_TOGGLE_WATCHDOG) => TrayAction::ToggleWatchdog,
         Some(MENU_TOGGLE_AUTOSTART) => TrayAction::ToggleAutoStart,
         Some(MENU_SHORTCUT_REVIEW) => TrayAction::ShortcutReview,
+        Some(MENU_REPAIR_ICONS) => TrayAction::RepairBrokenIcons,
         Some(MENU_SETTINGS) => TrayAction::OpenSettings,
         Some(MENU_ABOUT) => TrayAction::OpenAbout,
+        Some(MENU_TOGGLE_ZONE_NAME) => TrayAction::ToggleZoneName,
         Some(MENU_EXIT) => TrayAction::Exit,
         _ => TrayAction::None,
     }
@@ -483,7 +548,17 @@ unsafe fn show_tray_menu_at(
     monitor_shown: bool,
     watchdog_enabled: bool,
 ) -> TrayAction {
-    let entries = tray_menu_entries(dividers_shown, monitor_shown, watchdog_enabled);
+    let config = ConfigDocument::load_default();
+    let visible = config.context_menu_items();
+    let zone_name_short =
+        config.taskbar_zone_name_mode() == laideskla::config::TASKBAR_ZONE_NAME_SHORT;
+    let entries = tray_menu_entries(
+        dividers_shown,
+        monitor_shown,
+        watchdog_enabled,
+        &visible,
+        zone_name_short,
+    );
     tray_action_from_id(win32_menu::show_menu(hwnd, &entries, placement))
 }
 
@@ -571,7 +646,8 @@ mod tests {
 
     #[test]
     fn shared_menu_lists_shortcut_review_for_tray_and_left_label() {
-        let entries = tray_menu_entries(true, true, false);
+        // Empty visibility map = legacy full menu (every key defaults visible).
+        let entries = tray_menu_entries(true, true, false, &BTreeMap::new(), false);
         let labels: Vec<&str> = entries.iter().filter_map(MenuEntry::label).collect();
         assert_eq!(
             labels,
@@ -579,9 +655,11 @@ mod tests {
                 "显示/隐藏顶栏",
                 "分割线",
                 "系统监控",
+                "分区名：切换为 2 字",
                 "崩溃后自动恢复",
                 "自启动",
                 "快捷方式复查",
+                "修复失效图标",
                 "设置",
                 "关于",
                 "退出",
@@ -589,6 +667,11 @@ mod tests {
         );
         let ids: Vec<u32> = entries.iter().filter_map(MenuEntry::id).collect();
         assert!(ids.contains(&MENU_SHORTCUT_REVIEW));
+        assert!(ids.contains(&MENU_REPAIR_ICONS));
+        assert_eq!(
+            tray_action_from_id(Some(MENU_REPAIR_ICONS)),
+            TrayAction::RepairBrokenIcons
+        );
         assert_eq!(
             tray_action_from_id(Some(MENU_SHORTCUT_REVIEW)),
             TrayAction::ShortcutReview
@@ -604,13 +687,96 @@ mod tests {
         assert!(ids.contains(&MENU_ABOUT));
         let about = tray_action_from_id(Some(MENU_ABOUT));
         assert_eq!(about, TrayAction::OpenAbout);
-        // All shared-menu ids are unique and inside the 0x5001..=0x5009 range.
+        // All shared-menu ids are unique and inside the 0x5001..=0x500A range.
         let mut unique = ids.clone();
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(unique.len(), ids.len());
-        assert_eq!(ids.len(), 9);
+        assert_eq!(ids.len(), 11);
+        assert!(ids.iter().all(|id| (0x5001..=0x500B).contains(id)));
+        assert_eq!(
+            tray_action_from_id(Some(MENU_TOGGLE_ZONE_NAME)),
+            TrayAction::ToggleZoneName
+        );
+        // Label reflects the current zone-name mode.
+        let short_entries = tray_menu_entries(true, true, false, &BTreeMap::new(), true);
+        assert!(short_entries
+            .iter()
+            .any(|entry| entry.label() == Some("分区名：切换为全称")));
         assert_eq!(tray_action_from_id(Some(MENU_EXIT)), TrayAction::Exit);
         assert_eq!(tray_action_from_id(None), TrayAction::None);
+    }
+
+    #[test]
+    fn v21016_default_trimmed_menu_shows_common_items_and_locks_settings_exit() {
+        let visible = ConfigDocument::from_value(serde_json::json!({})).context_menu_items();
+        let entries = tray_menu_entries(true, true, false, &visible, false);
+        let labels: Vec<&str> = entries.iter().filter_map(MenuEntry::label).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "显示/隐藏顶栏",
+                "分割线",
+                "系统监控",
+                "分区名：切换为 2 字",
+                "自启动",
+                "设置",
+                "退出"
+            ]
+        );
+        let ids: Vec<u32> = entries.iter().filter_map(MenuEntry::id).collect();
+        assert!(ids.contains(&MENU_SETTINGS));
+        assert!(ids.contains(&MENU_EXIT));
+        assert!(!ids.contains(&MENU_ABOUT));
+        assert!(!ids.contains(&MENU_SHORTCUT_REVIEW));
+        assert!(!ids.contains(&MENU_REPAIR_ICONS));
+        assert!(!ids.contains(&MENU_TOGGLE_WATCHDOG));
+        // Even a map that marks settings/exit hidden keeps them (no lockout).
+        let mut hacked = BTreeMap::new();
+        hacked.insert("settings".to_owned(), false);
+        hacked.insert("exit".to_owned(), false);
+        for key in [
+            "toggleBar",
+            "dividers",
+            "monitor",
+            "autostart",
+            "watchdog",
+            "shortcutReview",
+            "repairIcons",
+            "about",
+        ] {
+            hacked.insert(key.to_owned(), false);
+        }
+        let entries = tray_menu_entries(true, true, true, &hacked, false);
+        let labels: Vec<&str> = entries.iter().filter_map(MenuEntry::label).collect();
+        assert_eq!(labels, vec!["分区名：切换为 2 字", "设置", "退出"]);
+        // Enabling only a tool item still yields no stray separator.
+        let mut one_tool = BTreeMap::new();
+        for key in [
+            "toggleBar",
+            "dividers",
+            "monitor",
+            "autostart",
+            "watchdog",
+            "repairIcons",
+            "about",
+        ] {
+            one_tool.insert(key.to_owned(), false);
+        }
+        one_tool.insert("shortcutReview".to_owned(), true);
+        let entries = tray_menu_entries(true, true, true, &one_tool, false);
+        let labels: Vec<&str> = entries.iter().filter_map(MenuEntry::label).collect();
+        assert_eq!(
+            labels,
+            vec!["分区名：切换为 2 字", "快捷方式复查", "设置", "退出"]
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| matches!(entry, MenuEntry::Separator))
+                .count(),
+            1,
+            "one separator between the always-present quick toggle and tools"
+        );
     }
 }

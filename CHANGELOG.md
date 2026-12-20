@@ -31,3 +31,6 @@
 - 分割线托盘开关（config `showDividers`，默认显示）
 - 配置 `%AppData%\LaiDeskLa\config.json`，旧配置自动迁移；首跑自建编号分区
 - 单文件 exe 约 0.9 MB，运行工作集约 27 MB
+
+## v2.10.25
+原生文件夹分区、任务栏状态栏、监控胶囊排序与温度曲线。

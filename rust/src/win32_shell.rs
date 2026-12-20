@@ -1217,6 +1217,9 @@ pub fn start_drag_files(hwnd: HWND, paths: &[PathBuf]) -> Result<u32, String> {
     }
 }
 
+/// Single-path recycle-bin delete wrapper (kept as the public convenience API;
+/// the review dialogs call [`delete_items_to_recycle_bin`] directly).
+#[allow(dead_code)]
 pub fn delete_to_recycle_bin(path: &Path) -> io::Result<()> {
     delete_items_to_recycle_bin(&[path.to_path_buf()])
 }

@@ -20,9 +20,12 @@
 pub mod acpi_temp;
 pub mod aggregate;
 pub mod bar;
+pub mod chart;
 pub mod disk_temp;
+pub mod history;
 pub mod model;
 pub mod net;
+pub mod repaint;
 
 #[cfg(windows)]
 pub mod collector;
@@ -106,10 +109,34 @@ pub fn latest() -> Option<Snapshot> {
     snapshot.sampled.then(|| snapshot.clone())
 }
 
+fn history_cell() -> &'static Mutex<history::History> {
+    static HISTORY: OnceLock<Mutex<history::History>> = OnceLock::new();
+    HISTORY.get_or_init(|| Mutex::new(history::History::default()))
+}
+
+/// v2.10.25: snapshot of the recent monitor history (last 60 samples) for the
+/// CPU / GPU / disk detail popups' real-time temperature curves.
+pub fn history() -> history::History {
+    history_cell()
+        .lock()
+        .map(|cell| cell.clone())
+        .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+}
+
+/// v2.10.25: records one published frame in the history ring buffer.
+#[cfg(any(windows, test))]
+fn record_history(snapshot: &Snapshot) {
+    let sample = history::MonitorSample::from_snapshot(snapshot);
+    if let Ok(mut cell) = history_cell().lock() {
+        cell.push(sample);
+    }
+}
+
 /// Store a frame for the UI (sampling thread, and the test that covers it).
 #[cfg(any(windows, test))]
 fn publish(mut snapshot: Snapshot) {
     snapshot.sampled = true;
+    record_history(&snapshot);
     if let Ok(mut cell) = latest_cell().lock() {
         *cell = snapshot;
     }
@@ -125,6 +152,8 @@ mod tests {
         publish(Snapshot::default());
         let published = latest().expect("a published frame is visible");
         assert!(published.sampled);
+        // v2.10.25: every published frame also lands in the history ring.
+        assert!(!super::history().is_empty());
     }
 
     #[test]
