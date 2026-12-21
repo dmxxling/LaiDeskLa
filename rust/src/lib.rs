@@ -108,7 +108,7 @@ pub fn selftest() -> Result<(), String> {
         shortcuts::ShortcutRecord {
             path: PathBuf::from("desktop-copy.lnk"),
             display: "desktop-copy".into(),
-            target: "c:/apps/cue.exe".into(),
+            target: "c:/apps/appa.exe".into(),
             arguments: "--profile work".into(),
             is_desktop: true,
         },
