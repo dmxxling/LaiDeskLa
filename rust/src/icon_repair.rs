@@ -1674,7 +1674,7 @@ mod tests {
         assert!(is_focus_icon_name(r"C:\Desktop\2.1.系统工具\Aida64.lnk"));
         assert!(is_focus_icon_name(r"C:\x\VIRTUALBOX.lnk"));
         assert!(is_focus_icon_name(r"C:\x\Sandboxie-Plus.lnk"));
-        assert!(is_focus_icon_name(r"C:\x\AppC.lnk"));
+        assert!(is_focus_icon_name(r"C:\x\muse.lnk"));
         assert!(is_focus_icon_name(r"C:\x\MUSE-Desktop.lnk"));
         assert!(is_focus_icon_name(r"C:\Desktop\AirPods.lnk"));
         assert!(is_focus_icon_name(r"C:\x\AIRPODS PRO.lnk"));
