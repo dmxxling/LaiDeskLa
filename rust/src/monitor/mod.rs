@@ -21,6 +21,7 @@ pub mod acpi_temp;
 pub mod aggregate;
 pub mod bar;
 pub mod chart;
+pub mod cpu_temp;
 pub mod disk_temp;
 pub mod history;
 pub mod model;

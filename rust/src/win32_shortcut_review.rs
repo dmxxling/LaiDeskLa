@@ -617,7 +617,7 @@ pub fn icon_opaque_pixels(icon: usize) -> Option<usize> {
 /// SHGetFileInfo(SHGFI_PIDL) instead returns the generic white
 /// document icon for these targets -- non-transparent, so the blank
 /// check passed and it got cached (2026-12-17: only PWA icons came
-/// back, App/App/ChatGPT/App stayed blank documents).
+/// back, AppA/AppC/ChatGPT/AppB stayed blank documents).
 unsafe fn pidl_image_factory_icon(pidl: *mut c_void, size_px: i32) -> Option<usize> {
     pidl_image_factory_icon_flags(pidl, size_px, 0x4 | 0x1)
 }
@@ -665,7 +665,7 @@ unsafe fn pidl_image_factory_icon_flags(
         // CreateBitmap with NULL bits leaves the mask undefined; the
         // garbage mask made DrawIconEx render store icons as blank
         // white documents even though the color bitmap held the real
-        // logo (2026-12-17, App/App/ChatGPT/App). Monochrome
+        // logo (2026-12-17, AppA/AppC/ChatGPT/AppB). Monochrome
         // scan lines are WORD-aligned.
         let mask_row_bytes = ((info.width + 15) / 16) * 2;
         let mask_bits = vec![0u8; (mask_row_bytes * info.height.abs()) as usize];

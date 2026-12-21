@@ -1,19 +1,11 @@
-//! Optional CPU-area temperature from the firmware's ACPI thermal zones via WMI.
+//! Legacy ACPI thermal-zone helpers (`MSAcpi_ThermalZoneTemperature`).
 //!
-//! Windows does not expose a universal CPU package/core temperature API. This module
-//! queries `root\\WMI:MSAcpi_ThermalZoneTemperature` through the built-in PowerShell CIM
-//! client, without installing a driver or adding a Rust dependency. ACPI zones are
-//! firmware-defined and may not correspond to a CPU core/package sensor; unsupported or
-//! invalid readings are represented as `None` and rendered as `--` by the bar.
-//!
-//! The query is isolated from the UI and monitor sampler, runs at most every 30 seconds,
-//! and is killed after three seconds. Dropping the probe signals the worker and joins it.
-//!
-//! The PowerShell child is started with `CREATE_NO_WINDOW` (`0x0800_0000`). Without
-//! it, this GUI process spawning a console-subsystem child made Windows flash a black
-//! console window every 30 seconds (reported 2026-12-18 as "一直跳终端"). Consecutive
-//! failures back off exponentially (30 s → 10 min) so a machine without ACPI thermal
-//! zones does not keep launching PowerShell forever.
+//! v2.10.27: the firmware ACPI thermal zone reads ~13 °C higher than the real
+//! CPU Package sensor (ACPI 80 °C vs AIDA64 CPU Package 67 °C), so this value is
+//! **no longer shown as the CPU temperature**. [`crate::monitor::cpu_temp`] owns
+//! the CPU Package-first chain; this module now only keeps the pure conversion
+//! helpers (`celsius_from_tenths_kelvin`, `retry_delay`) shared by that probe
+//! and the Windows-side ACPI diagnostic field (`acpi_diag_c=...`).
 
 use std::time::Duration;
 

@@ -123,7 +123,7 @@ pub struct IconProbe {
     pub pixel_diff_ratio: f32,
     /// v2.10.17: the icon the **partition view itself** would draw (the system
     /// image-list entry at the view's icon size) renders the generic white
-    /// paper, or could not be extracted at all. App's real-machine check
+    /// paper, or could not be extracted at all. real-machine check
     /// proved the `.lnk` and its target exe are intact for Aida64 / VirtualBox /
     /// Sandboxie while the view's own extraction fails; all SHGetFileInfo probes
     /// above passed, which is why these three never appeared in the repair list.
@@ -180,21 +180,21 @@ pub fn pixel_diff_ratio(a: &[u8], b: &[u8], channel_tolerance: u8) -> f32 {
 }
 
 /// v2.10.14: stable label of the focus diagnostic keywords (real-machine work
-/// order: Aida64 / VirtualBox / Sandboxie / App).
+/// order: Aida64 / VirtualBox / Sandboxie).
 /// v2.10.15: `airpods` added — the one icon reported as faded while selected;
 /// its `.lnk` source (target / IconLocation / sysindex / icon size) is logged
 /// in full so the cause can be read off the real-machine log.
-pub const FOCUS_MATCH_LABEL: &str = "aida64|virtualbox|sandboxie|App|airpods";
+pub const FOCUS_MATCH_LABEL: &str = "aida64|virtualbox|sandboxie|muse|airpods";
 
 /// v2.10.8: `.lnk` names that get an unconditional focus diagnostic line
 /// (file name or full path contains the keyword, case-insensitive).
-/// v2.10.14: `App` added beside aida64/virtualbox/sandboxie.
+/// 
 pub fn is_focus_icon_name(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.contains("aida64")
         || lower.contains("virtualbox")
         || lower.contains("sandboxie")
-        || lower.contains("App")
+        || lower.contains("muse")
         || lower.contains("airpods")
 }
 
@@ -1674,12 +1674,12 @@ mod tests {
         assert!(is_focus_icon_name(r"C:\Desktop\2.1.系统工具\Aida64.lnk"));
         assert!(is_focus_icon_name(r"C:\x\VIRTUALBOX.lnk"));
         assert!(is_focus_icon_name(r"C:\x\Sandboxie-Plus.lnk"));
-        assert!(is_focus_icon_name(r"C:\x\App.lnk"));
-        assert!(is_focus_icon_name(r"C:\x\APP-Desktop.lnk"));
+        assert!(is_focus_icon_name(r"C:\x\AppC.lnk"));
+        assert!(is_focus_icon_name(r"C:\x\MUSE-Desktop.lnk"));
         assert!(is_focus_icon_name(r"C:\Desktop\AirPods.lnk"));
         assert!(is_focus_icon_name(r"C:\x\AIRPODS PRO.lnk"));
         assert!(!is_focus_icon_name(r"C:\x\Chrome.lnk"));
-        assert!(FOCUS_MATCH_LABEL.contains("App"));
+        assert!(FOCUS_MATCH_LABEL.contains("muse"));
         assert!(FOCUS_MATCH_LABEL.contains("aida64"));
         assert!(FOCUS_MATCH_LABEL.contains("virtualbox"));
         assert!(FOCUS_MATCH_LABEL.contains("sandboxie"));
@@ -1691,9 +1691,9 @@ mod tests {
         let vars = BTreeMap::new();
         let exists = |_: &str| false;
         let empty = classify_target("", &vars, &exists);
-        let uwp = classify_target("App.Package_123!App", &vars, &exists);
-        let shell = classify_target(r"shell:AppsFolder\App!App", &vars, &exists);
-        let exe = classify_target(r"C:\Program Files\App\App.exe", &vars, &exists);
+        let uwp = classify_target("AppC.Package_123!App", &vars, &exists);
+        let shell = classify_target(r"shell:AppsFolder\AppC!App", &vars, &exists);
+        let exe = classify_target(r"C:\Program Files\AppC\muse.exe", &vars, &exists);
         assert_eq!(empty, TargetVerdict::Empty);
         assert!(matches!(&uwp, TargetVerdict::NotFilesystem { scheme } if scheme == "uwp"));
         assert!(matches!(&shell, TargetVerdict::NotFilesystem { scheme } if scheme == "shell"));

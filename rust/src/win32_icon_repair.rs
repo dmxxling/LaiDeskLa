@@ -749,7 +749,7 @@ unsafe fn generic_white_probe_icon() -> HICON {
 /// this shortcut: the system image-list entry at the view's icon size
 /// (`SHGetFileInfoW(SHGFI_SYSICONINDEX)` → `ImageList_GetIcon`). Returns true
 /// when that entry is missing or renders the generic white paper — the exact
-/// failure App confirmed for Aida64 / VirtualBox / Sandboxie while every
+/// failure AppC confirmed for Aida64 / VirtualBox / Sandboxie while every
 /// SHGetFileInfo-based probe passed.
 unsafe fn zone_view_icon_white_or_failed(path: &Path) -> bool {
     let path_w = wide(path);
@@ -1812,7 +1812,7 @@ fn repair_initialized(owner: HWND, root: &Path, logger: fn(&str)) -> Result<Repa
                     });
                 }
                 if focus {
-                    // v2.10.14: UWP / store / AppX shortcuts (e.g. App) have an
+                    // v2.10.14: UWP / store / AppX shortcuts (e.g. AppC) have an
                     // empty GetPath or an AUMID `PackageFamily!AppId` target.
                     // Never rewrite them and never skip silently: log the full
                     // focus probe so the real machine shows exactly why.
@@ -2293,7 +2293,7 @@ fn repair_initialized(owner: HWND, root: &Path, logger: fn(&str)) -> Result<Repa
             // real `.ico` file and point the shortcut's IconLocation at that
             // `.ico` (index 0), then flush the Shell cache again. Only real,
             // extractable, non-white-paper icons are exported; UWP/Store
-            // shortcuts (e.g. App) never reach here — they were skipped
+            // shortcuts (e.g. AppC) never reach here — they were skipped
             // earlier and their targets are never rewritten.
             if !still_white_after_rebuild.is_empty() {
                 let mut ico_targets: Vec<(PathBuf, String)> = Vec::new();

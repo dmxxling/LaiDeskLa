@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-use crate::monitor::acpi_temp::Probe as AcpiTempProbe;
+use crate::monitor::cpu_temp::Probe as CpuTempProbe;
 use crate::monitor::aggregate;
 use crate::monitor::disk_temp;
 use crate::monitor::dxgi;
@@ -50,14 +50,17 @@ struct Collector {
     /// Friendly volume names (physical disk model / volume label), cached per
     /// mount point and re-read with the 30 s temperature refresh (v2.9.6).
     volume_names: BTreeMap<String, String>,
-    cpu_temp: Option<AcpiTempProbe>,
+    cpu_temp: Option<CpuTempProbe>,
     disk_temps_at: Instant,
     notes: Vec<String>,
     gpu_source: &'static str,
 }
 
 impl Collector {
-    fn new() -> Collector {
+    fn new<F>(log: F) -> Collector
+    where
+        F: Fn(&str) + Send + Clone + 'static,
+    {
         let mut notes: Vec<String> = Vec::new();
         let query = match Query::open() {
             Ok(query) => Some(query),
@@ -115,9 +118,9 @@ impl Collector {
 
         let (volume_temps, temp_notes) = disk_temp::probe();
         notes.extend(temp_notes);
-        let cpu_temp = Some(AcpiTempProbe::start());
+        let cpu_temp = Some(CpuTempProbe::start(log));
         notes.push(
-            "CPU temperature reads the ACPI WMI thermal zone; unsupported sources show --"
+            "CPU temperature prefers CPU Package (AIDA64/HWiNFO shared memory or LibreHardwareMonitor/OpenHardwareMonitor WMI); ACPI thermal zone is diagnostic only"
                 .to_owned(),
         );
 
@@ -155,7 +158,7 @@ impl Collector {
     fn sample(&mut self) -> Snapshot {
         let mut snapshot = Snapshot {
             notes: self.notes.clone(),
-            cpu_temp_c: self.cpu_temp.as_ref().and_then(AcpiTempProbe::latest),
+            cpu_temp_c: self.cpu_temp.as_ref().and_then(CpuTempProbe::latest),
             ..Default::default()
         };
 
@@ -375,13 +378,13 @@ impl Drop for MonitorThread {
 /// are fixed once at startup.
 pub fn spawn<F>(owner: usize, interval_ms: u64, log: F) -> MonitorThread
 where
-    F: Fn(&str) + Send + 'static,
+    F: Fn(&str) + Send + Clone + 'static,
 {
     let interval_ms = interval_ms.clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS);
     let stop = Arc::new((Mutex::new(false), Condvar::new()));
     let stop_signal = Arc::clone(&stop);
     let handle = std::thread::spawn(move || {
-        let mut collector = Collector::new();
+        let mut collector = Collector::new(log.clone());
         for note in &collector.notes {
             log(&format!("monitor: {note}"));
         }

@@ -177,6 +177,30 @@ pub fn stall_report_due(
     Some(age)
 }
 
+/// v2.10.33: interval of the long-run resource heartbeat log line (10 min).
+pub const RESOURCE_HEARTBEAT_INTERVAL_MS: u64 = 600_000;
+
+/// v2.10.33: true when the long-run resource heartbeat is due. The first tick
+/// (`last == 0`) always logs a startup baseline; afterwards at most one line
+/// per 10 minutes.
+pub fn resource_heartbeat_due(now: u64, last: u64) -> bool {
+    last == 0 || now.saturating_sub(last) >= RESOURCE_HEARTBEAT_INTERVAL_MS
+}
+
+/// v2.10.33: one lightweight long-run resource line for real-device 10 min /
+/// 1 h sampling (`mem_mb / handles / gdi_objects`). Pure and unit-tested.
+pub fn resource_heartbeat_line(
+    mem_mb: u64,
+    peak_mb: u64,
+    handles: u32,
+    gdi_objects: u32,
+    user_objects: u32,
+) -> String {
+    format!(
+        "resource-heartbeat mem_mb={mem_mb} peak_mb={peak_mb} handles={handles} gdi_objects={gdi_objects} user_objects={user_objects}"
+    )
+}
+
 /// Spawns the diagnostics-only watchdog thread. `logger` writes one line to
 /// the regular UI log. The thread lives for the process lifetime.
 pub fn spawn_watchdog(logger: fn(&str)) {
@@ -239,6 +263,24 @@ mod tests {
         assert!(line.contains("stage=taskbar-left-place"));
         assert!(line.contains("stage_ms=5100"));
         assert!(line.contains("action=log-only"));
+    }
+
+    #[test]
+    fn v21033_resource_heartbeat_is_low_frequency_and_names_all_fields() {
+        // First tick logs a baseline; then only once per 10 minutes.
+        assert!(resource_heartbeat_due(1_000, 0));
+        let start = 1_000u64;
+        assert!(!resource_heartbeat_due(start + 599_999, start));
+        assert!(resource_heartbeat_due(start + 600_000, start));
+        assert!(!resource_heartbeat_due(start + 1_199_999, start + 600_000));
+        assert!(resource_heartbeat_due(start + 1_200_000, start + 600_000));
+        let line = resource_heartbeat_line(48, 72, 512, 118, 91);
+        assert!(line.starts_with("resource-heartbeat "));
+        assert!(line.contains("mem_mb=48"));
+        assert!(line.contains("peak_mb=72"));
+        assert!(line.contains("handles=512"));
+        assert!(line.contains("gdi_objects=118"));
+        assert!(line.contains("user_objects=91"));
     }
 
     #[test]

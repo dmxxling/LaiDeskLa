@@ -101,14 +101,14 @@ pub fn selftest() -> Result<(), String> {
         shortcuts::ShortcutRecord {
             path: PathBuf::from("fence-copy.lnk"),
             display: "fence-copy".into(),
-            target: r"C:\Apps\App.exe".into(),
+            target: r"C:\Apps\AppA.exe".into(),
             arguments: " --profile work ".into(),
             is_desktop: false,
         },
         shortcuts::ShortcutRecord {
             path: PathBuf::from("desktop-copy.lnk"),
             display: "desktop-copy".into(),
-            target: "c:/apps/app.exe".into(),
+            target: "c:/apps/cue.exe".into(),
             arguments: "--profile work".into(),
             is_desktop: true,
         },
@@ -169,7 +169,7 @@ pub fn selftest() -> Result<(), String> {
         ),
         (
             "shortcut display strips .lnk",
-            config::display_entry_name("App.lnk") == "App",
+            config::display_entry_name("AppA.lnk") == "AppA",
         ),
         (
             "internet shortcut display strips .url",

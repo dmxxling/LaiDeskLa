@@ -6,6 +6,8 @@ mod bounded_cache;
 pub(crate) use laideskla::VERSION_LABEL;
 
 #[cfg(windows)]
+mod autostart;
+#[cfg(windows)]
 mod theme;
 #[cfg(windows)]
 mod win32_host;
@@ -28,6 +30,8 @@ fn main() {
     // parsing, single-instance check, config load and the whole UI startup.
     #[cfg(windows)]
     let startup_origin = std::time::Instant::now();
+    #[cfg(windows)]
+    windows_ui::log_startup_ts("process-start", startup_origin, "");
     std::panic::set_hook(Box::new(|info| {
         let base = std::env::var_os("TEMP")
             .map(std::path::PathBuf::from)

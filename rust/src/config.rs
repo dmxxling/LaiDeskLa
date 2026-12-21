@@ -288,6 +288,31 @@ fn atomic_write(path: &Path, value: &Value, replace: bool) -> io::Result<()> {
     result
 }
 
+/// v2.10.33: top-level fields of the removed self-drawn taskbar clock overlay
+/// (v2.10.26–v2.10.32). Legacy `config.json` files may still carry them: load
+/// accepts the free-form tree (no `deny_unknown_fields`) and strips these keys,
+/// and `save` filters them out too, so they are never written back.
+pub const REMOVED_CLOCK_OVERLAY_FIELDS: [&str; 5] = [
+    "customClockOverlay",
+    "clockOverlayFontSize",
+    "clockOverlayRow1",
+    "clockOverlayRow2",
+    "nativeClockRect",
+];
+
+/// Removes the obsolete clock-overlay keys from a config object in place.
+/// Returns `true` when at least one key was present.
+pub fn strip_removed_clock_overlay_fields(value: &mut Value) -> bool {
+    let Some(object) = value.as_object_mut() else {
+        return false;
+    };
+    let mut removed = false;
+    for key in REMOVED_CLOCK_OVERLAY_FIELDS {
+        removed |= object.remove(key).is_some();
+    }
+    removed
+}
+
 impl ConfigDocument {
     pub fn from_value(value: Value) -> Self {
         Self {
@@ -308,13 +333,16 @@ impl ConfigDocument {
             Ok(bytes) => {
                 let json_bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
                 match serde_json::from_slice::<Value>(json_bytes) {
-                    Ok(value) if value.is_object() => Self {
-                        value,
-                        source: Some(path.clone()),
-                        load_path: Some(path),
-                        load_issue: None,
-                        corrupt_backup: None,
-                    },
+                    Ok(mut value) if value.is_object() => {
+                        strip_removed_clock_overlay_fields(&mut value);
+                        Self {
+                            value,
+                            source: Some(path.clone()),
+                            load_path: Some(path),
+                            load_issue: None,
+                            corrupt_backup: None,
+                        }
+                    }
                     Ok(_) => Self::recover_corrupt(&path, "JSON root is not an object"),
                     Err(error) => Self::recover_corrupt(&path, &format!("invalid JSON ({error})")),
                 }
@@ -1166,31 +1194,78 @@ impl ConfigDocument {
         self.top_bar_position() == TOPBAR_POSITION_TASKBAR_LEFT
     }
 
-    /// v2.10.19: taskbar-left content layout — `"stacked"` (layout A, default:
+    /// v2.10.19 / v2.10.26: taskbar-left content layout — `"stacked"` (layout A:
     /// top row version + zone chips, bottom row monitor) or `"split"` (layout
-    /// B: left two-row monitor, right full-height zone big buttons). Missing or
-    /// unknown values fall back to `"stacked"` so old configs keep working.
+    /// B: left two-row monitor, right full-height zone big buttons). v2.10.26
+    /// makes `"split"` (左监控 + 右分区) the default for fresh/missing configs;
+    /// an explicit `"stacked"` stored by an old user is preserved untouched.
     pub fn taskbar_left_layout(&self) -> String {
         match self
             .value
             .get("taskbarLeftLayout")
             .and_then(Value::as_str)
-            .unwrap_or(TASKBAR_LEFT_LAYOUT_STACKED)
+            .unwrap_or(TASKBAR_LEFT_LAYOUT_SPLIT)
         {
-            TASKBAR_LEFT_LAYOUT_SPLIT => TASKBAR_LEFT_LAYOUT_SPLIT.to_owned(),
-            _ => TASKBAR_LEFT_LAYOUT_STACKED.to_owned(),
+            TASKBAR_LEFT_LAYOUT_STACKED => TASKBAR_LEFT_LAYOUT_STACKED.to_owned(),
+            _ => TASKBAR_LEFT_LAYOUT_SPLIT.to_owned(),
         }
     }
     pub fn set_taskbar_left_layout(&mut self, value: &str) {
-        let normalized = if value == TASKBAR_LEFT_LAYOUT_SPLIT {
-            TASKBAR_LEFT_LAYOUT_SPLIT
-        } else {
+        let normalized = if value == TASKBAR_LEFT_LAYOUT_STACKED {
             TASKBAR_LEFT_LAYOUT_STACKED
+        } else {
+            TASKBAR_LEFT_LAYOUT_SPLIT
         };
         self.set_string_setting("taskbarLeftLayout", normalized);
     }
     pub fn taskbar_left_split(&self) -> bool {
         self.taskbar_left_layout() == TASKBAR_LEFT_LAYOUT_SPLIT
+    }
+
+    /// v2.10.26: zone button rows inside the taskbar-left bar — `1` (default:
+    /// one row of full-height big buttons) or `2` (two rows, two zones per
+    /// row: 2/3 on top, 4/5 below, saving horizontal width). Missing or unknown
+    /// values fall back to `1`.
+    pub fn taskbar_zone_rows(&self) -> i32 {
+        match self.value.get("taskbarZoneRows").and_then(Value::as_u64) {
+            Some(2) => 2,
+            _ => 1,
+        }
+    }
+    pub fn set_taskbar_zone_rows(&mut self, rows: i32) {
+        let normalized = if rows >= 2 { 2u64 } else { 1u64 };
+        self.set_u64_setting("taskbarZoneRows", normalized);
+    }
+
+    /// v2.10.26: badge size scale (`taskbarBadgeScale`) shared by the 2/3/4/5
+    /// zone number badges and the monitor prefix badges. `normal` keeps the
+    /// v2.10.25 62 % row-height rule byte-for-byte.
+    pub fn taskbar_badge_scale(&self) -> String {
+        match self
+            .value
+            .get("taskbarBadgeScale")
+            .and_then(Value::as_str)
+            .unwrap_or(TASKBAR_BADGE_SCALE_NORMAL)
+        {
+            TASKBAR_BADGE_SCALE_SMALL => TASKBAR_BADGE_SCALE_SMALL.to_owned(),
+            TASKBAR_BADGE_SCALE_LARGE => TASKBAR_BADGE_SCALE_LARGE.to_owned(),
+            TASKBAR_BADGE_SCALE_XLARGE => TASKBAR_BADGE_SCALE_XLARGE.to_owned(),
+            _ => TASKBAR_BADGE_SCALE_NORMAL.to_owned(),
+        }
+    }
+    pub fn set_taskbar_badge_scale(&mut self, value: &str) {
+        let normalized = match value {
+            TASKBAR_BADGE_SCALE_SMALL => TASKBAR_BADGE_SCALE_SMALL,
+            TASKBAR_BADGE_SCALE_LARGE => TASKBAR_BADGE_SCALE_LARGE,
+            TASKBAR_BADGE_SCALE_XLARGE => TASKBAR_BADGE_SCALE_XLARGE,
+            _ => TASKBAR_BADGE_SCALE_NORMAL,
+        };
+        self.set_string_setting("taskbarBadgeScale", normalized);
+    }
+    /// Badge side percent of the row height for the current scale
+    /// (`small` 46 / `normal` 62 / `large` 78 / `xlarge` 92).
+    pub fn taskbar_badge_scale_percent(&self) -> i32 {
+        taskbar_badge_scale_percent(&self.taskbar_badge_scale())
     }
 
     /// v2.10.18 §4 / v2.10.21: which items the「任务栏左侧」status bar shows.
@@ -1460,11 +1535,7 @@ impl ConfigDocument {
     /// (`6:03:05 PM`). When unset it follows the top-bar clock settings
     /// (`clockFormat` / `showSeconds`) so existing configs migrate smoothly.
     pub fn taskbar_time_format(&self) -> String {
-        if let Some(value) = self
-            .value
-            .get("taskbarTimeFormat")
-            .and_then(Value::as_str)
-        {
+        if let Some(value) = self.value.get("taskbarTimeFormat").and_then(Value::as_str) {
             if let Some((code, _)) = TASKBAR_TIME_FORMAT_OPTIONS
                 .iter()
                 .find(|(code, _)| *code == value)
@@ -2036,7 +2107,11 @@ impl ConfigDocument {
             )
         })?;
         rotate_config_backups(path, configured_backup_count(&self.value))?;
-        atomic_write(path, &self.value, true)
+        // v2.10.33: never write the removed clock-overlay fields back, even for
+        // a document built from an in-memory value that still carries them.
+        let mut value = self.value.clone();
+        strip_removed_clock_overlay_fields(&mut value);
+        atomic_write(path, &value, true)
     }
 
     pub fn config_backup_path(&self, index: usize) -> Option<PathBuf> {
@@ -2070,7 +2145,8 @@ impl ConfigDocument {
     }
 
     pub fn import_from(&mut self, src: &Path) -> io::Result<()> {
-        let imported = Self::parse_object(src)?;
+        let mut imported = Self::parse_object(src)?;
+        strip_removed_clock_overlay_fields(&mut imported);
         let path = self.source.clone().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -2395,9 +2471,38 @@ pub const TOPBAR_POSITION_OPTIONS: [(&str, &str); 2] = [
 pub const TASKBAR_LEFT_LAYOUT_STACKED: &str = "stacked";
 pub const TASKBAR_LEFT_LAYOUT_SPLIT: &str = "split";
 pub const TASKBAR_LEFT_LAYOUT_OPTIONS: [(&str, &str); 2] = [
-    (TASKBAR_LEFT_LAYOUT_STACKED, "A 上下两行（默认）"),
-    (TASKBAR_LEFT_LAYOUT_SPLIT, "B 左监控 + 右分区按键"),
+    (TASKBAR_LEFT_LAYOUT_STACKED, "上下两行"),
+    (TASKBAR_LEFT_LAYOUT_SPLIT, "左右分区（默认）"),
 ];
+
+/// v2.10.26: zone rows inside the taskbar-left bar (`taskbarZoneRows`).
+/// `1` = one row of full-height big buttons (default); `2` = two rows of two
+/// zones each (2/3 on top, 4/5 below).
+pub const TASKBAR_ZONE_ROWS_OPTIONS: [(i32, &str); 2] = [(1, "单行"), (2, "两行")];
+
+/// v2.10.26: badge size scale (`taskbarBadgeScale`). Shared by the `2 3 4 5`
+/// zone number badges and the monitor prefix badges.
+pub const TASKBAR_BADGE_SCALE_SMALL: &str = "small";
+pub const TASKBAR_BADGE_SCALE_NORMAL: &str = "normal";
+pub const TASKBAR_BADGE_SCALE_LARGE: &str = "large";
+pub const TASKBAR_BADGE_SCALE_XLARGE: &str = "xlarge";
+pub const TASKBAR_BADGE_SCALE_OPTIONS: [(&str, &str); 4] = [
+    (TASKBAR_BADGE_SCALE_SMALL, "紧凑"),
+    (TASKBAR_BADGE_SCALE_NORMAL, "标准"),
+    (TASKBAR_BADGE_SCALE_LARGE, "偏大"),
+    (TASKBAR_BADGE_SCALE_XLARGE, "超大"),
+];
+
+/// v2.10.26: badge side as a percentage of the row height for a scale code.
+/// `normal` = 62 % (the v2.10.25 rule), so existing layouts stay identical.
+pub fn taskbar_badge_scale_percent(code: &str) -> i32 {
+    match code {
+        TASKBAR_BADGE_SCALE_SMALL => 46,
+        TASKBAR_BADGE_SCALE_LARGE => 78,
+        TASKBAR_BADGE_SCALE_XLARGE => 92,
+        _ => 62,
+    }
+}
 
 /// v2.10.22: unified monitor label style choices (`monitorLabelStyle` JSON
 /// key): English (`CPU`/`MEM`/`DISK`/`GPU`), Chinese (`CPU`/`内存`/`硬盘`/`显卡`)
@@ -2956,17 +3061,18 @@ fn string_positions(map: &Map<String, Value>) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        move_pill_item, reorder_pill_in_lane, resolved_dark_theme, taskbar_order_from_pill_order,
-        taskbar_pill_order_of, zone_full_label, zone_short_label, zone_short_label_for_fence,
-        ConfigDocument, FenceDraft, SETTINGS_FONT_DEFAULT, SETTINGS_FONT_MAX, SETTINGS_FONT_MIN,
-        TASKBAR_FONT_MAX, TASKBAR_FONT_MIN, TASKBAR_FONT_SIZE_OPTIONS, TASKBAR_LEFT_ITEM_KEYS,
-        TASKBAR_LEFT_LAYOUT_OPTIONS, TASKBAR_ROW_FONT_MAX, TASKBAR_ROW_FONT_MIN,
-        TASKBAR_ROW_FONT_OPTIONS, TASKBAR_SEGMENT_FONT_MAX, TASKBAR_SEGMENT_FONT_MIN,
-        TASKBAR_SEGMENT_FONT_OPTIONS, TASKBAR_SPLIT_ITEM_KEYS, TASKBAR_VERSION_POS_OPTIONS,
-        TASKBAR_ZONE_NAME_OPTIONS, THEME_MODE_DARK, TOPBAR_FONT_DEFAULT, TOPBAR_FONT_MAX,
-        TOPBAR_FONT_MIN,
+        move_pill_item, reorder_pill_in_lane, resolved_dark_theme, taskbar_badge_scale_percent,
+        taskbar_order_from_pill_order, taskbar_pill_order_of, zone_full_label, zone_short_label,
+        zone_short_label_for_fence, ConfigDocument, FenceDraft, REMOVED_CLOCK_OVERLAY_FIELDS,
+        SETTINGS_FONT_DEFAULT, SETTINGS_FONT_MAX, SETTINGS_FONT_MIN,
+        TASKBAR_BADGE_SCALE_OPTIONS, TASKBAR_FONT_MAX, TASKBAR_FONT_MIN, TASKBAR_FONT_SIZE_OPTIONS,
+        TASKBAR_LEFT_ITEM_KEYS, TASKBAR_LEFT_LAYOUT_OPTIONS, TASKBAR_ROW_FONT_MAX,
+        TASKBAR_ROW_FONT_MIN, TASKBAR_ROW_FONT_OPTIONS, TASKBAR_SEGMENT_FONT_MAX,
+        TASKBAR_SEGMENT_FONT_MIN, TASKBAR_SEGMENT_FONT_OPTIONS, TASKBAR_SPLIT_ITEM_KEYS,
+        TASKBAR_VERSION_POS_OPTIONS, TASKBAR_ZONE_NAME_OPTIONS, THEME_MODE_DARK,
+        TOPBAR_FONT_DEFAULT, TOPBAR_FONT_MAX, TOPBAR_FONT_MIN,
     };
-    use serde_json::json;
+    use serde_json::{json, Value};
     use std::collections::BTreeMap;
 
     fn temporary_config_dir(label: &str) -> std::path::PathBuf {
@@ -4027,29 +4133,132 @@ mod tests {
     }
 
     #[test]
-    fn v21019_taskbar_left_layout_defaults_stacked_and_round_trips() {
+    fn v21019_taskbar_left_layout_defaults_split_and_round_trips() {
+        // v2.10.26: fresh/missing config defaults to 左监控 + 右分区 (split).
         let fresh = ConfigDocument::from_value(json!({}));
-        assert_eq!(fresh.taskbar_left_layout(), "stacked");
-        assert!(!fresh.taskbar_left_split());
+        assert_eq!(fresh.taskbar_left_layout(), "split");
+        assert!(fresh.taskbar_left_split());
         assert_eq!(TASKBAR_LEFT_LAYOUT_OPTIONS.len(), 2);
         assert_eq!(TASKBAR_LEFT_LAYOUT_OPTIONS[0].0, "stacked");
         assert_eq!(TASKBAR_LEFT_LAYOUT_OPTIONS[1].0, "split");
         let bad = ConfigDocument::from_value(json!({ "taskbarLeftLayout": "grid" }));
-        assert_eq!(bad.taskbar_left_layout(), "stacked");
+        assert_eq!(bad.taskbar_left_layout(), "split");
+        // An explicit old choice is preserved, never overwritten.
+        let legacy = ConfigDocument::from_value(json!({ "taskbarLeftLayout": "stacked" }));
+        assert_eq!(legacy.taskbar_left_layout(), "stacked");
+        assert!(!legacy.taskbar_left_split());
         let split = ConfigDocument::from_value(json!({ "taskbarLeftLayout": "split" }));
         assert!(split.taskbar_left_split());
         let dir = temporary_config_dir("taskbar-layout");
         let path = dir.join("config.json");
         std::fs::write(&path, br#"{"futureOption":7}"#).unwrap();
         let mut document = ConfigDocument::load_from_path(path.clone());
-        document.set_taskbar_left_layout("split");
+        document.set_taskbar_left_layout("stacked");
         document.save().unwrap();
         let reloaded = ConfigDocument::load_from_path(path.clone());
-        assert!(reloaded.taskbar_left_split());
-        assert_eq!(reloaded.as_value()["taskbarLeftLayout"], json!("split"));
+        assert_eq!(reloaded.taskbar_left_layout(), "stacked");
+        assert_eq!(reloaded.as_value()["taskbarLeftLayout"], json!("stacked"));
         assert_eq!(reloaded.as_value()["futureOption"], json!(7));
         document.set_taskbar_left_layout("nonsense");
-        assert_eq!(document.taskbar_left_layout(), "stacked");
+        assert_eq!(document.taskbar_left_layout(), "split");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn v21026_zone_rows_badge_scale_defaults() {
+        let fresh = ConfigDocument::from_value(json!({}));
+        assert_eq!(fresh.taskbar_zone_rows(), 1);
+        assert_eq!(fresh.taskbar_badge_scale(), "normal");
+        assert_eq!(fresh.taskbar_badge_scale_percent(), 62);
+        let mut document = fresh.clone();
+        document.set_taskbar_zone_rows(2);
+        document.set_taskbar_badge_scale("xlarge");
+        assert_eq!(document.taskbar_zone_rows(), 2);
+        assert_eq!(document.taskbar_badge_scale(), "xlarge");
+        assert_eq!(document.taskbar_badge_scale_percent(), 92);
+        // Unknown values fall back to the defaults.
+        let bad = ConfigDocument::from_value(json!({
+            "taskbarZoneRows": 9,
+            "taskbarBadgeScale": "huge"
+        }));
+        assert_eq!(bad.taskbar_zone_rows(), 1);
+        assert_eq!(bad.taskbar_badge_scale(), "normal");
+        document.set_taskbar_zone_rows(1);
+        document.set_taskbar_badge_scale("small");
+        assert_eq!(document.taskbar_zone_rows(), 1);
+        assert_eq!(document.taskbar_badge_scale_percent(), 46);
+        assert_eq!(taskbar_badge_scale_percent("large"), 78);
+        assert_eq!(TASKBAR_BADGE_SCALE_OPTIONS.len(), 4);
+    }
+
+    #[test]
+    fn v21033_legacy_clock_overlay_fields_load_and_never_save_back() {
+        let dir = temporary_config_dir("clock-overlay-legacy-fields");
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "futureOption": 7,
+                "showTopBar": true,
+                "clockFormat": "12h",
+                "customClockOverlay": true,
+                "clockOverlayFontSize": 14,
+                "clockOverlayRow1": ["weekday", "time"],
+                "clockOverlayRow2": ["date"],
+                "nativeClockRect": [2445, 1040, 2542, 1072],
+                "futureFenceField": { "keep": [1, "two"] }
+            }"#,
+        )
+        .unwrap();
+        let document = ConfigDocument::load_from_path(path.clone());
+        assert!(document.load_issue().is_none(), "legacy config must load cleanly");
+        for key in REMOVED_CLOCK_OVERLAY_FIELDS {
+            assert!(
+                document.as_value().get(key).is_none(),
+                "legacy clock field {key} must be dropped on load"
+            );
+        }
+        // Legitimate top-bar clock settings and unknown future fields survive.
+        assert_eq!(document.clock_format(), "12h");
+        assert_eq!(document.as_value()["futureOption"], json!(7));
+        assert_eq!(
+            document.as_value()["futureFenceField"],
+            json!({ "keep": [1, "two"] })
+        );
+        document.save().unwrap();
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for key in REMOVED_CLOCK_OVERLAY_FIELDS {
+            assert!(
+                saved.get(key).is_none(),
+                "legacy clock field {key} must not be written back on save"
+            );
+        }
+        assert_eq!(saved["futureOption"], json!(7));
+        assert_eq!(saved["clockFormat"], json!("12h"));
+
+        // Even a document created in memory with the old fields is filtered
+        // out by save, and a missing-field config still loads as before.
+        let mut memory = ConfigDocument::from_value(json!({
+            "customClockOverlay": true,
+            "clockOverlayFontSize": 12,
+            "clockOverlayRow1": ["date"],
+            "clockOverlayRow2": ["weekday", "time"],
+            "nativeClockRect": [1, 2, 3, 4],
+            "keepMe": 1
+        }));
+        let memory_path = dir.join("memory.json");
+        memory = ConfigDocument {
+            source: Some(memory_path.clone()),
+            ..memory
+        };
+        memory.save().unwrap();
+        let saved_memory: Value =
+            serde_json::from_slice(&std::fs::read(&memory_path).unwrap()).unwrap();
+        for key in REMOVED_CLOCK_OVERLAY_FIELDS {
+            assert!(saved_memory.get(key).is_none(), "{key} saved back");
+        }
+        assert_eq!(saved_memory["keepMe"], json!(1));
         let _ = std::fs::remove_dir_all(dir);
     }
 

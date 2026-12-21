@@ -63,7 +63,7 @@ impl SavedPoint {
 ///
 /// `IFolderView2::GetItemPosition` reports `(2147483647, 2147483647)`
 /// (`i32::MAX` / `INT_MAX`) for items the shell has not laid out yet — the
-/// proto.3 acceptance run saw this for 4 of 15 items (Ollama/OpenBot/App/
+/// proto.3 acceptance run saw this for 4 of 15 items (Ollama/OpenBot/AppB/
 /// WorkBuddy). Other shells or edge cases use `i32::MIN` or similarly huge
 /// negative/large placeholders, so any coordinate on either axis that is
 /// exactly `i32::MAX`/`i32::MIN`, or whose magnitude reaches
@@ -1258,7 +1258,7 @@ mod tests {
         let skipped = vec![
             "Ollama.lnk".to_owned(),
             "OpenBot.lnk".to_owned(),
-            "App.lnk".to_owned(),
+            "AppB.lnk".to_owned(),
         ];
         let kept = carry_previous_positions(&previous, &skipped, &mut items);
         assert_eq!(kept, 1, "only a previous valid coordinate is carried over");
@@ -1268,7 +1268,7 @@ mod tests {
             Some(SavedPoint::new(40, 50))
         );
         assert_eq!(items.get("OpenBot.lnk"), None);
-        assert_eq!(items.get("App.lnk"), None);
+        assert_eq!(items.get("AppB.lnk"), None);
         assert_eq!(
             items.get("ChatGPT.lnk").copied(),
             Some(SavedPoint::new(12, 34))

@@ -15,8 +15,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ,
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
 };
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIM_ADD, NIM_DELETE,
@@ -76,8 +75,6 @@ pub fn system_prefers_dark() -> bool {
         true
     }
 }
-const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_VALUE: &str = "LaiDeskLa";
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -562,82 +559,15 @@ unsafe fn show_tray_menu_at(
     tray_action_from_id(win32_menu::show_menu(hwnd, &entries, placement))
 }
 
-fn open_run_key(access: u32, create: bool) -> Result<HKEY, u32> {
-    let subkey = wide(RUN_SUBKEY);
-    let mut key: HKEY = null_mut();
-    let status = unsafe {
-        if create {
-            RegCreateKeyW(HKEY_CURRENT_USER, subkey.as_ptr(), &mut key)
-        } else {
-            RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, access, &mut key)
-        }
-    };
-    if status == 0 {
-        Ok(key)
-    } else {
-        Err(status)
-    }
-}
-
+/// v2.10.26: autostart lives in `crate::autostart` — Windows Task Scheduler
+/// logon task first, `HKCU\...\Run` registry fallback; either counts as on.
 pub fn auto_start_enabled() -> bool {
-    let Ok(key) = open_run_key(KEY_READ, false) else {
-        return false;
-    };
-    let value_name = wide(RUN_VALUE);
-    let mut kind = 0u32;
-    let mut bytes = vec![0u8; 4096];
-    let mut byte_count = bytes.len() as u32;
-    let status = unsafe {
-        RegQueryValueExW(
-            key,
-            value_name.as_ptr(),
-            null_mut(),
-            &mut kind,
-            bytes.as_mut_ptr(),
-            &mut byte_count,
-        )
-    };
-    unsafe { RegCloseKey(key) };
-    status == 0 && kind == REG_SZ && byte_count >= 2
+    crate::autostart::auto_start_enabled()
 }
 
+/// v2.10.26: enables/disables the logon scheduled task + Run value.
 pub fn set_auto_start(enabled: bool) -> Result<(), String> {
-    let key = open_run_key(KEY_SET_VALUE, enabled)
-        .map_err(|status| format!("open Run registry key failed: {status}"))?;
-    let value_name = wide(RUN_VALUE);
-    let result = if enabled {
-        match env::current_exe() {
-            Ok(exe) => {
-                let command = format!("\"{}\"", exe.to_string_lossy());
-                let value = wide(&command);
-                let status = unsafe {
-                    RegSetValueExW(
-                        key,
-                        value_name.as_ptr(),
-                        0,
-                        REG_SZ,
-                        value.as_ptr() as *const u8,
-                        (value.len() * size_of::<u16>()) as u32,
-                    )
-                };
-                if status == 0 {
-                    Ok(())
-                } else {
-                    Err(format!("write LaiDeskLa startup value failed: {status}"))
-                }
-            }
-            Err(error) => Err(error.to_string()),
-        }
-    } else {
-        let status = unsafe { RegDeleteValueW(key, value_name.as_ptr()) };
-        if status == 0 || status == 2 {
-            Ok(())
-        } else {
-            Err(format!("delete LaiDeskLa startup value failed: {status}"))
-        }
-    };
-    unsafe { RegCloseKey(key) };
-    result
+    crate::autostart::set_auto_start(enabled)
 }
 
 #[cfg(test)]

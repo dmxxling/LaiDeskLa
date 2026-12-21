@@ -1,7 +1,7 @@
 //! v2.10.17: partition-view icon white-paper detection + three-stage fallback.
 //! v2.10.18: **the three-stage extraction runs on a background worker pool**.
 //!
-//! Real-machine findings (App, 2026-12-20): the `.lnk` files for Aida64,
+//! Real-machine findings (AppC, 2026-12-20): the `.lnk` files for Aida64,
 //! Oracle VM VirtualBox and Sandboxie-Plus are intact and their targets and
 //! `IconLocation` are valid, yet the Shell folder view's own image-list entry
 //! renders the generic white paper inside the LaiDeskLa partition.

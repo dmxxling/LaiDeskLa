@@ -339,8 +339,16 @@ pub fn piece_width(piece: &Piece, measure: &dyn Fn(&str) -> i32) -> i32 {
 /// the same 62 % of the row height rule so a monitor badge is exactly as tall
 /// as the partition number badge on the same bar.
 pub fn taskbar_badge_side(row_h: i32) -> i32 {
+    taskbar_badge_side_pct(row_h, 62)
+}
+
+/// v2.10.26: badge side for an explicit percentage of the row height
+/// (`taskbarBadgeScale`: 46 / 62 / 78 / 92). `62` is identical to
+/// [`taskbar_badge_side`] so the default scale keeps the v2.10.25 look.
+pub fn taskbar_badge_side_pct(row_h: i32, pct: i32) -> i32 {
     let row_h = row_h.max(1);
-    ((row_h * 62) / 100).clamp(8, (row_h - 2).max(8))
+    let pct = pct.clamp(30, 96);
+    ((row_h * pct) / 100).clamp(8, (row_h - 2).max(8))
 }
 
 /// v2.10.25: badge box width + gap to the following value for a monitor prefix
@@ -1504,12 +1512,12 @@ pub const TASKBAR_ALERT_ON_LIGHT: u32 = 0x002E_7A25; // RGB(37, 122, 46)
 /// taskbars, shown vs hidden zones (mirrors the top-bar partition badges).
 pub const TASKBAR_BADGE_FILL_ON_DARK: u32 = 0x003C_4E24; // RGB(36, 78, 60)
 pub const TASKBAR_BADGE_BORDER_ON_DARK: u32 = 0x006A_C36E; // RGB(110, 195, 106)
-pub const TASKBAR_BADGE_MUTED_FILL_ON_DARK: u32 = 0x002A_2A2A; // RGB(42, 42, 42)
-pub const TASKBAR_BADGE_MUTED_BORDER_ON_DARK: u32 = 0x005A_5A5A; // RGB(90, 90, 90)
+pub const TASKBAR_BADGE_MUTED_FILL_ON_DARK: u32 = 0x0036_3636; // v2.10.26: RGB(54, 54, 54) — brighter muted fill
+pub const TASKBAR_BADGE_MUTED_BORDER_ON_DARK: u32 = 0x008E_8E8E; // v2.10.26: RGB(142, 142, 142) — clearer outline
 pub const TASKBAR_BADGE_FILL_ON_LIGHT: u32 = 0x00DB_E9CF; // RGB(207, 233, 219)
-pub const TASKBAR_BADGE_BORDER_ON_LIGHT: u32 = 0x002E_7A25; // RGB(37, 122, 46)
-pub const TASKBAR_BADGE_MUTED_FILL_ON_LIGHT: u32 = 0x00E4_E4E4; // RGB(228, 228, 228)
-pub const TASKBAR_BADGE_MUTED_BORDER_ON_LIGHT: u32 = 0x00AA_AAAA; // RGB(170, 170, 170)
+pub const TASKBAR_BADGE_BORDER_ON_LIGHT: u32 = 0x0020_6E1C; // v2.10.26: RGB(28, 110, 32) — darker outline
+pub const TASKBAR_BADGE_MUTED_FILL_ON_LIGHT: u32 = 0x00DC_DCDC; // v2.10.26: RGB(220, 220, 220)
+pub const TASKBAR_BADGE_MUTED_BORDER_ON_LIGHT: u32 = 0x0060_6060; // v2.10.26: RGB(96, 96, 96) — darker outline
 
 /// Colours of the taskbar-left surface for a dark or light taskbar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1576,7 +1584,9 @@ pub fn taskbar_left_badge_colors(
         (
             taskbar_colorref_rgb(palette.badge_muted_fill),
             taskbar_colorref_rgb(palette.badge_muted_border),
-            taskbar_colorref_rgb(palette.muted),
+            // v2.10.26: badge glyphs use the full-contrast text colour (not
+            // the muted value grey) so C/G/M/D/↑/↓ and 2/3/4/5 read at a glance.
+            taskbar_colorref_rgb(palette.text),
         )
     }
 }
@@ -1617,6 +1627,10 @@ pub struct TaskbarLeftFonts {
     pub version_px: i32,
     /// Layout B full-height zone big-button maximum label height (px).
     pub big_px: i32,
+    /// v2.10.26: badge side percentage of the row height (`taskbar_badge_scale_percent`).
+    pub badge_pct: i32,
+    /// v2.10.26: layout-B zone button rows (`taskbarZoneRows`: 1 or 2).
+    pub zone_rows: i32,
 }
 
 /// v2.10.23: automatic-fill ratios. GDI `lfHeight = -px` is the EM cell, whose
@@ -1654,6 +1668,31 @@ pub fn taskbar_left_fonts(
     monitor_dip: i32,
     zone_dip: i32,
     kind: TaskbarLeftLayoutKind,
+) -> TaskbarLeftFonts {
+    taskbar_left_fonts_with_options(
+        geometry,
+        dpi,
+        version_dip,
+        monitor_dip,
+        zone_dip,
+        kind,
+        62,
+        1,
+    )
+}
+
+/// v2.10.26: full font/options derivation including the badge scale percent
+/// (`taskbarBadgeScale`) and the layout-B zone row count (`taskbarZoneRows`).
+#[allow(clippy::too_many_arguments)]
+pub fn taskbar_left_fonts_with_options(
+    geometry: &TaskbarLeftGeometry,
+    dpi: u32,
+    version_dip: i32,
+    monitor_dip: i32,
+    zone_dip: i32,
+    kind: TaskbarLeftLayoutKind,
+    badge_pct: i32,
+    zone_rows: i32,
 ) -> TaskbarLeftFonts {
     let row1_h = geometry.row1_h.max(8);
     let row2_h = geometry.row2_h.max(8);
@@ -1708,6 +1747,8 @@ pub fn taskbar_left_fonts(
         row2_px,
         version_px,
         big_px,
+        badge_pct: badge_pct.clamp(30, 96),
+        zone_rows: if zone_rows >= 2 { 2 } else { 1 },
     }
 }
 
@@ -1995,7 +2036,7 @@ pub fn taskbar_left_layout_a(
     let avail = (right - left).max(0);
     let row_y = geometry.row1_y;
     let row_h = geometry.row1_h.max(1);
-    let badge_size = taskbar_badge_side(row_h);
+    let badge_size = taskbar_badge_side_pct(row_h, fonts.badge_pct);
 
     let version_text = version.filter(|text| !text.is_empty());
     let chips_enabled = !zones.is_empty();
@@ -2395,7 +2436,7 @@ pub fn taskbar_left_desired_width_px(
             let chip_pad = taskbar_dip_px(4, dpi).max(2);
             let badge_gap = taskbar_dip_px(3, dpi).max(1);
             let row_h = row1_h.max(1);
-            let badge_size = taskbar_badge_side(row_h);
+            let badge_size = taskbar_badge_side_pct(row_h, fonts.badge_pct);
             let mut row1 = 0;
             if let Some(text) = version_text {
                 row1 += measure(text, fonts.version_px) + safety + taskbar_dip_px(2, dpi);
@@ -2436,7 +2477,7 @@ pub fn taskbar_left_desired_width_px(
             let monitor_pad = taskbar_dip_px(4, dpi).max(2);
             let btn_margin = taskbar_dip_px(TASKBAR_BIG_BUTTON_MARGIN_DIP, dpi).max(2);
             let btn_h = (height - 2 * btn_margin).max(8);
-            let badge_w = ((btn_h * 44) / 100).max(10);
+            let badge_w_single = ((btn_h * 44) / 100).max(10);
             let badge_gap = taskbar_dip_px(3, dpi).max(1);
             let version_w = if let Some(text) = version_text {
                 measure(text, fonts.version_px) + safety + taskbar_dip_px(2, dpi)
@@ -2450,13 +2491,48 @@ pub fn taskbar_left_desired_width_px(
                 0
             };
             let buttons_w = if count > 0 {
-                zones
-                    .iter()
-                    .map(|(_, label)| {
-                        measure(label, fonts.big_px) + safety + 2 * btn_pad + badge_w + badge_gap
-                    })
-                    .sum::<i32>()
-                    + btn_gap * (count - 1)
+                if fonts.zone_rows >= 2 {
+                    // v2.10.26: two rows of zones (上 2/3、下 4/5) — natural
+                    // width is the wider of the two rows.
+                    let row2_h = (height - row1_h).max(8);
+                    let row_font = |row_h: i32| {
+                        fonts
+                            .big_px
+                            .min(taskbar_auto_fill_px(row_h, TASKBAR_ZONE_FONT_FILL_PCT))
+                    };
+                    let badge1 = taskbar_badge_side_pct(row1_h, fonts.badge_pct);
+                    let badge2 = taskbar_badge_side_pct(row2_h, fonts.badge_pct);
+                    let row_w = |slice: &[(u8, String)], badge: i32, font: i32| -> i32 {
+                        if slice.is_empty() {
+                            return 0;
+                        }
+                        slice
+                            .iter()
+                            .map(|(_, label)| {
+                                measure(label, font) + safety + 2 * btn_pad + badge + badge_gap
+                            })
+                            .sum::<i32>()
+                            + btn_gap * (slice.len() as i32 - 1)
+                    };
+                    let split_at = zones.len().min(2);
+                    row_w(&zones[..split_at], badge1, row_font(row1_h)).max(row_w(
+                        &zones[split_at..],
+                        badge2,
+                        row_font(row2_h),
+                    ))
+                } else {
+                    zones
+                        .iter()
+                        .map(|(_, label)| {
+                            measure(label, fonts.big_px)
+                                + safety
+                                + 2 * btn_pad
+                                + badge_w_single
+                                + badge_gap
+                        })
+                        .sum::<i32>()
+                        + btn_gap * (count - 1)
+                }
             } else {
                 0
             };
@@ -2471,6 +2547,134 @@ pub fn taskbar_left_desired_width_px(
                 blocks += 1;
             }
             version_w + monitor_w + buttons_w + gap * (blocks - 1).max(0) + 2 * pad
+        }
+    }
+}
+
+/// v2.10.26: lays out one zone button (badge + optional label) inside `rect`.
+/// Shared by layout B's full-height big buttons and its two-row zone grid so
+/// both paint and hit-testing read the exact same rects.
+#[allow(clippy::too_many_arguments)]
+fn build_zone_button(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    block: u8,
+    label_full: &str,
+    design_font: i32,
+    badge_side: i32,
+    badge_gap: i32,
+    btn_pad: i32,
+    safety: i32,
+    min_badge_height: i32,
+    measure: &dyn Fn(&str, i32) -> i32,
+) -> TaskbarLeftButton {
+    let width = width.max(1);
+    let label_w = measure(label_full, design_font);
+    let room_no_badge = (width - 2 * btn_pad).max(1);
+    let room_badge = (width - 2 * btn_pad - badge_side - badge_gap).max(1);
+    let show_badge = width >= badge_side + badge_gap + 2 * btn_pad
+        && label_w + safety <= room_badge
+        && height >= min_badge_height;
+    let (font_px, label, badge, badge_rect, text_rect) = if show_badge {
+        let label = if label_w <= room_badge {
+            label_full.to_owned()
+        } else {
+            truncate_taskbar_label_measured(label_full, design_font, room_badge, measure)
+        };
+        let content_w = badge_side
+            + if label.is_empty() {
+                0
+            } else {
+                badge_gap + measure(&label, design_font) + safety
+            };
+        let content_x = x + btn_pad + (width - 2 * btn_pad - content_w).max(0) / 2;
+        let badge_y = y + (height - badge_side) / 2;
+        let badge_rect = TaskbarLeftRect::new(content_x, badge_y, badge_side, badge_side);
+        let text_x = badge_rect.right() + badge_gap;
+        let text_w = (x + width - btn_pad - text_x).max(0);
+        let text_rect = if label.is_empty() {
+            TaskbarLeftRect::ZERO
+        } else {
+            TaskbarLeftRect::new(text_x, y, text_w, height)
+        };
+        (design_font, label, block.to_string(), badge_rect, text_rect)
+    } else {
+        // Full label at the design font when it fits; otherwise shrink the
+        // glyph height to the room and truncate only if still over.
+        let mut font_px = design_font;
+        while font_px > 8 && measure(label_full, font_px) + safety > room_no_badge {
+            font_px -= 1;
+        }
+        let label = if measure(label_full, font_px) + safety <= room_no_badge {
+            label_full.to_owned()
+        } else {
+            truncate_taskbar_label_measured(label_full, font_px, room_no_badge, measure)
+        };
+        let text_rect = if label.is_empty() {
+            TaskbarLeftRect::ZERO
+        } else {
+            TaskbarLeftRect::new(x + btn_pad, y, room_no_badge, height)
+        };
+        (
+            font_px,
+            label,
+            String::new(),
+            TaskbarLeftRect::ZERO,
+            text_rect,
+        )
+    };
+    let badge_font_px = if badge_rect.w > 0 {
+        ((badge_rect.w.min(badge_rect.h) * 72) / 100).max(7)
+    } else {
+        0
+    };
+    TaskbarLeftButton {
+        block,
+        badge,
+        label,
+        rect: TaskbarLeftRect::new(x, y, width, height),
+        badge_rect,
+        text_rect,
+        big: true,
+        font_px,
+        badge_font_px,
+    }
+}
+
+/// Distributes `usable` px across `widths` (expand equally when there is
+/// surplus, proportional shrink when over). Used by layout-B zone rows.
+fn fit_zone_row_widths(widths: &mut [i32], usable: i32) {
+    let count = widths.len() as i32;
+    if count == 0 {
+        return;
+    }
+    let usable = usable.max(1);
+    let natural_total: i32 = widths.iter().sum();
+    if natural_total > 0 && usable > natural_total {
+        let extra = usable - natural_total;
+        let share = extra / count;
+        let mut rest = extra - share * count;
+        for width in widths.iter_mut() {
+            *width += share;
+            if rest > 0 {
+                *width += 1;
+                rest -= 1;
+            }
+        }
+    } else if natural_total > usable {
+        let mut used = 0;
+        let last_index = widths.len().saturating_sub(1);
+        for (index, width) in widths.iter_mut().enumerate() {
+            if index == last_index {
+                *width = (usable - used).max(1);
+            } else {
+                let scaled =
+                    ((*width as i64 * usable as i64) / natural_total.max(1) as i64).max(1) as i32;
+                *width = scaled.min((usable - used).max(1));
+            }
+            used += *width;
         }
     }
 }
@@ -2519,8 +2723,25 @@ pub fn taskbar_left_layout_b(
     let base_big_font = fonts.big_px.max(8);
     let base_version_font = fonts.version_px.max(8);
     let has_rows = show_monitor && monitor_width_at(base_row1_font, base_row2_font) > 0;
-    let badge_w = ((btn_h * 44) / 100).max(10);
+    let badge_w = ((btn_h * 44 * fonts.badge_pct) / (100 * 62)).max(10);
     let badge_gap = taskbar_dip_px(3, dpi).max(1);
+    let row_h1 = geometry.row1_h.max(8);
+    let row_h2 = (full_h - geometry.row1_h).max(8);
+    let zone_row_font = |row_h: i32| -> i32 {
+        base_big_font.min(taskbar_auto_fill_px(row_h, TASKBAR_ZONE_FONT_FILL_PCT))
+    };
+    let two_row_button_widths = |slice: &[(u8, String)], row_h: i32| -> i32 {
+        if slice.is_empty() {
+            return 0;
+        }
+        let badge = taskbar_badge_side_pct(row_h, fonts.badge_pct);
+        let font = zone_row_font(row_h);
+        slice
+            .iter()
+            .map(|(_, label)| measure(label, font) + safety + 2 * btn_pad + badge + badge_gap)
+            .sum::<i32>()
+            + btn_gap * (slice.len() as i32 - 1)
+    };
 
     let version_width_at = |font: i32| -> i32 {
         version_text
@@ -2537,6 +2758,11 @@ pub fn taskbar_left_layout_b(
     let buttons_min_at = |font: i32| -> i32 {
         if count == 0 {
             return 0;
+        }
+        if fonts.zone_rows >= 2 {
+            let split_at = zones.len().min(2);
+            return two_row_button_widths(&zones[..split_at], row_h1)
+                .max(two_row_button_widths(&zones[split_at..], row_h2));
         }
         zones
             .iter()
@@ -2678,113 +2904,82 @@ pub fn taskbar_left_layout_b(
     };
     let mut buttons = Vec::new();
     if count > 0 && btn_avail > 0 {
-        let usable = (btn_avail - btn_gaps).max(1);
-        let mut widths: Vec<i32> = zones
-            .iter()
-            .map(|(_, label)| measure(label, bf) + safety + 2 * btn_pad + badge_w + badge_gap)
-            .collect();
-        let natural_total: i32 = widths.iter().sum();
-        if natural_total > 0 && usable > natural_total {
-            // All surplus pixels go to the zone buttons (equal share).
-            let extra = usable - natural_total;
-            let share = extra / count;
-            let mut rest = extra - share * count;
-            for width in widths.iter_mut() {
-                *width += share;
-                if rest > 0 {
-                    *width += 1;
-                    rest -= 1;
+        if fonts.zone_rows >= 2 {
+            // v2.10.26: two rows of zones — top row 2/3, bottom row 4/5.
+            let row_margin = taskbar_dip_px(2, dpi).max(1);
+            let split_at = zones.len().min(2);
+            for (row, (ys, hs, slice)) in [
+                (geometry.row1_y, row_h1, &zones[..split_at]),
+                (geometry.row2_y, row_h2, &zones[split_at..]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if slice.is_empty() {
+                    continue;
                 }
+                let row_count = slice.len() as i32;
+                let badge_side = taskbar_badge_side_pct(hs, fonts.badge_pct);
+                let row_font = zone_row_font(hs);
+                let usable = (btn_avail - btn_gap * (row_count - 1)).max(1);
+                let mut widths: Vec<i32> = slice
+                    .iter()
+                    .map(|(_, label)| {
+                        measure(label, row_font) + safety + 2 * btn_pad + badge_side + badge_gap
+                    })
+                    .collect();
+                fit_zone_row_widths(&mut widths, usable);
+                let y = ys + row_margin;
+                let h = (hs - 2 * row_margin).max(8);
+                let mut x = btn_left;
+                for ((block, label_full), width) in slice.iter().zip(widths.iter()) {
+                    let button = build_zone_button(
+                        x,
+                        y,
+                        *width,
+                        h,
+                        *block,
+                        label_full,
+                        row_font,
+                        badge_side,
+                        badge_gap,
+                        btn_pad,
+                        safety,
+                        taskbar_dip_px(14, dpi),
+                        measure,
+                    );
+                    buttons.push(button);
+                    x += *width + btn_gap;
+                }
+                let _ = row;
             }
-        } else if natural_total > usable {
-            // Proportional shrink as a last resort (extreme narrow bar).
-            let mut used = 0;
-            let last_index = widths.len().saturating_sub(1);
-            for (index, width) in widths.iter_mut().enumerate() {
-                if index == last_index {
-                    *width = (usable - used).max(1);
-                } else {
-                    let scaled = ((*width as i64 * usable as i64) / natural_total.max(1) as i64)
-                        .max(1) as i32;
-                    *width = scaled.min((usable - used).max(1));
-                }
-                used += *width;
+        } else {
+            let usable = (btn_avail - btn_gaps).max(1);
+            let mut widths: Vec<i32> = zones
+                .iter()
+                .map(|(_, label)| measure(label, bf) + safety + 2 * btn_pad + badge_w + badge_gap)
+                .collect();
+            fit_zone_row_widths(&mut widths, usable);
+            let mut x = btn_left;
+            for ((block, label_full), width) in zones.iter().zip(widths.iter()) {
+                let button = build_zone_button(
+                    x,
+                    btn_y,
+                    *width,
+                    btn_h,
+                    *block,
+                    label_full,
+                    bf,
+                    badge_w,
+                    badge_gap,
+                    btn_pad,
+                    safety,
+                    taskbar_dip_px(24, dpi),
+                    measure,
+                );
+                buttons.push(button);
+                x += *width + btn_gap;
             }
-        }
-        let mut x = btn_left;
-        for ((block, label_full), width) in zones.iter().zip(widths.iter()) {
-            let width = (*width).max(1);
-            let label_w = measure(label_full, bf);
-            let room_no_badge = (width - 2 * btn_pad).max(1);
-            let room_badge = (width - 2 * btn_pad - badge_w - badge_gap).max(1);
-            let show_badge = width >= badge_w + badge_gap + 2 * btn_pad
-                && label_w + safety <= room_badge
-                && btn_h >= taskbar_dip_px(24, dpi);
-            let (font_px, label, badge, badge_rect, text_rect) = if show_badge {
-                let label = if label_w <= room_badge {
-                    label_full.clone()
-                } else {
-                    truncate_taskbar_label_measured(label_full, bf, room_badge, measure)
-                };
-                let content_w = badge_w
-                    + if label.is_empty() {
-                        0
-                    } else {
-                        badge_gap + measure(&label, bf) + safety
-                    };
-                let content_x = x + btn_pad + (width - 2 * btn_pad - content_w).max(0) / 2;
-                let badge_y = btn_y + (btn_h - badge_w) / 2;
-                let badge_rect = TaskbarLeftRect::new(content_x, badge_y, badge_w, badge_w);
-                let text_x = badge_rect.right() + badge_gap;
-                let text_w = (x + width - btn_pad - text_x).max(0);
-                let text_rect = if label.is_empty() {
-                    TaskbarLeftRect::ZERO
-                } else {
-                    TaskbarLeftRect::new(text_x, btn_y, text_w, btn_h)
-                };
-                (bf, label, block.to_string(), badge_rect, text_rect)
-            } else {
-                // Full label at the design font when it fits; otherwise shrink
-                // the glyph height to the room and truncate only if still over.
-                let mut font_px = bf;
-                while font_px > 8 && measure(label_full, font_px) + safety > room_no_badge {
-                    font_px -= 1;
-                }
-                let label = if measure(label_full, font_px) + safety <= room_no_badge {
-                    label_full.clone()
-                } else {
-                    truncate_taskbar_label_measured(label_full, font_px, room_no_badge, measure)
-                };
-                let text_rect = if label.is_empty() {
-                    TaskbarLeftRect::ZERO
-                } else {
-                    TaskbarLeftRect::new(x + btn_pad, btn_y, room_no_badge, btn_h)
-                };
-                (
-                    font_px,
-                    label,
-                    String::new(),
-                    TaskbarLeftRect::ZERO,
-                    text_rect,
-                )
-            };
-            let badge_font_px = if badge_rect.w > 0 {
-                ((badge_rect.w.min(badge_rect.h) * 72) / 100).max(7)
-            } else {
-                0
-            };
-            buttons.push(TaskbarLeftButton {
-                block: *block,
-                badge,
-                label,
-                rect: TaskbarLeftRect::new(x, btn_y, width, btn_h),
-                badge_rect,
-                text_rect,
-                big: true,
-                font_px,
-                badge_font_px,
-            });
-            x += width + btn_gap;
         }
     }
 
@@ -2865,6 +3060,25 @@ pub fn split_monitor_rows(
     }
 }
 
+/// v2.10.28: blank taskbar width (px) left of the centered icon band after
+/// the two 6 DIP edge margins — the maximum width the taskbar-left bar may
+/// use without covering taskbar icons. Pure helper shared by geometry and the
+/// `bar-pos-switch avail_w=..` diagnostic log.
+pub fn taskbar_left_available_width(
+    taskbar: (i32, i32, i32, i32),
+    icon_area_left: Option<i32>,
+    dpi: u32,
+) -> i32 {
+    let (left, _top, right, _bottom) = taskbar;
+    let width = right - left;
+    if width <= 0 {
+        return 0;
+    }
+    let margin = taskbar_dip_px(6, dpi).max(2);
+    let band_left = icon_area_left.unwrap_or(left + width * 32 / 100);
+    (band_left - left) - 2 * margin
+}
+
 /// Computes the taskbar-left bar rectangle from the taskbar rect
 /// `(left, top, right, bottom)`, the left edge of the centered icon band
 /// (`icon_area_left`, `None` falls back to 32 % of the taskbar width) and the
@@ -2885,8 +3099,7 @@ pub fn taskbar_left_geometry(
         return None;
     }
     let margin = taskbar_dip_px(6, dpi).max(2);
-    let band_left = icon_area_left.unwrap_or(left + width * 32 / 100);
-    let available = (band_left - left) - 2 * margin;
+    let available = taskbar_left_available_width(taskbar, icon_area_left, dpi);
     if available < min_px || available <= 0 {
         return None;
     }
@@ -3044,6 +3257,17 @@ impl TaskbarCanvas {
 
     pub fn min_alpha(&self) -> u8 {
         self.pixels.chunks_exact(4).map(|p| p[3]).min().unwrap_or(0)
+    }
+
+    /// v2.10.26: fills the whole canvas with an opaque solid colour (BGRA
+    /// premultiplied, alpha = 255).
+    pub fn fill_solid(&mut self, rgb: (u8, u8, u8)) {
+        for chunk in self.pixels.chunks_exact_mut(4) {
+            chunk[0] = rgb.2;
+            chunk[1] = rgb.1;
+            chunk[2] = rgb.0;
+            chunk[3] = 255;
+        }
     }
 
     /// Source-over composite of a straight RGB colour at coverage `alpha`
@@ -3367,7 +3591,7 @@ pub fn paint_taskbar_badge(
         fill,
         alpha,
     );
-    let ring = (badge_rect.w.min(badge_rect.h) as f32 * 0.08).max(1.0);
+    let ring = (badge_rect.w.min(badge_rect.h) as f32 * 0.09).max(1.0);
     canvas.stroke_rounded_rect(
         badge_rect.x,
         badge_rect.y,
@@ -3376,7 +3600,7 @@ pub fn paint_taskbar_badge(
         radius,
         ring,
         border,
-        if active { 230 } else { 170 },
+        if active { 235 } else { 210 },
     );
     let expected = (badge_rect.w as usize) * (badge_rect.h as usize);
     if digit_mask.len() == expected {
@@ -4148,7 +4372,7 @@ mod tests {
             topbar_version_slot(13),
             version_slot_for_label(13, crate::VERSION_LABEL)
         );
-        assert_eq!(crate::VERSION_LABEL, "v2.10.25");
+        assert_eq!(crate::VERSION_LABEL, "v2.10.33");
     }
 
     #[test]
@@ -4865,6 +5089,23 @@ mod tests {
         assert!(taskbar_left_geometry(taskbar, Some(100), desired, min_px, dpi).is_none());
         let fallback = taskbar_left_geometry(taskbar, None, desired, min_px, dpi).unwrap();
         assert!(fallback.x + fallback.width <= 2560 * 32 / 100);
+        assert!(taskbar_left_geometry(taskbar, None, desired, min_px, dpi).is_some());
+        assert_eq!(
+            taskbar_left_available_width(taskbar, Some(900), dpi),
+            900 - 18
+        );
+        assert_eq!(
+            taskbar_left_available_width(taskbar, Some(260), dpi),
+            260 - 18
+        );
+        assert_eq!(
+            taskbar_left_available_width(taskbar, None, dpi),
+            2560 * 32 / 100 - 18
+        );
+        assert_eq!(
+            taskbar_left_available_width((0, 0, 0, 0), Some(100), dpi),
+            0
+        );
         assert!(taskbar_left_geometry((0, 0, 0, 0), Some(100), desired, min_px, dpi).is_none());
     }
 
@@ -5275,7 +5516,9 @@ mod tests {
             assert_eq!(border, digit);
             assert_ne!(mfill, mborder);
             assert_eq!(mborder, taskbar_colorref_rgb(palette.badge_muted_border));
-            assert_eq!(mdigit, taskbar_colorref_rgb(palette.muted));
+            // v2.10.26: badge glyphs use the full-contrast text colour.
+            assert_eq!(mdigit, taskbar_colorref_rgb(palette.text));
+            assert!((luma(mdigit) - luma(mfill)).abs() >= 100);
             // Badge digit contrasts with the badge fill.
             assert!((luma(digit) - luma(fill)).abs() >= 40);
             let (_, alpha_active) = taskbar_left_button_fill(&palette, true);
@@ -6268,20 +6511,38 @@ mod tests {
         assert!(!text.contains('↓'), "got {text}");
         // v2.10.24: temperature follows the device percentage in the same cell.
         let all_on = taskbar_left_parts(&snapshot, &with(&[]), langs);
-        let text = line_text(&all_on.iter().flat_map(|p| p.pieces.clone()).collect::<Vec<_>>());
+        let text = line_text(
+            &all_on
+                .iter()
+                .flat_map(|p| p.pieces.clone())
+                .collect::<Vec<_>>(),
+        );
         assert!(text.contains("CPU 12% 54°C"), "got {text}");
         assert!(text.contains("GPU 23% 56°C"), "got {text}");
         assert!(text.contains("DISK 63% 45°C"), "got {text}");
-        assert!(!text.contains("CPU温度") && !text.contains("GPU温度"), "got {text}");
+        assert!(
+            !text.contains("CPU温度") && !text.contains("GPU温度"),
+            "got {text}"
+        );
         // cpuTemp off → CPU % stays, its °C is trimmed.
         let no_cpu_temp = taskbar_left_parts(&snapshot, &with(&[("cpuTemp", false)]), langs);
-        let text = line_text(&no_cpu_temp.iter().flat_map(|p| p.pieces.clone()).collect::<Vec<_>>());
+        let text = line_text(
+            &no_cpu_temp
+                .iter()
+                .flat_map(|p| p.pieces.clone())
+                .collect::<Vec<_>>(),
+        );
         assert!(text.contains("CPU 12%"), "got {text}");
         assert!(!text.contains("54°C"), "got {text}");
         assert!(text.contains("GPU 23% 56°C"), "got {text}");
         // gpuTemp off → GPU usage stays, its °C is trimmed.
         let no_gpu_temp = taskbar_left_parts(&snapshot, &with(&[("gpuTemp", false)]), langs);
-        let text = line_text(&no_gpu_temp.iter().flat_map(|p| p.pieces.clone()).collect::<Vec<_>>());
+        let text = line_text(
+            &no_gpu_temp
+                .iter()
+                .flat_map(|p| p.pieces.clone())
+                .collect::<Vec<_>>(),
+        );
         assert!(text.contains("GPU 23%"), "got {text}");
         assert!(!text.contains("56°C"), "got {text}");
         assert!(!text.contains("GPU温度"), "got {text}");
@@ -6291,7 +6552,12 @@ mod tests {
             &with(&[("gpu", false), ("gpuTemp", true)]),
             langs,
         );
-        let text = line_text(&only_gpu_temp.iter().flat_map(|p| p.pieces.clone()).collect::<Vec<_>>());
+        let text = line_text(
+            &only_gpu_temp
+                .iter()
+                .flat_map(|p| p.pieces.clone())
+                .collect::<Vec<_>>(),
+        );
         assert!(!text.contains("GPU"), "got {text}");
         assert!(!text.contains("56°C"), "got {text}");
         // CPU usage off hides CPU incl. its temperature.
@@ -6300,7 +6566,12 @@ mod tests {
             &with(&[("cpu", false), ("cpuTemp", true)]),
             langs,
         );
-        let text = line_text(&only_cpu_temp.iter().flat_map(|p| p.pieces.clone()).collect::<Vec<_>>());
+        let text = line_text(
+            &only_cpu_temp
+                .iter()
+                .flat_map(|p| p.pieces.clone())
+                .collect::<Vec<_>>(),
+        );
         assert!(!text.contains("CPU"), "got {text}");
         assert!(!text.contains("54°C"), "got {text}");
     }
@@ -6447,10 +6718,22 @@ mod tests {
     fn v21024_time_formats_fit_groups_and_monitor_cell_frame() {
         // All four taskbar time formats (v2.10.24).
         assert_eq!(taskbar_left_time_text_full(18, 3, 5, false, false), "18:03");
-        assert_eq!(taskbar_left_time_text_full(18, 3, 5, false, true), "18:03:05");
-        assert_eq!(taskbar_left_time_text_full(0, 5, 9, true, false), "12:05 AM");
-        assert_eq!(taskbar_left_time_text_full(13, 7, 9, true, true), "1:07:09 PM");
-        assert_eq!(taskbar_left_time_text_full(12, 0, 0, true, true), "12:00:00 PM");
+        assert_eq!(
+            taskbar_left_time_text_full(18, 3, 5, false, true),
+            "18:03:05"
+        );
+        assert_eq!(
+            taskbar_left_time_text_full(0, 5, 9, true, false),
+            "12:05 AM"
+        );
+        assert_eq!(
+            taskbar_left_time_text_full(13, 7, 9, true, true),
+            "1:07:09 PM"
+        );
+        assert_eq!(
+            taskbar_left_time_text_full(12, 0, 0, true, true),
+            "12:00:00 PM"
+        );
         // fit_groups picks the same tier as fit and returns per-metric groups.
         let snapshot = full_snapshot();
         let all_parts = parts(&snapshot);
@@ -6495,7 +6778,10 @@ mod tests {
             plan.monitor_cell_at(20, 35).map(|cell| cell.key.as_str()),
             Some("cpu")
         );
-        assert!(plan.monitor_cell_at(70, 35).is_none(), "time is not a monitor item");
+        assert!(
+            plan.monitor_cell_at(70, 35).is_none(),
+            "time is not a monitor item"
+        );
         assert!(plan.monitor_cell_at(200, 5).is_none());
     }
 
@@ -6540,7 +6826,10 @@ mod tests {
         let up = parts.iter().find(|part| part.metric == "netUp").unwrap();
         assert_eq!(up.pieces[0].run.as_ref().unwrap().text, "↑");
         assert!(matches!(up.pieces[0].slot, Slot::PrefixBadge(side) if side == zone_badge_side));
-        assert_eq!(prefix_badge_geometry("↑", zone_badge_side, &measure).0, zone_badge_side);
+        assert_eq!(
+            prefix_badge_geometry("↑", zone_badge_side, &measure).0,
+            zone_badge_side
+        );
         // English `CPU ` / Chinese `内存 ` widen only to hold the prefix text
         // itself — strictly narrower than prefix + value + temperature.
         let langs_en = LabelLangs::uniform(LabelLang::En);
@@ -6570,7 +6859,10 @@ mod tests {
         }];
         apply_monitor_prefix_badges(&mut extra, zone_badge_side);
         assert_eq!(extra[0].pieces[0].slot, Slot::Natural);
-        let mut column = vec![Piece::label("GPU ", Tone::Muted), Piece::number("23", Tone::Value)];
+        let mut column = vec![
+            Piece::label("GPU ", Tone::Muted),
+            Piece::number("23", Tone::Value),
+        ];
         assert!(tag_prefix_badge(&mut column, zone_badge_side));
         assert!(matches!(column[0].slot, Slot::PrefixBadge(_)));
         assert_eq!(column[1].slot, Slot::Digits2);
@@ -6597,5 +6889,128 @@ mod tests {
             }
         }
         assert!(inside, "the badge box must be painted");
+    }
+
+    #[test]
+    fn v21026_badge_scale_drives_zone_and_prefix_badges() {
+        // 62 % stays the v2.10.25 default; the new scales widen/narrow both.
+        assert_eq!(taskbar_badge_side_pct(48, 62), taskbar_badge_side(48));
+        assert_eq!(taskbar_badge_side_pct(48, 46), 22);
+        assert_eq!(taskbar_badge_side_pct(48, 78), 37);
+        assert_eq!(taskbar_badge_side_pct(48, 92), 44);
+        // Never exceeds the row minus 2 px, never below 8 px.
+        assert_eq!(taskbar_badge_side_pct(10, 92), 8);
+        assert_eq!(taskbar_badge_side_pct(48, 96), 46);
+        let geo = client_geo(900, 48);
+        let fonts_xl = taskbar_left_fonts_with_options(
+            &geo,
+            96,
+            0,
+            0,
+            0,
+            TaskbarLeftLayoutKind::Stacked,
+            92,
+            1,
+        );
+        let zones = sample_zone_titles();
+        let plan_xl = taskbar_left_layout_a(&geo, 96, fonts_xl, None, &zones, &est_measure);
+        assert_eq!(
+            plan_xl.buttons[0].badge_rect.w,
+            taskbar_badge_side_pct(geo.row1_h, 92)
+        );
+        let fonts_sm = taskbar_left_fonts_with_options(
+            &geo,
+            96,
+            0,
+            0,
+            0,
+            TaskbarLeftLayoutKind::Stacked,
+            46,
+            1,
+        );
+        let plan_sm = taskbar_left_layout_a(&geo, 96, fonts_sm, None, &zones, &est_measure);
+        assert_eq!(
+            plan_sm.buttons[0].badge_rect.w,
+            taskbar_badge_side_pct(geo.row1_h, 46)
+        );
+        assert!(plan_xl.buttons[0].badge_rect.w > plan_sm.buttons[0].badge_rect.w);
+        // Contrast uplift: muted badges use the full text colour and a
+        // brighter ring on dark, darker ring on light.
+        let dark = taskbar_left_palette(false);
+        let (_, dark_border, dark_digit) = taskbar_left_badge_colors(&dark, false);
+        assert_eq!(dark_digit, taskbar_colorref_rgb(dark.text));
+        assert!(dark_border.0 > 110 && dark_border.1 > 110 && dark_border.2 > 110);
+        let light = taskbar_left_palette(true);
+        let (_, light_border, light_digit) = taskbar_left_badge_colors(&light, false);
+        assert_eq!(light_digit, taskbar_colorref_rgb(light.text));
+        assert!(light_border.0 < 110 && light_border.1 < 110 && light_border.2 < 110);
+        // Canvas fill_solid produces opaque premultiplied pixels.
+        let mut canvas = TaskbarCanvas::new(4, 3);
+        canvas.fill_solid((32, 32, 32));
+        assert_eq!(canvas.pixel(1, 1), [32, 32, 32, 255]);
+        assert_eq!(canvas.min_alpha(), 255);
+    }
+
+    #[test]
+    fn v21026_split_layout_supports_two_zone_rows_with_shared_hit_rects() {
+        let geo = client_geo(1100, 48);
+        let fonts =
+            taskbar_left_fonts_with_options(&geo, 96, 0, 0, 0, TaskbarLeftLayoutKind::Split, 62, 2);
+        let zones = sample_zone_titles();
+        let grid = |_f1: i32, _f2: i32| 260;
+        let monitor_on = true;
+        let plan = taskbar_left_layout_b(
+            &geo,
+            96,
+            fonts,
+            Some("v2.10.26"),
+            &zones,
+            monitor_on,
+            &grid,
+            &est_measure,
+        );
+        assert_eq!(plan.buttons.len(), 4);
+        // Top row: 2, 3; bottom row: 4, 5 — two distinct rows, non-overlapping.
+        let top: Vec<&TaskbarLeftButton> = plan
+            .buttons
+            .iter()
+            .filter(|b| b.rect.y < geo.row2_y)
+            .collect();
+        let bottom: Vec<&TaskbarLeftButton> = plan
+            .buttons
+            .iter()
+            .filter(|b| b.rect.y >= geo.row2_y)
+            .collect();
+        assert_eq!(top.len(), 2);
+        assert_eq!(bottom.len(), 2);
+        assert_eq!((top[0].block, top[1].block), (2, 3));
+        assert_eq!((bottom[0].block, bottom[1].block), (4, 5));
+        assert_eq!(bottom[0].rect.x, top[0].rect.x);
+        assert!(top[0].rect.right() <= top[1].rect.x);
+        assert!(top[0].badge_rect.w <= top[0].rect.h);
+        // Hit-testing uses the exact same plan rects.
+        let cx = |b: &TaskbarLeftButton| (b.rect.x + b.rect.w / 2, b.rect.y + b.rect.h / 2);
+        for button in &plan.buttons {
+            let (x, y) = cx(button);
+            assert_eq!(plan.hit(x, y), Some(TaskbarLeftHit::Zone(button.block)));
+        }
+        // Single-row mode still puts all four zones in one full-height row.
+        let fonts1 =
+            taskbar_left_fonts_with_options(&geo, 96, 0, 0, 0, TaskbarLeftLayoutKind::Split, 62, 1);
+        let plan1 = taskbar_left_layout_b(
+            &geo,
+            96,
+            fonts1,
+            Some("v2.10.26"),
+            &zones,
+            monitor_on,
+            &grid,
+            &est_measure,
+        );
+        assert_eq!(plan1.buttons.len(), 4);
+        assert!(plan1
+            .buttons
+            .iter()
+            .all(|b| b.rect.y == plan1.buttons[0].rect.y));
     }
 }

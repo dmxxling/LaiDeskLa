@@ -49,17 +49,22 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
     CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW,
-    Ellipse, EndPaint, FillRect, GdiFlush, GetDC, GetGlyphOutlineW, GetSysColor,
-    GetTextExtentPoint32W, GetTextMetricsW, InvalidateRect, Polygon, ReleaseDC, RoundRect,
-    ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER,
-    ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLEARTYPE_QUALITY,
-    COLOR_DESKTOP, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, GGO_METRICS, GLYPHMETRICS, HBITMAP, HBRUSH,
-    HDC, HFONT, HGDIOBJ, PAINTSTRUCT, SRCCOPY, TEXTMETRICW, TRANSPARENT,
+    Ellipse, EndPaint, FillRect, GdiFlush, GetDC,
+    GetGlyphOutlineW, GetSysColor, GetTextExtentPoint32W, GetTextMetricsW, InvalidateRect, Polygon,
+    ReleaseDC, RoundRect, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+    AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    BLENDFUNCTION, CLEARTYPE_QUALITY, COLOR_DESKTOP, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
+    GGO_METRICS, GLYPHMETRICS, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT, SRCCOPY,
+    TEXTMETRICW, TRANSPARENT,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, GetGuiResources, GetProcessHandleCount, ResetEvent,
+    WaitForSingleObject,
+};
 use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::Controls::{
@@ -83,10 +88,10 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW,
-    DrawIconEx, EnumChildWindows, FindWindowW, GetClassNameW, GetClientRect, GetCursorPos,
-    GetDlgCtrlID, GetDlgItem, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsChild, IsWindow,
-    IsWindowVisible, KillTimer, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage,
+    DrawIconEx, EnumChildWindows, FindWindowW, GetClassNameW, GetClientRect,
+    GetCursorPos, GetDlgCtrlID, GetDlgItem, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsChild,
+    IsWindow, IsWindowVisible, KillTimer, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage,
     RegisterClassW, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, CS_DBLCLKS,
     CS_HREDRAW, CS_VREDRAW, DI_NORMAL, ES_AUTOHSCROLL, EVENT_OBJECT_REORDER,
@@ -651,6 +656,22 @@ fn startup_log(origin: Instant, message: &str) {
     ));
 }
 
+/// v2.10.33: greppable restart-comparison stamp for the real-device check
+/// (`startup-ts: stage=process-start|first-frame|zones-ready …`). The line is
+/// prefixed with the local wall-clock timestamp by the log writer and also
+/// carries `elapsed_ms` since `main()`'s first line.
+pub fn log_startup_ts(stage: &str, origin: Instant, detail: &str) {
+    let detail = if detail.is_empty() {
+        String::new()
+    } else {
+        format!(" {detail}")
+    };
+    log_error(&format!(
+        "startup-ts: stage={stage} elapsed_ms={:.1}{detail}",
+        origin.elapsed().as_secs_f64() * 1000.0
+    ));
+}
+
 pub fn run(
     mut config: ConfigDocument,
     startup_origin: Instant,
@@ -1173,6 +1194,47 @@ unsafe fn handle_monitor_menu_choice(hwnd: HWND, chosen: u32) {
     log_error(&format!("monitor menu: {key} -> {}", !current));
 }
 
+/// v2.10.33: long-run resource audit heartbeat (10 min, one log line): working
+/// set MB, peak MB, handle count and GDI/USER object counts. Zero work on the
+/// 1 s tick unless due (one atomic load).
+static RESOURCE_HEARTBEAT_LAST_MS: AtomicU64 = AtomicU64::new(0);
+
+unsafe fn log_resource_heartbeat() {
+    let process = GetCurrentProcess();
+    let mut counters: PROCESS_MEMORY_COUNTERS = zeroed();
+    counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let mem_ok = GetProcessMemoryInfo(process, &mut counters, counters.cb) != 0;
+    let (mem_mb, peak_mb) = if mem_ok {
+        (
+            counters.WorkingSetSize as u64 / (1024 * 1024),
+            counters.PeakWorkingSetSize as u64 / (1024 * 1024),
+        )
+    } else {
+        (0, 0)
+    };
+    let mut handles = 0u32;
+    let _ = GetProcessHandleCount(process, &mut handles);
+    // GR_GDIOBJECTS = 0, GR_USEROBJECTS = 1.
+    let gdi_objects = GetGuiResources(process, 0);
+    let user_objects = GetGuiResources(process, 1);
+    log_error(&ui_watchdog::resource_heartbeat_line(
+        mem_mb,
+        peak_mb,
+        handles,
+        gdi_objects,
+        user_objects,
+    ));
+}
+
+unsafe fn maybe_log_resource_heartbeat() {
+    let now = ui_watchdog::now_ms();
+    let last = RESOURCE_HEARTBEAT_LAST_MS.load(Ordering::Relaxed);
+    if ui_watchdog::resource_heartbeat_due(now, last) {
+        RESOURCE_HEARTBEAT_LAST_MS.store(now, Ordering::Relaxed);
+        log_resource_heartbeat();
+    }
+}
+
 unsafe fn message_loop(startup_origin: Instant) -> Result<(), String> {
     log_error("stage: message_loop entry");
     // Best-effort dark/light mode for system-drawn pieces (Shell item menu,
@@ -1314,7 +1376,7 @@ unsafe fn message_loop(startup_origin: Instant) -> Result<(), String> {
         );
         // EM_SETMARGINS: C# SearchBox Padding 24,2,6,2 (magnifier + hint
         // overlay on the left, drawn in search_edit_proc WM_PAINT because
-        // the EDIT App banner does not render without a comctl32 v6
+        // the EDIT cue banner does not render without a comctl32 v6
         // manifest).
         let left = scale(24, dpi) as isize;
         let right = scale(6, dpi) as isize;
@@ -1364,6 +1426,9 @@ unsafe fn message_loop(startup_origin: Instant) -> Result<(), String> {
         state().lock().unwrap().geometry.note_layout(snapshot);
     }
     log_error("stage: after appbar");
+    if let Ok(mut last) = BAR_POSITION_LAST.lock() {
+        *last = Some(if taskbar_left { "taskbar-left" } else { "top" });
+    }
     startup_log(startup_origin, "appbar registered");
     let embedded = ensure_embedded(true)?;
     log_error(&format!(
@@ -1400,6 +1465,7 @@ unsafe fn message_loop(startup_origin: Instant) -> Result<(), String> {
             .filter_map(|b| (!b.hwnd.is_null()).then_some(b.hwnd))
             .collect::<Vec<_>>()
     };
+    let visible_box_count = visible_boxes.len();
     for box_hwnd in visible_boxes {
         UpdateWindow(box_hwnd);
     }
@@ -1407,6 +1473,22 @@ unsafe fn message_loop(startup_origin: Instant) -> Result<(), String> {
         startup_origin,
         "first frame visible (bar + visible boxes painted)",
     );
+    log_startup_ts(
+        "first-frame",
+        startup_origin,
+        &format!("visible_boxes={visible_box_count}"),
+    );
+    // v2.10.33: one-time legacy HKCU\...\Run -> scheduled task migration on a
+    // short-lived background thread so it never delays the first frame.
+    {
+        let auto_start_config = state().lock().unwrap().config.auto_start();
+        if let Err(error) = std::thread::Builder::new()
+            .name("laideskla-autostart-migrate".to_owned())
+            .spawn(move || crate::autostart::migrate_legacy_run_on_startup(auto_start_config))
+        {
+            log_error(&format!("autostart: migration thread spawn failed: {error}"));
+        }
+    }
     // v2.10.0: now that the status bar has its first frame on screen, attach
     // the native Shell views inside the visible hosts (cold start stays fast;
     // item enumeration itself is asynchronous and polled from the 1 s tick).
@@ -1425,6 +1507,11 @@ unsafe fn message_loop(startup_origin: Instant) -> Result<(), String> {
     startup_log(
         startup_origin,
         &format!("native zone views attached for {visible_block_count} visible block(s)"),
+    );
+    log_startup_ts(
+        "zones-ready",
+        startup_origin,
+        &format!("visible_blocks={visible_block_count}"),
     );
     // Deferred: list entries and create windows/tooltips/drop targets for the
     // hidden boxes after the first frame is already on screen.
@@ -2059,13 +2146,14 @@ unsafe fn probe_taskbar() -> Option<TaskbarProbe> {
 unsafe fn taskbar_left_geometry_now(
     hwnd: HWND,
     dpi: u32,
-) -> Option<(TaskbarProbe, monitor_bar::TaskbarLeftGeometry)> {
+) -> Option<(TaskbarProbe, monitor_bar::TaskbarLeftGeometry, i32)> {
     let probe = probe_taskbar()?;
     let min_px = monitor_bar::taskbar_dip_px(140, dpi).max(120);
+    let available = monitor_bar::taskbar_left_available_width(probe.rect, probe.icon_left, dpi);
     let desired = taskbar_left_desired_width(hwnd, &probe, dpi).max(min_px);
     let geo =
         monitor_bar::taskbar_left_geometry(probe.rect, probe.icon_left, desired, min_px, dpi)?;
-    Some((probe, geo))
+    Some((probe, geo, available))
 }
 
 /// Moves the status-bar window into the taskbar's left blank area, same height
@@ -2121,19 +2209,29 @@ unsafe fn refresh_taskbar_left_theme() -> bool {
 /// through to the system taskbar menu). `disabled` (switch back to「顶部」):
 /// removes `WS_EX_LAYERED` and `WS_EX_NOACTIVATE` so the classic opaque bar
 /// paints normally again.
-unsafe fn apply_taskbar_left_layer(hwnd: HWND, enabled: bool) {
+/// Returns `true` when the extended style actually changed. v2.10.28: a
+/// visible window takes WS_EX_LAYERED on/off only once the style change is
+/// committed with `SetWindowPos(SWP_FRAMECHANGED)`; callers that do not
+/// position the window right after this call (the 顶部 fallback path) rely on
+/// this flag to refresh the frame, so switching 任务栏左侧 ↔ 顶部 never leaves
+/// a stale layered/non-layered frame (which could hide the bar on the way
+/// back to taskbar-left).
+unsafe fn apply_taskbar_left_layer(hwnd: HWND, enabled: bool) -> bool {
     let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    let mut changed = false;
     if enabled {
         let new_ex = ex | WS_EX_NOACTIVATE_U32 | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED;
         if new_ex != ex {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex as isize);
             TASKBAR_PRESENT_DIRTY.store(true, Ordering::Release);
+            changed = true;
         }
         TASKBAR_LEFT_ACTIVE.store(true, Ordering::Release);
     } else {
         let new_ex = ex & !(WS_EX_NOACTIVATE_U32 | WS_EX_LAYERED);
         if new_ex != ex {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex as isize);
+            changed = true;
         }
         TASKBAR_LEFT_ACTIVE.store(false, Ordering::Release);
         TASKBAR_PRESENT_DIRTY.store(true, Ordering::Release);
@@ -2142,6 +2240,20 @@ unsafe fn apply_taskbar_left_layer(hwnd: HWND, enabled: bool) {
             uninstall_taskbar_winevent_hook();
         }
     }
+    if changed {
+        // Commit the style change to the cached window frame (no move/size/
+        // z-order change, so no flicker and no position notification).
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+    changed
 }
 
 /// v2.10.18 Z-order guard (steering fix #2): in taskbar-left mode the Win11
@@ -2199,11 +2311,12 @@ unsafe extern "system" fn taskbar_winevent_proc(
     _thread: u32,
     _time: u32,
 ) {
-    if !TASKBAR_LEFT_ACTIVE.load(Ordering::Acquire) {
-        return;
-    }
     let bar = TASKBAR_WINEVENT_BAR.load(Ordering::Acquire) as HWND;
-    if bar.is_null() || IsWindow(bar) == 0 || IsWindowVisible(bar) == 0 {
+    let bar_active = TASKBAR_LEFT_ACTIVE.load(Ordering::Acquire)
+        && !bar.is_null()
+        && IsWindow(bar) != 0
+        && IsWindowVisible(bar) != 0;
+    if !bar_active {
         return;
     }
     if event == EVENT_SYSTEM_FOREGROUND {
@@ -2236,12 +2349,14 @@ unsafe extern "system" fn taskbar_winevent_proc(
     } else {
         return;
     }
-    let _ = ensure_taskbar_left_on_top(bar, "winevent");
+    if bar_active {
+        let _ = ensure_taskbar_left_on_top(bar, "winevent");
+    }
 }
 
-unsafe fn install_taskbar_winevent_hook(hwnd: HWND) {
-    TASKBAR_WINEVENT_BAR.store(hwnd as isize, Ordering::Release);
-    TASKBAR_LEFT_ACTIVE.store(true, Ordering::Release);
+/// Creates the two taskbar Z-order WinEvent hooks once (idempotent) for the
+/// taskbar-left bar.
+unsafe fn install_taskbar_winevent_hooks() {
     let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
     if TASKBAR_HOOK_FG.load(Ordering::Acquire) == 0 {
         let hook = SetWinEventHook(
@@ -2277,8 +2392,13 @@ unsafe fn install_taskbar_winevent_hook(hwnd: HWND) {
     }
 }
 
-unsafe fn uninstall_taskbar_winevent_hook() {
-    TASKBAR_LEFT_ACTIVE.store(false, Ordering::Release);
+unsafe fn install_taskbar_winevent_hook(hwnd: HWND) {
+    TASKBAR_WINEVENT_BAR.store(hwnd as isize, Ordering::Release);
+    TASKBAR_LEFT_ACTIVE.store(true, Ordering::Release);
+    install_taskbar_winevent_hooks();
+}
+
+unsafe fn remove_taskbar_winevent_hooks() {
     for slot in [&TASKBAR_HOOK_FG, &TASKBAR_HOOK_REORDER] {
         let raw = slot.swap(0, Ordering::AcqRel) as HWINEVENTHOOK;
         if !raw.is_null() {
@@ -2289,6 +2409,11 @@ unsafe fn uninstall_taskbar_winevent_hook() {
             ));
         }
     }
+}
+
+unsafe fn uninstall_taskbar_winevent_hook() {
+    TASKBAR_LEFT_ACTIVE.store(false, Ordering::Release);
+    remove_taskbar_winevent_hooks();
     TASKBAR_WINEVENT_BAR.store(0, Ordering::Release);
 }
 
@@ -2378,6 +2503,20 @@ fn ui_stage_log_exit(stage: u8, extra: &str) {
     }
 }
 
+/// v2.10.28: last applied status-bar position for `bar-pos-switch from=.. to=..`
+/// diagnostics (initialized lazily from the first apply).
+static BAR_POSITION_LAST: Mutex<Option<&'static str>> = Mutex::new(None);
+/// v2.10.29: counters for the position-pill click entry (`bar-pos-click`) and
+/// the full switch (`bar-pos-switch`). Read by the Windows settings-window
+/// tests to prove a real pill click reaches `apply_top_bar_position` and logs
+/// both lines (the 12:46 real-device log had zero `bar-pos-switch` rows).
+static BAR_POS_CLICK_COUNT: AtomicU64 = AtomicU64::new(0);
+static BAR_POS_SWITCH_COUNT: AtomicU64 = AtomicU64::new(0);
+/// v2.10.28: available blank taskbar width (px) and fallback reason of the
+/// last `place_bar_taskbar_left` attempt, read by the `bar-pos-switch` log.
+static LAST_BAR_PLACE_AVAIL: AtomicI32 = AtomicI32::new(0);
+static LAST_BAR_PLACE_FALLBACK: Mutex<&'static str> = Mutex::new("none");
+
 unsafe fn place_bar_taskbar_left(hwnd: HWND, dpi: u32) -> bool {
     ui_watchdog::stage_enter(ui_watchdog::STAGE_TASKBAR_LEFT_PLACE);
     log_error(&format!(
@@ -2385,7 +2524,11 @@ unsafe fn place_bar_taskbar_left(hwnd: HWND, dpi: u32) -> bool {
         hwnd as usize
     ));
     refresh_taskbar_left_theme();
-    let Some((probe, geo)) = taskbar_left_geometry_now(hwnd, dpi) else {
+    let Some((probe, geo, available)) = taskbar_left_geometry_now(hwnd, dpi) else {
+        LAST_BAR_PLACE_AVAIL.store(0, Ordering::Release);
+        if let Ok(mut reason) = LAST_BAR_PLACE_FALLBACK.lock() {
+            *reason = "taskbar-unsupported";
+        }
         log_error(&format!(
             "topbar-position mode=taskbar-left fallback=top reason=taskbar-unsupported dpi={dpi}"
         ));
@@ -2393,8 +2536,12 @@ unsafe fn place_bar_taskbar_left(hwnd: HWND, dpi: u32) -> bool {
         log_error("ui-stage stage=taskbar-left-place phase=exit ms=0 result=fallback-top");
         return false;
     };
-    apply_taskbar_left_layer(hwnd, true);
-    SetWindowPos(
+    LAST_BAR_PLACE_AVAIL.store(available, Ordering::Release);
+    if let Ok(mut reason) = LAST_BAR_PLACE_FALLBACK.lock() {
+        *reason = "none";
+    }
+    let style_changed = apply_taskbar_left_layer(hwnd, true);
+    let positioned = SetWindowPos(
         hwnd,
         HWND_TOPMOST,
         geo.x,
@@ -2402,14 +2549,20 @@ unsafe fn place_bar_taskbar_left(hwnd: HWND, dpi: u32) -> bool {
         geo.width,
         geo.height,
         SWP_NOACTIVATE | SWP_FRAMECHANGED,
-    );
+    ) != 0;
+    // v2.10.28: the layered style was just (re)applied and the window moved
+    // into the taskbar. Show it explicitly when the style changed or it was
+    // hidden so the switch back from 顶部 always presents the new surface.
+    if !positioned || style_changed || IsWindowVisible(hwnd) == 0 {
+        ShowWindow(hwnd, SW_SHOWNA);
+    }
     // v2.10.21: zero-latency Z-order hook right after placement (fresh layer
     // state forces one real present).
     *LAST_PRESENT.lock().unwrap() = None;
     TASKBAR_PRESENT_DIRTY.store(true, Ordering::Release);
     install_taskbar_winevent_hook(hwnd);
     log_error(&format!(
-        "topbar-position mode=taskbar-left hwnd=0x{:x} rect=({},{},{},{}) taskbar=({},{},{},{}) icon_left={:?} row1_h={} row2_h={} dpi={dpi} light={} layered=alpha1 layout={}",
+        "topbar-position mode=taskbar-left hwnd=0x{:x} rect=({},{},{},{}) taskbar=({},{},{},{}) icon_left={:?} avail_w={} row1_h={} row2_h={} dpi={dpi} light={} layered=alpha1 style_changed={} positioned={} layout={}",
         hwnd as usize,
         geo.x,
         geo.y,
@@ -2420,9 +2573,12 @@ unsafe fn place_bar_taskbar_left(hwnd: HWND, dpi: u32) -> bool {
         probe.rect.2,
         probe.rect.3,
         probe.icon_left,
+        available,
         geo.row1_h,
         geo.row2_h,
         TASKBAR_LIGHT.load(Ordering::Relaxed) as u8,
+        style_changed as u8,
+        positioned as u8,
         state().lock().unwrap().config.taskbar_left_layout()
     ));
     // Z-order + full repaint right after placement (the first paint may run
@@ -2438,6 +2594,18 @@ unsafe fn place_bar_taskbar_left(hwnd: HWND, dpi: u32) -> bool {
 /// `taskbar-left` removes the top AppBar reservation and embeds the bar in the
 /// taskbar's left blank area; `top` restores the classic top AppBar, clock and
 /// search box.
+///
+/// v2.10.28 fixes for the 「换成顶部显示后切换不回来」 report:
+/// * the extended style (WS_EX_LAYERED / WS_EX_NOACTIVATE) is switched BEFORE
+///   the AppBar is (re)positioned and committed with SWP_FRAMECHANGED, so the
+///   window frame cache never keeps a stale layered state;
+/// * `appbar_registered` is written to the live state right when ABM_REMOVE /
+///   ABM_NEW is sent, so the synchronous WM_WINDOWPOSCHANGED / ABN_POSCHANGED
+///   handlers never see the previous mode's registration (they used to call
+///   ABM_WINDOWPOSCHANGED on a removed AppBar mid-switch);
+/// * a failed taskbar-left placement is retried once after 40 ms before the
+///   fallback, and the whole switch logs
+///   `bar-pos-switch from=.. to=.. applied=.. avail_w=.. fallback=..`.
 unsafe fn apply_top_bar_position(hwnd: HWND) -> Result<(), String> {
     if hwnd.is_null() || IsWindow(hwnd) == 0 {
         return Err("status-bar window is not available".to_owned());
@@ -2468,31 +2636,77 @@ unsafe fn apply_top_bar_position(hwnd: HWND) -> Result<(), String> {
             s.config.top_bar_on_taskbar_left(),
         )
     };
+    let to = if taskbar_left { "taskbar-left" } else { "top" };
+    let from = {
+        let mut last = BAR_POSITION_LAST.lock().unwrap();
+        match *last {
+            Some(mode) => mode,
+            None => {
+                let derived = if taskbar_left { "top" } else { "taskbar-left" };
+                *last = Some(derived);
+                derived
+            }
+        }
+    };
     let mut appbar_registered = registered;
     let mut layout_top = 0i32;
     let mut placed_taskbar = false;
+    let mut fallback: &'static str = "none";
+    LAST_BAR_PLACE_AVAIL.store(0, Ordering::Release);
+    if let Ok(mut reason) = LAST_BAR_PLACE_FALLBACK.lock() {
+        *reason = "none";
+    }
     ui_watchdog::stage_enter(ui_watchdog::STAGE_APPLY_POSITION);
     if taskbar_left {
         if registered {
             win32_host::remove_appbar(hwnd, old_width, old_height, callback);
             appbar_registered = false;
+            // Persist immediately: the SetWindowPos inside placement fires
+            // WM_WINDOWPOSCHANGED synchronously and must not report to a
+            // removed AppBar.
+            state().lock().unwrap().appbar_registered = false;
         }
         if show_bar {
             placed_taskbar = place_bar_taskbar_left(hwnd, dpi);
             if !placed_taskbar {
+                // One short retry: the shell may need a moment after ABM_REMOVE.
+                std::thread::sleep(Duration::from_millis(40));
+                placed_taskbar = place_bar_taskbar_left(hwnd, dpi);
+            }
+            if !placed_taskbar {
                 // Graceful fallback to the classic top bar (never squeeze icons).
                 // Fallback is opaque again: drop the layered colour-key style.
+                fallback = LAST_BAR_PLACE_FALLBACK
+                    .lock()
+                    .map(|reason| *reason)
+                    .unwrap_or("taskbar-unsupported");
                 apply_taskbar_left_layer(hwnd, false);
                 match win32_host::register_appbar(hwnd, width, height, callback) {
                     Ok(()) => {
                         appbar_registered = true;
                         layout_top = height;
+                        state().lock().unwrap().appbar_registered = true;
+                        log_error(&format!(
+                            "topbar-position taskbar-left fallback=top reason={fallback} avail_w={} applied=0",
+                            LAST_BAR_PLACE_AVAIL.load(Ordering::Relaxed)
+                        ));
                     }
-                    Err(error) => log_error(&format!("topbar fallback top: {error}")),
+                    Err(error) => {
+                        fallback = "appbar-register-failed";
+                        log_error(&format!("topbar fallback top: {error}"));
+                    }
                 }
             }
+        } else {
+            // Bar hidden: still drop the AppBar reservation and the layered style.
+            apply_taskbar_left_layer(hwnd, false);
+            fallback = "show_bar=0";
         }
     } else {
+        // v2.10.28: leave the layered taskbar-left style BEFORE repositioning
+        // so position_appbar's SetWindowPos(SWP_FRAMECHANGED) commits the
+        // non-layered frame of the classic opaque top bar.
+        apply_taskbar_left_layer(hwnd, false);
         if show_bar {
             let result = if registered {
                 win32_host::position_appbar(hwnd, width, height, callback)
@@ -2504,15 +2718,18 @@ unsafe fn apply_top_bar_position(hwnd: HWND) -> Result<(), String> {
                     appbar_registered = true;
                     layout_top = height;
                 }
-                Err(error) => log_error(&format!("AppBar reposition: {error}")),
+                Err(error) => {
+                    fallback = "appbar-register-failed";
+                    log_error(&format!("AppBar reposition: {error}"));
+                }
             }
         } else if registered {
             win32_host::remove_appbar(hwnd, old_width, old_height, callback);
             appbar_registered = false;
+            fallback = "show_bar=0";
+        } else {
+            fallback = "show_bar=0";
         }
-        // v2.10.18: back to the opaque top bar — remove WS_EX_LAYERED +
-        // WS_EX_NOACTIVATE so the colour-keyed taskbar-left style is gone.
-        apply_taskbar_left_layer(hwnd, false);
     }
     {
         let mut s = state().lock().unwrap();
@@ -2521,8 +2738,8 @@ unsafe fn apply_top_bar_position(hwnd: HWND) -> Result<(), String> {
     }
     let hidden = state().lock().unwrap().fullscreen_hidden;
     // v2.10.21 anti-flicker: only call ShowWindow when visibility actually
-    // changes. Switching 顶部 → 任务栏左侧 on an already-visible window no
-    // longer issues a redundant SW_SHOWNA that could re-composite the frame.
+    // changes; a mode switch that re-applied the layered style or placement
+    // already showed the window explicitly above.
     let want_visible = show_bar && !hidden;
     if (IsWindowVisible(hwnd) != 0) != want_visible {
         ShowWindow(hwnd, if want_visible { SW_SHOWNA } else { SW_HIDE });
@@ -2543,6 +2760,9 @@ unsafe fn apply_top_bar_position(hwnd: HWND) -> Result<(), String> {
     }
     let _ = ensure_embedded(true);
     InvalidateRect(hwnd, null(), 0);
+    if want_visible {
+        UpdateWindow(hwnd);
+    }
     let snapshot = current_geometry(hwnd);
     {
         let mut s = state().lock().unwrap();
@@ -2552,9 +2772,25 @@ unsafe fn apply_top_bar_position(hwnd: HWND) -> Result<(), String> {
             s.geometry.note_layout(snapshot);
         }
     }
+    if let Ok(mut last) = BAR_POSITION_LAST.lock() {
+        *last = Some(to);
+    }
     log_error(&format!(
         "topbar-position applied mode={} show_bar={show_bar} appbar_registered={appbar_registered} layout_top={layout_top} taskbar_left={placed_taskbar} dpi={dpi}",
         if taskbar_left { "taskbar-left" } else { "top" }
+    ));
+    let applied = match to {
+        "taskbar-left" => placed_taskbar,
+        _ => appbar_registered,
+    };
+    let avail_w = LAST_BAR_PLACE_AVAIL.load(Ordering::Relaxed);
+    BAR_POS_SWITCH_COUNT.fetch_add(1, Ordering::Relaxed);
+    log_error(&format!(
+        "bar-pos-switch from={from} to={to} applied={} avail_w={avail_w} fallback={fallback} taskbar_left_placed={} appbar_registered={} visible={}",
+        applied as u8,
+        placed_taskbar as u8,
+        appbar_registered as u8,
+        (IsWindowVisible(hwnd) != 0) as u8
     ));
     ui_stage_log_exit(ui_watchdog::STAGE_APPLY_POSITION, "result=ok");
     Ok(())
@@ -2902,7 +3138,7 @@ unsafe fn check_fullscreen_and_shell_layer(hwnd: HWND) {
         // up in the watchdog line; slow probes are logged (> 50 ms).
         ui_watchdog::stage_enter(ui_watchdog::STAGE_TASKBAR_LEFT_PLACE);
         let probe_started = Instant::now();
-        if let Some((probe, geo)) = taskbar_left_geometry_now(hwnd, dpi) {
+        if let Some((probe, geo, _available)) = taskbar_left_geometry_now(hwnd, dpi) {
             let mut cur: RECT = zeroed();
             GetWindowRect(hwnd, &mut cur);
             if cur.left != geo.x
@@ -3554,16 +3790,33 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 s.config.top_bar_on_taskbar_left()
             };
             if taskbar_left {
-                let snapshot = taskbar_left_snapshot(hwnd);
-                match snapshot.plan.hit(x, y) {
+                let switch_started = Instant::now();
+                // v2.10.26 fast zone response: reuse the plan the last paint
+                // already built (no state lock, no GDI measuring on click);
+                // fall back to a fresh snapshot only when no plan is cached.
+                let cached = LAST_TASKBAR_PLAN
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.clone())
+                    .filter(|(bar, _)| *bar == hwnd as isize)
+                    .map(|(_, plan)| plan);
+                let plan = match cached {
+                    Some(plan) => plan,
+                    None => taskbar_left_snapshot(hwnd).plan,
+                };
+                match plan.hit(x, y) {
                     Some(monitor_bar::TaskbarLeftHit::Zone(block)) => {
                         toggle_block_visibility(hwnd, block);
+                        log_error(&format!(
+                            "zone-switch source=taskbar-left block={block} zone-switch-ms={:.2}",
+                            switch_started.elapsed().as_secs_f64() * 1000.0
+                        ));
                     }
                     _ => {
                         // v2.10.24: clicking a bordered monitor cell (CPU / GPU /
                         // 内存 / 硬盘 / 网速) opens the same detail popup the top
                         // bar uses, anchored above the taskbar.
-                        if let Some(cell) = snapshot.plan.monitor_cell_at(x, y) {
+                        if let Some(cell) = plan.monitor_cell_at(x, y) {
                             let key = cell.key.clone();
                             let mut pt = POINT {
                                 x: cell.rect.x + cell.rect.w / 2,
@@ -3775,6 +4028,7 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_TIMER if wp == TIMER_REFRESH => {
             refresh_all();
+            maybe_log_resource_heartbeat();
             0
         }
         WM_TIMER if wp == TIMER_FULLSCREEN => {
@@ -3965,6 +4219,9 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             KillTimer(hwnd, TIMER_FULLSCREEN);
             uninstall_taskbar_winevent_hook();
             *LAST_PRESENT.lock().unwrap() = None;
+            if let Ok(mut cache) = LAST_TASKBAR_PLAN.lock() {
+                *cache = None;
+            }
             TASKBAR_PRESENT_DIRTY.store(true, Ordering::Release);
             let _ = UnregisterHotKey(hwnd, GLOBAL_SEARCH_HOTKEY_ID);
             win32_system::remove_tray_icon(hwnd);
@@ -5878,6 +6135,9 @@ static LAYERED_FAIL_LOG_MS: AtomicU64 = AtomicU64::new(0);
 /// layered surface and flash. `TASKBAR_PRESENT_DIRTY` forces the next present
 /// after a place/show/layer-style change.
 static LAST_PRESENT: Mutex<Option<(isize, i32, i32, i32, i32, i32, i32, u64)>> = Mutex::new(None);
+/// v2.10.26: last taskbar-left plan built for painting — reused for click
+/// hit-testing so a zone click costs no state lock and no GDI measuring.
+static LAST_TASKBAR_PLAN: Mutex<Option<(isize, monitor_bar::TaskbarLeftPlan)>> = Mutex::new(None);
 static TASKBAR_PRESENT_DIRTY: AtomicBool = AtomicBool::new(true);
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -5962,7 +6222,8 @@ unsafe fn text_mask_px(
 /// baseline, measured with `GetGlyphOutlineW(GGO_METRICS)` on the exact HFONT
 /// used to paint (`'0'` for Latin/digit runs, `'系'` for CJK runs).
 type InkMetrics = (i32, i32, i32, i32);
-static INK_METRICS_CACHE: OnceLock<Mutex<HashMap<(i32, i32, bool), InkMetrics>>> = OnceLock::new();
+static INK_METRICS_CACHE: OnceLock<Mutex<HashMap<(i32, i32, bool), InkMetrics>>> =
+    OnceLock::new();
 
 unsafe fn text_ink_metrics(font_px: i32, weight: i32, cjk: bool) -> InkMetrics {
     let key = (font_px.max(1), weight, cjk);
@@ -5974,7 +6235,8 @@ unsafe fn text_ink_metrics(font_px: i32, weight: i32, cjk: bool) -> InkMetrics {
     let mut result = (font_px * 8 / 10, font_px, 0, 0);
     let dc = GetDC(null_mut_hwnd());
     if !dc.is_null() {
-        let previous = SelectObject(dc, ui_font_aa_px(font_px, weight) as _);
+        let font = ui_font_aa_px(font_px, weight);
+        let previous = SelectObject(dc, font as _);
         let mut metrics: TEXTMETRICW = zeroed();
         if GetTextMetricsW(dc, &mut metrics) != 0 {
             let mut glyph: GLYPHMETRICS = zeroed();
@@ -6030,7 +6292,8 @@ unsafe fn text_mask_px_padded(
     render_mask(box_w, box_h + 2 * pad, |dc| {
         SetBkMode(dc, TRANSPARENT as i32);
         SetTextColor(dc, 0x00FF_FFFF);
-        let old_font = SelectObject(dc, ui_font_aa_px(font_px, weight) as _);
+        let font = ui_font_aa_px(font_px, weight);
+        let old_font = SelectObject(dc, font as _);
         let mut rect = RECT {
             left: 0,
             top: pad,
@@ -6237,13 +6500,15 @@ unsafe fn taskbar_left_content(
     ) = {
         let s = state().lock().unwrap();
         let kind = monitor_bar::TaskbarLeftLayoutKind::parse(&s.config.taskbar_left_layout());
-        let fonts = monitor_bar::taskbar_left_fonts(
+        let fonts = monitor_bar::taskbar_left_fonts_with_options(
             geo,
             dpi,
             s.config.taskbar_version_font_size(),
             s.config.taskbar_monitor_font_size(),
             s.config.taskbar_zone_font_size(),
             kind,
+            s.config.taskbar_badge_scale_percent(),
+            s.config.taskbar_zone_rows(),
         );
         let taskbar_items = s.config.taskbar_left_items();
         let show_monitor = s.config.show_monitor();
@@ -6334,8 +6599,8 @@ unsafe fn taskbar_left_content(
     let mut render_monitor = show_monitor;
     // v2.10.25: monitor prefix badges use the same side rule as the 2/3/4/5
     // zone number badges, taken from the monitor row's own height.
-    let badge_side1 = monitor_bar::taskbar_badge_side(geo.row1_h.max(1));
-    let badge_side2 = monitor_bar::taskbar_badge_side(geo.row2_h.max(1));
+    let badge_side1 = monitor_bar::taskbar_badge_side_pct(geo.row1_h.max(1), fonts.badge_pct);
+    let badge_side2 = monitor_bar::taskbar_badge_side_pct(geo.row2_h.max(1), fonts.badge_pct);
     match kind {
         monitor_bar::TaskbarLeftLayoutKind::Split => {
             // v2.10.22: row tokens are resolved in taskbarItemOrder, so each
@@ -6423,10 +6688,7 @@ unsafe fn taskbar_left_content(
 
 /// v2.10.24: true for the six bordered / clickable monitor items.
 fn is_monitor_metric_key(key: &str) -> bool {
-    matches!(
-        key,
-        "cpu" | "gpu" | "mem" | "disk" | "netUp" | "netDown"
-    )
+    matches!(key, "cpu" | "gpu" | "mem" | "disk" | "netUp" | "netDown")
 }
 
 /// v2.10.24: 版本号与时间等宽 —— measure both labels at their own row font and
@@ -6454,7 +6716,10 @@ unsafe fn equalize_version_time_width(
     };
     match content.kind {
         monitor_bar::TaskbarLeftLayoutKind::Stacked => {
-            let version = content.parts.iter().position(|part| part.metric == "version");
+            let version = content
+                .parts
+                .iter()
+                .position(|part| part.metric == "version");
             let time = content.parts.iter().position(|part| part.metric == "time");
             if let (Some(version), Some(time)) = (version, time) {
                 let font = content.fonts.row2_px.max(1);
@@ -6643,9 +6908,7 @@ unsafe fn taskbar_left_snapshot(hwnd: HWND) -> TaskbarLeftSnapshot {
                             group
                                 .iter()
                                 .map(|piece| {
-                                    monitor_bar::piece_width(piece, &|text| {
-                                        piece_measure(text, f2)
-                                    })
+                                    monitor_bar::piece_width(piece, &|text| piece_measure(text, f2))
                                 })
                                 .sum::<i32>()
                         })
@@ -6664,16 +6927,17 @@ unsafe fn taskbar_left_snapshot(hwnd: HWND) -> TaskbarLeftSnapshot {
                         if is_monitor_metric_key(key) {
                             let cell_x = (x - pad_x).max(0);
                             let cell_right = x + group_w + pad_x;
-                            plan.monitor_cells.push(monitor_bar::TaskbarLeftMonitorCell {
-                                key: key.clone(),
-                                rect: monitor_bar::TaskbarLeftRect::new(
-                                    cell_x,
-                                    row_y + pad_y,
-                                    (cell_right - cell_x).max(1),
-                                    (row_h - 2 * pad_y).max(1),
-                                ),
-                                row: 0,
-                            });
+                            plan.monitor_cells
+                                .push(monitor_bar::TaskbarLeftMonitorCell {
+                                    key: key.clone(),
+                                    rect: monitor_bar::TaskbarLeftRect::new(
+                                        cell_x,
+                                        row_y + pad_y,
+                                        (cell_right - cell_x).max(1),
+                                        (row_h - 2 * pad_y).max(1),
+                                    ),
+                                    row: 0,
+                                });
                         }
                         x += group_w + separator_width;
                     }
@@ -6712,16 +6976,17 @@ unsafe fn taskbar_left_snapshot(hwnd: HWND) -> TaskbarLeftSnapshot {
                         let col_x = origin_x + offsets.get(col).copied().unwrap_or(0);
                         let cell_x = (col_x - pad_x).max(plan.monitor.x);
                         let cell_right = (col_x + col_w + pad_x).min(right_limit);
-                        plan.monitor_cells.push(monitor_bar::TaskbarLeftMonitorCell {
-                            key: key.clone(),
-                            rect: monitor_bar::TaskbarLeftRect::new(
-                                cell_x,
-                                row_y + pad_y,
-                                (cell_right - cell_x).max(1),
-                                (row_h - 2 * pad_y).max(1),
-                            ),
-                            row,
-                        });
+                        plan.monitor_cells
+                            .push(monitor_bar::TaskbarLeftMonitorCell {
+                                key: key.clone(),
+                                rect: monitor_bar::TaskbarLeftRect::new(
+                                    cell_x,
+                                    row_y + pad_y,
+                                    (cell_right - cell_x).max(1),
+                                    (row_h - 2 * pad_y).max(1),
+                                ),
+                                row,
+                            });
                     }
                 }
             }
@@ -6876,20 +7141,8 @@ unsafe fn paint_taskbar_monitor_row(
             break;
         }
         paint_taskbar_monitor_piece(
-            canvas,
-            piece,
-            piece_w,
-            clipped_w,
-            x,
-            row_y,
-            row_h,
-            font_px,
-            dpi,
-            measure,
-            text_rgb,
-            muted_rgb,
-            alert_rgb,
-            palette,
+            canvas, piece, piece_w, clipped_w, x, row_y, row_h, font_px, dpi, measure, text_rgb,
+            muted_rgb, alert_rgb, palette,
         );
         x += piece_w;
     }
@@ -6934,20 +7187,8 @@ unsafe fn paint_taskbar_monitor_columns(
                 break;
             }
             paint_taskbar_monitor_piece(
-                canvas,
-                piece,
-                piece_w,
-                clipped_w,
-                x,
-                row_y,
-                row_h,
-                font_px,
-                dpi,
-                measure,
-                text_rgb,
-                muted_rgb,
-                alert_rgb,
-                palette,
+                canvas, piece, piece_w, clipped_w, x, row_y, row_h, font_px, dpi, measure,
+                text_rgb, muted_rgb, alert_rgb, palette,
             );
             x += piece_w;
         }
@@ -6962,6 +7203,9 @@ unsafe fn paint_taskbar_monitor_columns(
 unsafe fn present_taskbar_left(hwnd: HWND) {
     ui_watchdog::stage_enter(ui_watchdog::STAGE_TASKBAR_LEFT_PAINT);
     let snap = taskbar_left_snapshot(hwnd);
+    if let Ok(mut cache) = LAST_TASKBAR_PLAN.lock() {
+        *cache = Some((hwnd as isize, snap.plan.clone()));
+    }
     let mut canvas = monitor_bar::TaskbarCanvas::new(snap.width, snap.height);
     let palette = monitor_bar::taskbar_left_palette(snap.light);
     let text_rgb = monitor_bar::taskbar_colorref_rgb(palette.text);
@@ -7959,12 +8203,7 @@ enum PopupPlacement {
 }
 
 /// Vertical y (physical px) for a popup of `height` anchored at `placement`.
-unsafe fn popup_anchor_y(
-    placement: PopupPlacement,
-    height: i32,
-    dpi: u32,
-    bar_height: i32,
-) -> i32 {
+unsafe fn popup_anchor_y(placement: PopupPlacement, height: i32, dpi: u32, bar_height: i32) -> i32 {
     let margin = scale(8, dpi);
     match placement {
         PopupPlacement::BelowTopBar => bar_height + scale(4, dpi),
@@ -7984,12 +8223,7 @@ unsafe fn popup_anchor_y(
 /// v2.10.25: blits an opaque chart canvas (`#1e1e1e` background, BGRA pixels)
 /// onto a popup DC at `(x, y)`. GDI `BitBlt` ignores the alpha byte of a
 /// 32bpp BI_RGB DIB, so the chart shows its true colours.
-unsafe fn blit_chart_canvas(
-    dc: HDC,
-    x: i32,
-    y: i32,
-    canvas: &monitor_bar::TaskbarCanvas,
-) -> bool {
+unsafe fn blit_chart_canvas(dc: HDC, x: i32, y: i32, canvas: &monitor_bar::TaskbarCanvas) -> bool {
     if canvas.width <= 0 || canvas.height <= 0 {
         return false;
     }
@@ -9461,7 +9695,11 @@ unsafe fn paint_cpu_popup(hwnd: HWND) {
         &series,
         line_rgb,
         fixed_range,
-        if has_temp { "暂无温度读数" } else { "暂无占用率读数" },
+        if has_temp {
+            "暂无温度读数"
+        } else {
+            "暂无占用率读数"
+        },
     );
     let stats = if has_temp {
         monitor_chart::temperature_stats_text(&summary.stats)
@@ -10372,7 +10610,12 @@ unsafe fn toggle_from_bar(hwnd: HWND, x: i32) {
         show_seconds,
     );
     if (2..=5).contains(&block) {
+        let switch_started = Instant::now();
         toggle_block_visibility(hwnd, block);
+        log_error(&format!(
+            "zone-switch source=topbar block={block} zone-switch-ms={:.2}",
+            switch_started.elapsed().as_secs_f64() * 1000.0
+        ));
     }
 }
 
@@ -10382,28 +10625,42 @@ unsafe fn toggle_block_visibility(hwnd: HWND, block: u8) {
     if !(2..=5).contains(&block) {
         return;
     }
-    let shown = {
+    // v2.10.26 fast zone response: short state lock only — clone the document
+    // and persist it OUTSIDE the lock so the paint/timer threads never wait
+    // on disk I/O, then show/hide the partition window and repaint the bar
+    // immediately (UpdateWindow) so the active badge flips without waiting
+    // for the next message-loop turn.
+    let toggled = {
         let mut s = state().lock().unwrap();
-        let shown = s.boxes.get_mut(&block).map(|b| {
-            b.fence.hidden = !b.fence.hidden;
-            (b.hwnd, !b.fence.hidden, b.fence.clone())
-        });
-        shown.map(|(h, visible, f)| {
-            s.config
-                .update_fence(block, f.sub, &f.title, &f.path, f.hidden, f.locked);
-            let _ = s.config.save();
-            (h, visible)
-        })
+        let Some(b) = s.boxes.get_mut(&block) else {
+            return;
+        };
+        b.fence.hidden = !b.fence.hidden;
+        let hwnd_out = b.hwnd;
+        let visible = !b.fence.hidden;
+        let fence = b.fence.clone();
+        s.config.update_fence(
+            block,
+            fence.sub,
+            &fence.title,
+            &fence.path,
+            fence.hidden,
+            fence.locked,
+        );
+        (hwnd_out, visible, s.config.clone())
     };
-    if let Some((h, visible)) = shown {
-        if visible {
-            // Deferred hidden blocks may not have their native view yet.
-            attach_native_view(block);
-        }
-        show_box_window(h, visible);
-        if !hwnd.is_null() {
-            InvalidateRect(hwnd, null(), 0);
-        }
+    let (box_hwnd, visible, document) = toggled;
+    if let Err(error) = document.save() {
+        log_error(&format!("config save after zone toggle: {error}"));
+    }
+    if visible {
+        // Deferred hidden blocks may not have their native view yet.
+        attach_native_view(block);
+    }
+    show_box_window(box_hwnd, visible);
+    if !hwnd.is_null() {
+        InvalidateRect(hwnd, null(), 0);
+        UpdateWindow(hwnd);
     }
 }
 /// v2.10.22: flips `taskbarZoneNameMode` between `full` and `short`, saves
@@ -11044,7 +11301,7 @@ fn log_timestamp() -> String {
         local.milliseconds
     )
 }
-fn log_error(s: &str) {
+pub(crate) fn log_error(s: &str) {
     let _ = laideskla::logging::append_timestamped(&ui_log_path(), &log_timestamp(), s);
 }
 /// v2.10.11: label of a top-bar partition button — the sub-partition title and,
@@ -12277,6 +12534,14 @@ fn settings_segment_pill_index(id: usize) -> Option<usize> {
             .iter()
             .position(|(code, _)| *code == format)
             .unwrap_or(0)
+    } else if first == settings_layout::TASKBAR_ZONE_ROWS_SEG_IDS[0] {
+        usize::from(config.taskbar_zone_rows() >= 2)
+    } else if first == settings_layout::TASKBAR_BADGE_SCALE_SEG_IDS[0] {
+        let scale = config.taskbar_badge_scale();
+        laideskla::config::TASKBAR_BADGE_SCALE_OPTIONS
+            .iter()
+            .position(|(code, _)| *code == scale)
+            .unwrap_or(1)
     } else {
         return None;
     };
@@ -13176,7 +13441,13 @@ unsafe fn paint_pill_board(hwnd: HWND) {
         if let Some(lane_box) = layout.lanes.iter().find(|item| item.index == lane) {
             draw_settings_outline(
                 dc,
-                dip_rect(lane_box.rect.x, lane_box.rect.y, lane_box.rect.w, lane_box.rect.h, dpi),
+                dip_rect(
+                    lane_box.rect.x,
+                    lane_box.rect.y,
+                    lane_box.rect.w,
+                    lane_box.rect.h,
+                    dpi,
+                ),
                 BOARD_ACCENT_COLORREF,
                 (thick + 1).max(2),
             );
@@ -13185,9 +13456,7 @@ unsafe fn paint_pill_board(hwnd: HWND) {
         let lane_pills: Vec<&laideskla::pill_board::PillBox> = layout
             .pills
             .iter()
-            .filter(|pill| {
-                pill.lane == lane && Some(pill.key.as_str()) != dragging_key.as_deref()
-            })
+            .filter(|pill| pill.lane == lane && Some(pill.key.as_str()) != dragging_key.as_deref())
             .collect();
         let x = if index < lane_pills.len() {
             lane_pills[index].rect.x - pill_board::PILL_GAP_DIP / 2
@@ -13196,9 +13465,17 @@ unsafe fn paint_pill_board(hwnd: HWND) {
         } else {
             pill_board::LANE_PAD_DIP + pill_board::LANE_LABEL_W_DIP
         };
-        let lane_rect = layout.lanes.iter().find(|item| item.index == lane).map(|item| item.rect).unwrap_or(
-            laideskla::pill_board::PillRect::new(0, 0, layout.width, layout.height),
-        );
+        let lane_rect = layout
+            .lanes
+            .iter()
+            .find(|item| item.index == lane)
+            .map(|item| item.rect)
+            .unwrap_or(laideskla::pill_board::PillRect::new(
+                0,
+                0,
+                layout.width,
+                layout.height,
+            ));
         let line_rect = dip_rect(x - 1, lane_rect.y + 4, 3, (lane_rect.h - 8).max(4), dpi);
         fill(dc, line_rect, BOARD_ACCENT_COLORREF);
     }
@@ -13218,7 +13495,13 @@ unsafe fn paint_pill_board(hwnd: HWND) {
                 radius,
                 (thick + 1).max(2),
             );
-            let label_rect = dip_rect(gx + pill_board::PILL_PAD_X_DIP, gy, ghost_w - 2 * pill_board::PILL_PAD_X_DIP, ghost_h, dpi);
+            let label_rect = dip_rect(
+                gx + pill_board::PILL_PAD_X_DIP,
+                gy,
+                ghost_w - 2 * pill_board::PILL_PAD_X_DIP,
+                ghost_h,
+                dpi,
+            );
             text(
                 dc,
                 label_rect,
@@ -13533,11 +13816,38 @@ unsafe fn build_taskbar_page(hwnd: HWND) {
         &settings_layout::TASKBAR_TIME_FORMAT_SEG_IDS,
         &["24 小时制", "24 小时制+秒", "12 小时制", "12 小时制+秒"],
     );
+    // v2.10.26: 分区行数 (单行 | 两行). v2.10.33: the 自制时钟 switch and its
+    // layout board were removed together with the self-drawn taskbar clock.
+    setting_label(
+        hwnd,
+        page,
+        settings_layout::TASKBAR_ZONE_ROWS_LABEL,
+        "分区行数",
+    );
+    setting_segment_pill(
+        hwnd,
+        page,
+        &settings_layout::TASKBAR_ZONE_ROWS_SEG_IDS,
+        &["单行", "两行"],
+    );
+    // v2.10.26: 徽章大小 (紧凑 | 标准 | 偏大 | 超大).
+    setting_label(
+        hwnd,
+        page,
+        settings_layout::TASKBAR_BADGE_SCALE_LABEL,
+        "徽章大小",
+    );
+    setting_segment_pill(
+        hwnd,
+        page,
+        &settings_layout::TASKBAR_BADGE_SCALE_SEG_IDS,
+        &["紧凑", "标准", "偏大", "超大"],
+    );
     setting_label(
         hwnd,
         page,
         settings_layout::TASKBAR_LAYOUT_HINT,
-        "A：上下两行（上分区+版本号，下监控）；B：左监控两行+右分区大按键。",
+        "默认左监控 + 右分区（旧配置保留原值）；两行＝上 2/3、下 4/5。",
     );
     // ── ② 监控项排序与开关（胶囊拖放区） ──────────────────────────────────
     setting_section(
@@ -14078,19 +14388,68 @@ unsafe fn apply_settings_segment_pill(hwnd: HWND, id: usize) {
         } else {
             laideskla::config::TOPBAR_POSITION_TOP
         };
-        if settings_state().config.top_bar_position() != code {
-            if let Err(error) = update_config(|document| document.set_top_bar_position(code)) {
+        let (config_before, show_before, registered_before, bar) = {
+            let s = settings_state();
+            (
+                s.config.top_bar_position(),
+                s.config.show_topbar(),
+                s.appbar_registered,
+                s.bar_hwnd,
+            )
+        };
+        let already_saved = config_before == code;
+        // v2.10.29: click-entry log — the 12:46 real-device log had ZERO
+        // `bar-pos-switch` rows because the click never got past the old
+        // same-value guard; this line proves which half was clicked.
+        BAR_POS_CLICK_COUNT.fetch_add(1, Ordering::Relaxed);
+        log_error(&format!(
+            "bar-pos-click id={id} side={} code={code} saved_before={config_before} show_bar_before={} appbar_registered={} bar=0x{:x}",
+            if index == 1 { "right" } else { "left" },
+            u8::from(show_before),
+            u8::from(registered_before),
+            bar as usize
+        ));
+        // v2.10.29: picking a status-bar position always makes the bar visible
+        // there. With `showTopBar=false` (the real-device state: bar hidden)
+        // a position click used to persist nothing visible: `apply_top_bar_
+        // position` saw show_bar=0 and only wrote fallback=show_bar=0. Now the
+        // click also sets showTopBar=true so the chosen position takes effect
+        // immediately (通用 → 显示状态栏 stays in sync via the config).
+        let show_was_hidden = !show_before;
+        if !already_saved || show_was_hidden {
+            let result = update_config(|document| {
+                document.set_top_bar_position(code);
+                if show_was_hidden {
+                    document.set_show_topbar(true);
+                }
+            });
+            if let Err(error) = result {
                 settings_error(hwnd, "设置状态栏位置", &error);
                 return;
             }
-            let bar = settings_state().bar_hwnd;
-            if bar.is_null() || IsWindow(bar) == 0 {
-                log_error("settings: status-bar window not available; position saved only");
-            } else if let Err(error) = apply_top_bar_position(bar) {
-                settings_error(hwnd, "应用状态栏位置", &error);
-                return;
+            if !already_saved {
+                log_error(&format!("settings: topBarPosition -> {code}"));
             }
-            log_error(&format!("settings: topBarPosition -> {code}"));
+            if show_was_hidden {
+                log_error("settings: showTopBar -> true (shown by position click)");
+            }
+        }
+        // v2.10.29: always apply, even when the saved value already equals the
+        // clicked segment. The v2.10.28 guard (`config != code`) made the click
+        // a silent no-op whenever the persisted config and the bar's actual
+        // mode had drifted apart (startup/fallback/failed apply), so clicking
+        // the target segment logged nothing and moved nothing.
+        if bar.is_null() || IsWindow(bar) == 0 {
+            log_error("settings: status-bar window not available; position saved only");
+        } else if let Err(error) = apply_top_bar_position(bar) {
+            settings_error(hwnd, "应用状态栏位置", &error);
+            return;
+        } else {
+            log_error(&format!(
+                "settings: topBarPosition applied code={code} reapply={} shown_from_hidden={}",
+                u8::from(already_saved),
+                u8::from(show_was_hidden)
+            ));
         }
     } else if first == settings_layout::THEME_SEG_IDS[0] {
         let mode = match index {
@@ -14102,14 +14461,16 @@ unsafe fn apply_settings_segment_pill(hwnd: HWND, id: usize) {
             settings_error(hwnd, "设置主题模式", &error);
             return;
         }
-        let dark = laideskla::config::resolved_dark_theme(mode, win32_system::system_prefers_dark());
+        let dark =
+            laideskla::config::resolved_dark_theme(mode, win32_system::system_prefers_dark());
         if dark != theme::is_dark() {
             apply_theme_runtime(dark);
         }
         log_error(&format!("settings: themeMode -> {mode}"));
     } else if first == settings_layout::CLOCK_FORMAT_SEG_IDS[0] {
         let format = if index == 0 { "12h" } else { "24h" };
-        if let Err(error) = update_config(|document| document.set_option_string("clockFormat", format))
+        if let Err(error) =
+            update_config(|document| document.set_option_string("clockFormat", format))
         {
             settings_error(hwnd, "设置时钟格式", &error);
             return;
@@ -14166,6 +14527,25 @@ unsafe fn apply_settings_segment_pill(hwnd: HWND, id: usize) {
         }
         refresh_taskbar_left_layout();
         log_error(&format!("settings: taskbarTimeFormat -> {code}"));
+    } else if first == settings_layout::TASKBAR_ZONE_ROWS_SEG_IDS[0] {
+        let rows = if index == 1 { 2 } else { 1 };
+        if let Err(error) = update_config(|document| document.set_taskbar_zone_rows(rows)) {
+            settings_error(hwnd, "设置分区行数", &error);
+            return;
+        }
+        refresh_taskbar_left_layout();
+        log_error(&format!("settings: taskbarZoneRows -> {rows}"));
+    } else if first == settings_layout::TASKBAR_BADGE_SCALE_SEG_IDS[0] {
+        let code = laideskla::config::TASKBAR_BADGE_SCALE_OPTIONS
+            .get(index)
+            .map(|(code, _)| *code)
+            .unwrap_or(laideskla::config::TASKBAR_BADGE_SCALE_NORMAL);
+        if let Err(error) = update_config(|document| document.set_taskbar_badge_scale(code)) {
+            settings_error(hwnd, "设置徽章大小", &error);
+            return;
+        }
+        refresh_taskbar_left_layout();
+        log_error(&format!("settings: taskbarBadgeScale -> {code}"));
     } else {
         return;
     }
@@ -14736,6 +15116,9 @@ unsafe fn invalidate_topbar() {
 /// display setting changed (width depends on the configured content). In
 /// classic top-bar mode it only repaints.
 unsafe fn refresh_taskbar_left_layout() {
+    if let Ok(mut cache) = LAST_TASKBAR_PLAN.lock() {
+        *cache = None;
+    }
     let bar = settings_state().bar_hwnd;
     if bar.is_null() || IsWindow(bar) == 0 {
         return;
@@ -15988,9 +16371,10 @@ mod settings_window_tests {
             // v2.10.25: 主题模式 is a 3-segment capsule (深色 | 浅色 | 跟随系统)
             // replacing the old combo 2097.
             assert!(GetDlgItem(hwnd, 2097).is_null(), "theme combo must be gone");
-            for (id, label) in settings_layout::THEME_SEG_IDS
-                .iter()
-                .zip(["深色", "浅色", "跟随系统"])
+            for (id, label) in
+                settings_layout::THEME_SEG_IDS
+                    .iter()
+                    .zip(["深色", "浅色", "跟随系统"])
             {
                 let segment = GetDlgItem(hwnd, *id as i32);
                 assert!(!segment.is_null(), "theme segment {id} missing");
@@ -16013,13 +16397,40 @@ mod settings_window_tests {
                 assert!(!segment.is_null(), "layout segment {id} missing");
                 assert_eq!(settings_control_text(segment), label);
             }
-            for (id, label) in settings_layout::TASKBAR_TIME_FORMAT_SEG_IDS
-                .iter()
-                .zip(["24 小时制", "24 小时制+秒", "12 小时制", "12 小时制+秒"])
-            {
+            for (id, label) in settings_layout::TASKBAR_TIME_FORMAT_SEG_IDS.iter().zip([
+                "24 小时制",
+                "24 小时制+秒",
+                "12 小时制",
+                "12 小时制+秒",
+            ]) {
                 let segment = GetDlgItem(hwnd, *id as i32);
                 assert!(!segment.is_null(), "time format segment {id} missing");
                 assert_eq!(settings_control_text(segment), label);
+            }
+            // v2.10.26: 分区行数 (单行 | 两行), 徽章大小 (4 档), 自制时钟 switch.
+            for (id, label) in settings_layout::TASKBAR_ZONE_ROWS_SEG_IDS
+                .iter()
+                .zip(["单行", "两行"])
+            {
+                let segment = GetDlgItem(hwnd, *id as i32);
+                assert!(!segment.is_null(), "zone rows segment {id} missing");
+                assert_eq!(settings_control_text(segment), label);
+            }
+            for (id, label) in settings_layout::TASKBAR_BADGE_SCALE_SEG_IDS
+                .iter()
+                .zip(["紧凑", "标准", "偏大", "超大"])
+            {
+                let segment = GetDlgItem(hwnd, *id as i32);
+                assert!(!segment.is_null(), "badge scale segment {id} missing");
+                assert_eq!(settings_control_text(segment), label);
+            }
+            // v2.10.33: the self-drawn taskbar clock is gone — its switch, font
+            // dropdown and 2-row layout board must leave no orphan controls.
+            for retired in [2035usize, 2136, 2187, 2188, 2189, 2191] {
+                assert!(
+                    GetDlgItem(hwnd, retired as i32).is_null(),
+                    "retired clock control {retired} still exists on 任务栏显示"
+                );
             }
             // The 顶部显示 page always offers the top-bar font presets and at
             // least the automatic GPU adapter choice, even without DXGI results.
@@ -16073,10 +16484,7 @@ mod settings_window_tests {
                 .iter()
                 .map(|id| GetDlgItem(hwnd, *id as i32))
                 .collect();
-            for (segment, label) in style_segments
-                .iter()
-                .zip(["英文", "中文", "单字"])
-            {
+            for (segment, label) in style_segments.iter().zip(["英文", "中文", "单字"]) {
                 assert!(!segment.is_null(), "label style segment missing");
                 assert_eq!(class_of(*segment), "Button");
                 assert_eq!(settings_control_text(*segment), label);
@@ -16151,7 +16559,10 @@ mod settings_window_tests {
             assert_eq!(style_label_rect.left - content_left, 0);
             assert_eq!(style_label_rect.top, style_first_rect.top);
             assert_eq!(style_first_rect.left - content_left, scale(136, 96));
-            assert_eq!(style_last_rect.right - style_first_rect.left, scale(200, 96));
+            assert_eq!(
+                style_last_rect.right - style_first_rect.left,
+                scale(200, 96)
+            );
             assert_eq!(style_first_rect.top, style_last_rect.top);
             assert!(style_last_rect.right < style_hint_rect.left);
             assert!(style_hint_rect.right - content_left <= scale(652, 96));
@@ -16258,12 +16669,7 @@ mod settings_window_tests {
                 // capsule → saves immediately and persists.
                 let click_segment = |hwnd: HWND, id: usize| {
                     let control = GetDlgItem(hwnd, id as i32);
-                    SendMessageW(
-                        hwnd,
-                        WM_COMMAND,
-                        (BN_CLICKED << 16) | id,
-                        control as LPARAM,
-                    );
+                    SendMessageW(hwnd, WM_COMMAND, (BN_CLICKED << 16) | id, control as LPARAM);
                 };
                 click_segment(hwnd, settings_layout::MONITOR_LABEL_STYLE_SEG_IDS[2]);
                 pump_messages(40);
@@ -16287,8 +16693,12 @@ mod settings_window_tests {
                 pump_messages(40);
                 assert_eq!(settings_state().config.clock_format(), "12h");
                 assert_eq!(saved("clockFormat"), "12h");
-                assert!(settings_segment_selected(settings_layout::CLOCK_FORMAT_SEG_IDS[0]));
-                assert!(!settings_segment_selected(settings_layout::CLOCK_FORMAT_SEG_IDS[1]));
+                assert!(settings_segment_selected(
+                    settings_layout::CLOCK_FORMAT_SEG_IDS[0]
+                ));
+                assert!(!settings_segment_selected(
+                    settings_layout::CLOCK_FORMAT_SEG_IDS[1]
+                ));
                 click_segment(hwnd, settings_layout::CLOCK_FORMAT_SEG_IDS[1]);
                 pump_messages(40);
                 assert_eq!(settings_state().config.clock_format(), "24h");
@@ -16326,6 +16736,10 @@ mod settings_window_tests {
                 assert_eq!(saved("showSeconds"), "true");
                 // v2.10.23: 任务栏显示页 — pill drag-and-drop board replaces the
                 // old display-item checkboxes, order combo/buttons and row checks.
+                // v2.10.26: the default layout is now split (version sits in
+                // the 独立 lane); pin layout A here so this board sequence
+                // keeps exercising the single-flow pill order.
+                update_config(|document| document.set_taskbar_left_layout("stacked")).unwrap();
                 rebuild_settings_page(hwnd, laideskla::settings_layout::PAGE_TASKBAR);
                 pump_messages(40);
                 assert!(!settings_state().config.taskbar_left_item("time"));
@@ -16491,6 +16905,21 @@ mod settings_window_tests {
                 click_segment(hwnd, settings_layout::TASKBAR_TIME_FORMAT_SEG_IDS[0]);
                 pump_messages(40);
                 assert_eq!(settings_state().config.taskbar_time_format(), "24h");
+                // v2.10.26: 分区行数 + 徽章大小 capsules save immediately.
+                click_segment(hwnd, settings_layout::TASKBAR_ZONE_ROWS_SEG_IDS[1]);
+                pump_messages(40);
+                assert_eq!(settings_state().config.taskbar_zone_rows(), 2);
+                assert_eq!(saved_value("taskbarZoneRows"), serde_json::json!(2));
+                click_segment(hwnd, settings_layout::TASKBAR_ZONE_ROWS_SEG_IDS[0]);
+                pump_messages(40);
+                assert_eq!(settings_state().config.taskbar_zone_rows(), 1);
+                click_segment(hwnd, settings_layout::TASKBAR_BADGE_SCALE_SEG_IDS[2]);
+                pump_messages(40);
+                assert_eq!(settings_state().config.taskbar_badge_scale(), "large");
+                assert_eq!(saved("taskbarBadgeScale"), "large");
+                click_segment(hwnd, settings_layout::TASKBAR_BADGE_SCALE_SEG_IDS[1]);
+                pump_messages(40);
+                assert_eq!(settings_state().config.taskbar_badge_scale(), "normal");
                 click_segment(hwnd, settings_layout::TASKBAR_LAYOUT_SEG_IDS[1]);
                 pump_messages(40);
                 assert_eq!(settings_state().config.taskbar_left_layout(), "split");
@@ -16564,6 +16993,53 @@ mod settings_window_tests {
                 assert!(!seg_top.is_null() && !seg_taskbar.is_null());
                 assert_eq!(settings_control_text(seg_top), "顶部");
                 assert_eq!(settings_control_text(seg_taskbar), "任务栏左侧");
+                // v2.10.29: the two halves of the 状态栏位置 pill must be
+                // non-overlapping siblings (v2.10.25–28 created the 顶部 button
+                // at the full 260 DIP slot width, overlapping 任务栏左侧 by
+                // 130 DIP) and a real mouse hit in each half must resolve to
+                // that half's control — the CI test used to send WM_COMMAND
+                // directly and never exercised hit-testing.
+                {
+                    let mut top_rc: RECT = zeroed();
+                    let mut tb_rc: RECT = zeroed();
+                    assert!(GetWindowRect(seg_top, &mut top_rc) != 0);
+                    assert!(GetWindowRect(seg_taskbar, &mut tb_rc) != 0);
+                    assert!(
+                        top_rc.right <= tb_rc.left,
+                        "状态栏位置胶囊两半重叠: 顶部=({},{}) 任务栏左侧=({},{})",
+                        top_rc.left,
+                        top_rc.right,
+                        tb_rc.left,
+                        tb_rc.right
+                    );
+                    assert_eq!(top_rc.left, tb_rc.left - (tb_rc.right - tb_rc.left));
+                    let hit = |rc: &RECT| -> usize {
+                        let mut pt = POINT {
+                            x: (rc.left + rc.right) / 2,
+                            y: (rc.top + rc.bottom) / 2,
+                        };
+                        let _ = ScreenToClient(hwnd, &mut pt);
+                        let child =
+                            windows_sys::Win32::UI::WindowsAndMessaging::ChildWindowFromPointEx(
+                                hwnd, pt, 0,
+                            );
+                        if child.is_null() {
+                            0
+                        } else {
+                            GetDlgCtrlID(child) as usize
+                        }
+                    };
+                    assert_eq!(
+                        hit(&top_rc),
+                        settings_layout::ZONE_POSITION_SEGMENT,
+                        "left half mouse hit"
+                    );
+                    assert_eq!(
+                        hit(&tb_rc),
+                        settings_layout::ZONE_POSITION_SEG_RIGHT,
+                        "right half mouse hit"
+                    );
+                }
                 assert!(settings_segment_selected(
                     settings_layout::ZONE_POSITION_SEGMENT
                 ));
@@ -16601,6 +17077,211 @@ mod settings_window_tests {
                 pump_messages(40);
                 assert_eq!(settings_state().config.theme_mode(), "dark");
                 assert_eq!(saved("themeMode"), "dark");
+                // v2.10.28: real status-bar position round trip on a live
+                // window — taskbar-left → top → taskbar-left → top. Regression
+                // guard for「换成顶部显示后，切换不回来」.
+                {
+                    let test_bar = CreateWindowExW(
+                        0,
+                        wide("STATIC").as_ptr(),
+                        wide("").as_ptr(),
+                        WS_POPUP | WS_VISIBLE,
+                        40,
+                        40,
+                        320,
+                        42,
+                        null_mut_hwnd(),
+                        null_mut(),
+                        instance,
+                        null(),
+                    );
+                    assert!(!test_bar.is_null(), "test status-bar window not created");
+                    settings_state().bar_hwnd = test_bar;
+                    update_config(|document| document.set_show_topbar(true)).unwrap();
+                    let layer_bit = 0x0008_0000u32; // WS_EX_LAYERED
+                    let click_pos = |id: usize| {
+                        SendMessageW(
+                            hwnd,
+                            WM_COMMAND,
+                            (BN_CLICKED << 16) | id,
+                            GetDlgItem(hwnd, id as i32) as LPARAM,
+                        );
+                        pump_messages(80);
+                    };
+                    let probe_ok = probe_taskbar().is_some_and(|probe| {
+                        monitor_bar::taskbar_left_available_width(probe.rect, probe.icon_left, 96)
+                            >= monitor_bar::taskbar_dip_px(140, 96).max(120)
+                    });
+                    assert_eq!(settings_state().config.top_bar_position(), "top");
+                    // 1) top → taskbar-left
+                    click_pos(settings_layout::ZONE_POSITION_SEG_RIGHT);
+                    assert_eq!(settings_state().config.top_bar_position(), "taskbar-left");
+                    assert_eq!(saved("topBarPosition"), "taskbar-left");
+                    assert!(settings_segment_selected(
+                        settings_layout::ZONE_POSITION_SEG_RIGHT
+                    ));
+                    assert_eq!(*BAR_POSITION_LAST.lock().unwrap(), Some("taskbar-left"));
+                    assert!(IsWindow(test_bar) != 0 && IsWindowVisible(test_bar) != 0);
+                    if probe_ok {
+                        assert!(
+                            !settings_state().appbar_registered,
+                            "taskbar-left must drop the top AppBar"
+                        );
+                        assert!(
+                            (GetWindowLongPtrW(test_bar, GWL_EXSTYLE) as u32 & layer_bit) != 0,
+                            "taskbar-left must set WS_EX_LAYERED"
+                        );
+                    }
+                    // 2) taskbar-left → top
+                    click_pos(settings_layout::ZONE_POSITION_SEGMENT);
+                    assert_eq!(settings_state().config.top_bar_position(), "top");
+                    assert_eq!(saved("topBarPosition"), "top");
+                    assert!(settings_segment_selected(
+                        settings_layout::ZONE_POSITION_SEGMENT
+                    ));
+                    assert_eq!(*BAR_POSITION_LAST.lock().unwrap(), Some("top"));
+                    assert!(
+                        (GetWindowLongPtrW(test_bar, GWL_EXSTYLE) as u32 & layer_bit) == 0,
+                        "top must clear WS_EX_LAYERED"
+                    );
+                    // 3) top → taskbar-left again (the reported regression)
+                    click_pos(settings_layout::ZONE_POSITION_SEG_RIGHT);
+                    assert_eq!(settings_state().config.top_bar_position(), "taskbar-left");
+                    assert_eq!(saved("topBarPosition"), "taskbar-left");
+                    assert!(settings_segment_selected(
+                        settings_layout::ZONE_POSITION_SEG_RIGHT
+                    ));
+                    assert_eq!(*BAR_POSITION_LAST.lock().unwrap(), Some("taskbar-left"));
+                    assert!(IsWindow(test_bar) != 0 && IsWindowVisible(test_bar) != 0);
+                    let mut rc: RECT = zeroed();
+                    GetWindowRect(test_bar, &mut rc);
+                    assert!(
+                        rc.right > rc.left && rc.bottom > rc.top,
+                        "test bar pushed off-screen: ({},{},{},{})",
+                        rc.left,
+                        rc.top,
+                        rc.right,
+                        rc.bottom
+                    );
+                    if probe_ok {
+                        assert!(!settings_state().appbar_registered);
+                        assert!(
+                            (GetWindowLongPtrW(test_bar, GWL_EXSTYLE) as u32 & layer_bit) != 0,
+                            "second switch back must re-apply WS_EX_LAYERED"
+                        );
+                        let probe = probe_taskbar().unwrap();
+                        assert!(
+                            rc.bottom <= probe.rect.3 + 2 && rc.top >= probe.rect.1 - 2,
+                            "test bar not inside the taskbar band: ({},{},{},{}) taskbar=({},{},{},{})",
+                            rc.left,
+                            rc.top,
+                            rc.right,
+                            rc.bottom,
+                            probe.rect.0,
+                            probe.rect.1,
+                            probe.rect.2,
+                            probe.rect.3
+                        );
+                    }
+                    // 4) taskbar-left → top again
+                    click_pos(settings_layout::ZONE_POSITION_SEGMENT);
+                    assert_eq!(settings_state().config.top_bar_position(), "top");
+                    assert!(settings_segment_selected(
+                        settings_layout::ZONE_POSITION_SEGMENT
+                    ));
+                    // 5) v2.10.29: the real-device initial state from the 12:46
+                    // log — `showTopBar=false`, `topBarPosition="top"`,
+                    // `taskbarLeftLayout="split"` (status bar hidden). A click
+                    // on the 任务栏左侧 capsule half must reach the switch, log
+                    // `bar-pos-click` + `bar-pos-switch`, persist topBarPosition
+                    // AND show the bar again in the chosen position.
+                    {
+                        update_config(|document| {
+                            document.set_top_bar_position("top");
+                            document.set_taskbar_left_layout("split");
+                            document.set_show_topbar(false);
+                        })
+                        .unwrap();
+                        ShowWindow(test_bar, SW_HIDE);
+                        pump_messages(40);
+                        assert!(!settings_state().config.show_topbar());
+                        assert_eq!(saved("showTopBar"), "false");
+                        assert_eq!(settings_state().config.taskbar_left_layout(), "split");
+                        let clicks_before = BAR_POS_CLICK_COUNT.load(Ordering::Relaxed);
+                        let switches_before = BAR_POS_SWITCH_COUNT.load(Ordering::Relaxed);
+                        click_pos(settings_layout::ZONE_POSITION_SEG_RIGHT);
+                        assert_eq!(
+                            BAR_POS_CLICK_COUNT.load(Ordering::Relaxed),
+                            clicks_before + 1,
+                            "pill click must log bar-pos-click"
+                        );
+                        assert_eq!(
+                            BAR_POS_SWITCH_COUNT.load(Ordering::Relaxed),
+                            switches_before + 1,
+                            "pill click must run apply_top_bar_position and log bar-pos-switch"
+                        );
+                        assert_eq!(settings_state().config.top_bar_position(), "taskbar-left");
+                        assert_eq!(saved("topBarPosition"), "taskbar-left");
+                        assert!(
+                            settings_state().config.show_topbar(),
+                            "position click must show a hidden status bar"
+                        );
+                        assert_eq!(saved("showTopBar"), "true");
+                        assert!(settings_segment_selected(
+                            settings_layout::ZONE_POSITION_SEG_RIGHT
+                        ));
+                        assert_eq!(*BAR_POSITION_LAST.lock().unwrap(), Some("taskbar-left"));
+                        assert!(
+                            IsWindowVisible(test_bar) != 0,
+                            "hidden bar must become visible after choosing a position"
+                        );
+                        // Back to 顶部 while already visible (normal toggle).
+                        let switches_before_top = BAR_POS_SWITCH_COUNT.load(Ordering::Relaxed);
+                        click_pos(settings_layout::ZONE_POSITION_SEGMENT);
+                        assert_eq!(
+                            BAR_POS_SWITCH_COUNT.load(Ordering::Relaxed),
+                            switches_before_top + 1
+                        );
+                        assert_eq!(settings_state().config.top_bar_position(), "top");
+                        assert_eq!(saved("topBarPosition"), "top");
+                        assert!(settings_state().config.show_topbar());
+                        // Clicking the already-selected 顶部 half (the real-
+                        // device failure: click swallowed by the same-value
+                        // guard) must still run the switch and log.
+                        let switches_before_reapply =
+                            BAR_POS_SWITCH_COUNT.load(Ordering::Relaxed);
+                        click_pos(settings_layout::ZONE_POSITION_SEGMENT);
+                        assert_eq!(
+                            BAR_POS_SWITCH_COUNT.load(Ordering::Relaxed),
+                            switches_before_reapply + 1,
+                            "same-value click must re-apply and log bar-pos-switch"
+                        );
+                        assert_eq!(settings_state().config.top_bar_position(), "top");
+                    }
+                    // Cleanup: drop any AppBar registration + test window.
+                    let (registered, screen_width, bar_height, appbar_callback) = {
+                        let s = settings_state();
+                        (
+                            s.appbar_registered,
+                            s.screen_width,
+                            s.bar_height,
+                            s.appbar_callback,
+                        )
+                    };
+                    if registered {
+                        win32_host::remove_appbar(
+                            test_bar,
+                            screen_width,
+                            bar_height,
+                            appbar_callback,
+                        );
+                        settings_state().appbar_registered = false;
+                    }
+                    settings_state().bar_hwnd = null_mut();
+                    DestroyWindow(test_bar);
+                    pump_messages(40);
+                    assert_eq!(settings_state().config.top_bar_position(), "top");
+                }
                 let _ = fs::remove_dir_all(&capsule_dir);
             }
             // Apply the largest sizes in memory, rebuild the navigation and every
@@ -16681,10 +17362,8 @@ mod settings_window_tests {
                         slot.id
                     );
                     if slot.id == settings_layout::ZONE_POSITION_SEGMENT {
-                        let right = GetDlgItem(
-                            hwnd,
-                            settings_layout::ZONE_POSITION_SEG_RIGHT as i32,
-                        );
+                        let right =
+                            GetDlgItem(hwnd, settings_layout::ZONE_POSITION_SEG_RIGHT as i32);
                         assert!(!right.is_null(), "zone-position right half missing");
                         let right_label = settings_control_text(right);
                         let used_right = measure_text_px(144, size, weight, &right_label);

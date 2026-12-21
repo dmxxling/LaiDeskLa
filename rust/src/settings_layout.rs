@@ -237,8 +237,14 @@ pub const TASKBAR_LAYOUT_SEG_IDS: [usize; 2] = [2167, 2168];
 pub const TASKBAR_NAME_SEG_IDS: [usize; 2] = [2169, 2170];
 /// 「任务栏显示」page — 时间格式 (24h | 24h+秒 | 12h | 12h+秒).
 pub const TASKBAR_TIME_FORMAT_SEG_IDS: [usize; 4] = [2171, 2172, 2173, 2174];
+/// v2.10.26 「任务栏显示」page — 分区行数 (单行 | 两行).
+pub const TASKBAR_ZONE_ROWS_LABEL: usize = 2090;
+pub const TASKBAR_ZONE_ROWS_SEG_IDS: [usize; 2] = [2185, 2186];
+/// v2.10.26 「任务栏显示」page — 徽章大小 (紧凑 | 标准 | 偏大 | 超大).
+pub const TASKBAR_BADGE_SCALE_LABEL: usize = 2100;
+pub const TASKBAR_BADGE_SCALE_SEG_IDS: [usize; 4] = [2135, 2145, 2160, 2175];
 /// All capsule pill groups (control id lists, left to right).
-pub const SEGMENT_PILLS: [&[usize]; 7] = [
+pub const SEGMENT_PILLS: [&[usize]; 9] = [
     &[ZONE_POSITION_SEGMENT, ZONE_POSITION_SEG_RIGHT],
     &THEME_SEG_IDS,
     &MONITOR_LABEL_STYLE_SEG_IDS,
@@ -246,6 +252,8 @@ pub const SEGMENT_PILLS: [&[usize]; 7] = [
     &TASKBAR_LAYOUT_SEG_IDS,
     &TASKBAR_NAME_SEG_IDS,
     &TASKBAR_TIME_FORMAT_SEG_IDS,
+    &TASKBAR_ZONE_ROWS_SEG_IDS,
+    &TASKBAR_BADGE_SCALE_SEG_IDS,
 ];
 
 /// The capsule pill group `id` belongs to, if any.
@@ -262,9 +270,21 @@ pub fn is_segment_pill_id(id: usize) -> bool {
 }
 
 /// Layout rect `(x, y, w, h)` (DIP) of one capsule segment control. The
-/// legacy right half of 状态栏位置 (2106) has no slot of its own and derives
-/// from the two-half slot 2105; every v2.10.25 segment has its own slot.
+/// legacy 状态栏位置 pill stores one two-half slot (2105, 260 DIP wide): the
+/// left half button uses the slot id 2105 and the right half button uses
+/// [`ZONE_POSITION_SEG_RIGHT`] (2106). Every v2.10.25 segment has its own slot.
+///
+/// v2.10.29: the left half is now derived as well (130 DIP, symmetric to the
+/// right half). Before this fix the 2105 button was created at the full 260
+/// DIP slot width and overlapped the 2106 button by 130 DIP — the real mouse
+/// hit on the right half depended on child Z-order (and the left "顶部" label
+/// was painted at the seam, half-covered by the right button).
 pub fn segment_control_rect(page: usize, id: usize) -> Option<(i32, i32, i32, i32)> {
+    if id == ZONE_POSITION_SEGMENT {
+        let slot = slot(page, ZONE_POSITION_SEGMENT)?;
+        let half = slot.w / 2;
+        return Some((slot.x, slot.y, half, slot.h));
+    }
     if id == ZONE_POSITION_SEG_RIGHT {
         let slot = slot(page, ZONE_POSITION_SEGMENT)?;
         let half = slot.w / 2;
@@ -353,8 +373,8 @@ pub const UI_TIP_HINT: usize = 2104;
 /// Control ids that are drawn as muted hint/description text rather than body
 /// text (they use the hint font size).
 pub const HINT_IDS: &[usize] = &[
-    2017, 2021, 2042, 2055, 2060, 2062, 2065, 2068, 2074, 2078, 2094, 2095, 2098, 2102, 2103, 2136,
-    2104, 2149, 2150, 2154, 2161, 2138, 2139, 2193,
+    2017, 2021, 2042, 2055, 2060, 2062, 2065, 2068, 2074, 2078, 2094, 2095, 2098, 2102, 2103, 2104,
+    2149, 2150, 2154, 2161, 2138, 2139, 2193,
 ];
 
 /// v2.10.16: checkbox ids of the 右键菜单 page, in the order of
@@ -603,20 +623,30 @@ const TASKBAR: &[Slot] = &[
     segment(TASKBAR_TIME_FORMAT_SEG_IDS[1], 460, 180, 130),
     segment(TASKBAR_TIME_FORMAT_SEG_IDS[2], 590, 180, 130),
     segment(TASKBAR_TIME_FORMAT_SEG_IDS[3], 720, 180, 130),
-    label(TASKBAR_LAYOUT_HINT, CONTENT_LEFT, 214, CONTENT_WIDTH, 22),
+    // v2.10.26: 分区行数 单行 | 两行 (v2.10.33: 自制时钟 switch removed).
+    label(TASKBAR_ZONE_ROWS_LABEL, CONTENT_LEFT, 214, 96, 30),
+    segment(TASKBAR_ZONE_ROWS_SEG_IDS[0], 330, 214, 100),
+    segment(TASKBAR_ZONE_ROWS_SEG_IDS[1], 430, 214, 100),
+    // v2.10.26: 徽章大小 紧凑 | 标准 | 偏大 | 超大.
+    label(TASKBAR_BADGE_SCALE_LABEL, CONTENT_LEFT, 244, 96, 30),
+    segment(TASKBAR_BADGE_SCALE_SEG_IDS[0], 330, 244, 100),
+    segment(TASKBAR_BADGE_SCALE_SEG_IDS[1], 430, 244, 100),
+    segment(TASKBAR_BADGE_SCALE_SEG_IDS[2], 530, 244, 100),
+    segment(TASKBAR_BADGE_SCALE_SEG_IDS[3], 630, 244, 100),
+    label(TASKBAR_LAYOUT_HINT, CONTENT_LEFT, 278, CONTENT_WIDTH, 22),
     // ② 监控项排序与开关 (native pill drag-and-drop board)
-    label(TASKBAR_SECTION_BOARD, CONTENT_LEFT, 242, 320, 22),
-    label(TASKBAR_PILL_HINT, CONTENT_LEFT, 264, CONTENT_WIDTH, 22),
-    board(TASKBAR_PILL_BOARD, CONTENT_LEFT, 290, CONTENT_WIDTH, 158),
+    label(TASKBAR_SECTION_BOARD, CONTENT_LEFT, 306, 320, 22),
+    label(TASKBAR_PILL_HINT, CONTENT_LEFT, 328, CONTENT_WIDTH, 22),
+    board(TASKBAR_PILL_BOARD, CONTENT_LEFT, 354, CONTENT_WIDTH, 158),
     // ③ 三段字体大小
-    label(TASKBAR_SECTION_FONTS, CONTENT_LEFT, 462, 320, 22),
-    label(TASKBAR_VERSION_FONT_LABEL, CONTENT_LEFT, 486, 120, 30),
-    combo(TASKBAR_VERSION_FONT_COMBO, 352, 486, 160, 220),
-    label(TASKBAR_MONITOR_FONT_LABEL, 532, 486, 96, 30),
-    combo(TASKBAR_MONITOR_FONT_COMBO, 632, 486, 180, 220),
-    label(TASKBAR_ZONE_FONT_LABEL, CONTENT_LEFT, 520, 120, 30),
-    combo(TASKBAR_ZONE_FONT_COMBO, 352, 520, 160, 220),
-    label(TASKBAR_FONT_HINT, CONTENT_LEFT, 556, CONTENT_WIDTH, 22),
+    label(TASKBAR_SECTION_FONTS, CONTENT_LEFT, 526, 320, 22),
+    label(TASKBAR_VERSION_FONT_LABEL, CONTENT_LEFT, 550, 120, 30),
+    combo(TASKBAR_VERSION_FONT_COMBO, 352, 550, 160, 220),
+    label(TASKBAR_MONITOR_FONT_LABEL, 532, 550, 96, 30),
+    combo(TASKBAR_MONITOR_FONT_COMBO, 632, 550, 180, 220),
+    label(TASKBAR_ZONE_FONT_LABEL, CONTENT_LEFT, 584, 120, 30),
+    combo(TASKBAR_ZONE_FONT_COMBO, 352, 584, 160, 220),
+    label(TASKBAR_FONT_HINT, CONTENT_LEFT, 620, CONTENT_WIDTH, 22),
 ];
 
 const SEARCH: &[Slot] = &[
@@ -960,6 +990,14 @@ mod tests {
                     (TASKBAR_TIME_FORMAT_SEG_IDS[1], Segment),
                     (TASKBAR_TIME_FORMAT_SEG_IDS[2], Segment),
                     (TASKBAR_TIME_FORMAT_SEG_IDS[3], Segment),
+                    (TASKBAR_ZONE_ROWS_LABEL, Label),
+                    (TASKBAR_ZONE_ROWS_SEG_IDS[0], Segment),
+                    (TASKBAR_ZONE_ROWS_SEG_IDS[1], Segment),
+                    (TASKBAR_BADGE_SCALE_LABEL, Label),
+                    (TASKBAR_BADGE_SCALE_SEG_IDS[0], Segment),
+                    (TASKBAR_BADGE_SCALE_SEG_IDS[1], Segment),
+                    (TASKBAR_BADGE_SCALE_SEG_IDS[2], Segment),
+                    (TASKBAR_BADGE_SCALE_SEG_IDS[3], Segment),
                     (TASKBAR_NAME_LABEL, Label),
                     (TASKBAR_NAME_SEG_IDS[0], Segment),
                     (TASKBAR_NAME_SEG_IDS[1], Segment),
@@ -1237,6 +1275,26 @@ mod tests {
         assert_eq!(pos_label.y, pos_seg.y);
         assert!(pos_label.right() < pos_seg.x);
         assert_eq!(pos_seg.w, 260);
+        // v2.10.29: the two half buttons of the 状态栏位置 pill are symmetric
+        // and never overlap (the 2105 control used to be created 260 DIP wide).
+        let left_half = segment_control_rect(PAGE_UI, ZONE_POSITION_SEGMENT).unwrap();
+        let right_half = segment_control_rect(PAGE_UI, ZONE_POSITION_SEG_RIGHT).unwrap();
+        assert_eq!(left_half, (pos_seg.x, pos_seg.y, pos_seg.w / 2, pos_seg.h));
+        assert_eq!(
+            right_half,
+            (
+                pos_seg.x + pos_seg.w / 2,
+                pos_seg.y,
+                pos_seg.w - pos_seg.w / 2,
+                pos_seg.h
+            )
+        );
+        assert_eq!(left_half.0 + left_half.2, right_half.0, "halves touch, never overlap");
+        assert_eq!(
+            segment_pill_bounds(PAGE_UI, ZONE_POSITION_SEGMENT),
+            Some(pos_seg.rect()),
+            "the pill track still spans both halves"
+        );
         assert_eq!(pos_seg.x, slot(PAGE_UI, ZONE_ALPHA_COMBO).unwrap().x);
         assert_eq!(
             pos_seg.right(),
@@ -1359,7 +1417,10 @@ mod tests {
         assert!(HINT_IDS.contains(&TASKBAR_LAYOUT_HINT));
         assert!(slot(PAGE_TASKBAR, 2148).is_none(), "layout combo replaced");
         assert!(slot(PAGE_TASKBAR, 2159).is_none(), "name combo replaced");
-        assert!(slot(PAGE_TASKBAR, 2199).is_none(), "time format combo replaced");
+        assert!(
+            slot(PAGE_TASKBAR, 2199).is_none(),
+            "time format combo replaced"
+        );
         let layout_segments: Vec<&Slot> = TASKBAR_LAYOUT_SEG_IDS
             .iter()
             .map(|id| slot(PAGE_TASKBAR, *id).unwrap())
@@ -1472,8 +1533,7 @@ mod tests {
         // The old display-item checkboxes, order controls and the removed
         // 「版本号位置」 dropdown (2176/2177) are gone for good.
         for removed in [
-            2140, 2142, 2143, 2144, 2146, 2176, 2177, 2183, 2184, 2192, 2194, 2195, 2196,
-            2197,
+            2140, 2142, 2143, 2144, 2146, 2176, 2177, 2183, 2184, 2192, 2194, 2195, 2196, 2197,
         ] {
             assert!(
                 slot(PAGE_TASKBAR, removed).is_none(),
@@ -1505,6 +1565,31 @@ mod tests {
                     .bottom()
         );
         assert!(font_hint.bottom() <= CONTENT_BOTTOM_LIMIT);
+        // v2.10.33: self-drawn taskbar clock removed — the 任务栏显示 page has no
+        // clock switch, font-size dropdown or layout board, and the retired
+        // control ids are not reused by any remaining slot.
+        for retired in [2035usize, 2136, 2187, 2188, 2189, 2191] {
+            assert!(
+                slot(PAGE_TASKBAR, retired).is_none(),
+                "retired clock control {retired} must be gone from 任务栏显示"
+            );
+        }
+        assert!(!HINT_IDS.contains(&2188));
+        assert!(!is_section_id(2187));
+        // The page now ends at the three-font hint row, comfortably inside the
+        // content bottom limit at every tested DPI.
+        assert!(font_hint.bottom() <= CONTENT_BOTTOM_LIMIT);
+        assert_eq!(
+            page_slots(PAGE_TASKBAR)
+                .iter()
+                .map(|slot| slot.bottom())
+                .max()
+                .unwrap(),
+            font_hint.bottom()
+        );
+        for dpi in TEST_DPIS {
+            assert!(scale_dip(font_hint.bottom(), dpi) <= scale_dip(CONTENT_BOTTOM_LIMIT, dpi));
+        }
 
         // 「分区」 page: 2-character short-name editor at the bottom.
         let short_section = slot(PAGE_PARTITIONS, SHORT_TITLE_SECTION).unwrap();
@@ -1791,7 +1876,10 @@ mod tests {
                     let right = slot(page, pair[1]).unwrap();
                     assert_eq!(scale_dip(left.right(), dpi), scale_dip(right.x, dpi));
                     assert_eq!(scale_dip(left.y, dpi), scale_dip(right.y, dpi));
-                    assert_eq!(scale_dip(left.bottom(), dpi), scale_dip(right.bottom(), dpi));
+                    assert_eq!(
+                        scale_dip(left.bottom(), dpi),
+                        scale_dip(right.bottom(), dpi)
+                    );
                 }
             }
             let board_slot = slot(PAGE_TASKBAR, TASKBAR_PILL_BOARD).unwrap();
