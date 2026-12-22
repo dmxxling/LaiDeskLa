@@ -3120,6 +3120,84 @@ pub fn taskbar_left_geometry(
     })
 }
 
+/// v2.10.35: converts the taskbar-left status-bar screen rectangle into
+/// child-window coordinates inside `Shell_TrayWnd`'s client area. Win32 child
+/// windows are positioned relative to the parent client origin (normally
+/// (0, 0) for the Win11 taskbar, but never assumed).
+pub fn taskbar_embed_child_rect(
+    tray_client_origin: (i32, i32),
+    geo: &TaskbarLeftGeometry,
+) -> (i32, i32, i32, i32) {
+    (
+        geo.x - tray_client_origin.0,
+        geo.y - tray_client_origin.1,
+        geo.width,
+        geo.height,
+    )
+}
+
+/// v2.10.35: native-zone layout bottom. The work-area bottom from
+/// `SPI_GETWORKAREA` normally equals the bottom-docked taskbar top; if it is
+/// ever smaller (stale work area / DPI change), the zones would stop short of
+/// the taskbar and leave a wallpaper strip right above it. `max` only ever
+/// extends the zones down to the taskbar top and never shrinks them (an
+/// auto-hidden taskbar has work_area_bottom == screen height, which stays).
+pub fn resolve_layout_bottom(work_area_bottom: i32, taskbar_top: Option<i32>) -> i32 {
+    match taskbar_top {
+        Some(top) if top > 0 => work_area_bottom.max(top),
+        _ => work_area_bottom,
+    }
+}
+
+/// v2.10.35: true when any *visible* sibling window listed above the embedded
+/// taskbar panel (z-order) overlaps the panel's screen rectangle. The Win11
+/// taskbar hosts `Windows.UI.Composition.DesktopWindowContentBridge` (XAML
+/// island) spanning the whole taskbar; if it ever lands above our layered
+/// child panel the panel would be invisible (occluded) and the caller raises it
+/// with `HWND_TOP` (or falls back to the floating surface).
+pub fn taskbar_panel_occluded(
+    panel_rect: (i32, i32, i32, i32),
+    above: &[(bool, (i32, i32, i32, i32))],
+) -> bool {
+    let (pl, pt, pr, pb) = panel_rect;
+    above.iter().any(|&(visible, (l, t, r, b))| {
+        visible && r > l && b > t && l < pr && r > pl && t < pb && b > pt
+    })
+}
+
+/// v2.10.36: resolves `(surface_top, y)` for a monitor detail popup anchored
+/// above the taskbar (`PopupPlacement::AboveTaskbar`).
+///
+/// - In embedded mode (`embedded == true`), use `panel_top` (the visible child
+///   panel's screen rect top) and ignore `anchor_top` (the hidden top-level
+///   anchor `bar_hwnd`).
+/// - In floating fallback mode (`embedded == false`), use `anchor_top` (at that
+///   point the anchor is the visible status bar).
+/// - If the preferred surface top is missing or non-positive, fall back to
+///   `probe_taskbar_top` (when `> 0`), and finally to `fallback_top` (the old
+///   `bar_height` fallback).
+///
+/// Returns `(resolved_surface_top, y)` with `y = (surface_top - height - gap).max(margin)`.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_above_taskbar_popup_y(
+    embedded: bool,
+    panel_top: Option<i32>,
+    anchor_top: Option<i32>,
+    probe_taskbar_top: Option<i32>,
+    fallback_top: i32,
+    height: i32,
+    gap: i32,
+    margin: i32,
+) -> (i32, i32) {
+    let preferred = if embedded { panel_top } else { anchor_top };
+    let surface_top = preferred
+        .filter(|&top| top > 0)
+        .or_else(|| probe_taskbar_top.filter(|&top| top > 0))
+        .unwrap_or(fallback_top);
+    let y = (surface_top - height - gap).max(margin);
+    (surface_top, y)
+}
+
 /// Maps the `taskbarLeftItems` switches (`version` / `zones` / `cpu` /
 /// `cpuTemp` / `gpu` / `gpuTemp` / `mem` / `netUp` / `netDown` / `time`, with
 /// legacy `net` fallback) onto the keys `monitor::bar::apply_item_switches`
@@ -4372,7 +4450,7 @@ mod tests {
             topbar_version_slot(13),
             version_slot_for_label(13, crate::VERSION_LABEL)
         );
-        assert_eq!(crate::VERSION_LABEL, "v2.10.33");
+        assert_eq!(crate::VERSION_LABEL, "v2.10.36");
     }
 
     #[test]
@@ -7012,5 +7090,162 @@ mod tests {
             .buttons
             .iter()
             .all(|b| b.rect.y == plan1.buttons[0].rect.y));
+    }
+
+    // v2.10.35: taskbar-embedding geometry helpers (before/after numbers).
+    #[test]
+    fn v21035_embed_child_rect_maps_taskbar_screen_rect_into_tray_client_coords() {
+        // 2560x1600 @150%: taskbar top=1528, height=72, left margin 6 DIP=9 px.
+        let geo = TaskbarLeftGeometry {
+            x: 9,
+            y: 1528,
+            width: 520,
+            height: 72,
+            row1_y: 1528,
+            row1_h: 36,
+            row2_y: 1564,
+            row2_h: 36,
+        };
+        assert_eq!(taskbar_embed_child_rect((0, 0), &geo), (9, 1528, 520, 72));
+        // A non-zero tray client origin subtracts cleanly.
+        assert_eq!(taskbar_embed_child_rect((0, 1528), &geo), (9, 0, 520, 72));
+        assert_eq!(taskbar_embed_child_rect((4, 2), &geo), (5, 1526, 520, 72));
+        // Sanity: the real geometry helper at 150% DPI yields height 72 (48 DIP),
+        // margin 9 px (6 DIP) and y == taskbar top (no vertical gap DIP or px).
+        let taskbar = (0, 1528, 2560, 1600);
+        let geo2 = taskbar_left_geometry(taskbar, Some(900), 500, 210, 144).unwrap();
+        assert_eq!((geo2.x, geo2.y, geo2.height), (9, 1528, 72));
+        assert_eq!(geo2.y + geo2.height, taskbar.3);
+    }
+
+    #[test]
+    fn v21035_resolve_layout_bottom_closes_zone_gap_and_never_shrinks() {
+        // Normal 150%: work-area bottom == taskbar top -> unchanged.
+        assert_eq!(resolve_layout_bottom(1528, Some(1528)), 1528);
+        // Stale/short work area (10 px gap above taskbar) -> extended to taskbar top.
+        assert_eq!(resolve_layout_bottom(1518, Some(1528)), 1528);
+        // Auto-hidden taskbar: work area is the full screen height -> never shrinks.
+        assert_eq!(resolve_layout_bottom(1600, Some(1598)), 1600);
+        // No usable taskbar top -> unchanged.
+        assert_eq!(resolve_layout_bottom(1528, None), 1528);
+        assert_eq!(resolve_layout_bottom(1528, Some(0)), 1528);
+    }
+
+    #[test]
+    fn v21035_panel_occlusion_uses_only_visible_overlapping_siblings_above() {
+        let panel = (9, 1528, 529, 1600);
+        // Content bridge spanning the whole taskbar and visible -> occludes.
+        assert!(taskbar_panel_occluded(
+            panel,
+            &[(true, (0, 1528, 2560, 1600))]
+        ));
+        // Hidden bridge or non-overlapping sibling (tray right side) -> no occlusion.
+        assert!(!taskbar_panel_occluded(
+            panel,
+            &[(false, (0, 1528, 2560, 1600))]
+        ));
+        assert!(!taskbar_panel_occluded(
+            panel,
+            &[(true, (1900, 1528, 2560, 1600))]
+        ));
+        assert!(!taskbar_panel_occluded(panel, &[]));
+        // Partially overlapping sibling above -> occludes.
+        assert!(taskbar_panel_occluded(
+            panel,
+            &[(true, (400, 1528, 800, 1600))]
+        ));
+    }
+
+    // v2.10.36: above-taskbar popup anchor y calculation (150% DPI baseline:
+    // gap=6 DIP -> 9 px, margin=8 DIP -> 12 px, taskbar/panel top=1368 px).
+    #[test]
+    fn v21036_popup_anchor_uses_embedded_panel_top_and_ignores_hidden_anchor() {
+        let (top, y) = resolve_above_taskbar_popup_y(
+            true,
+            Some(1368),
+            Some(0), // hidden top-level anchor rect top ≈ 0 must be ignored
+            Some(1360),
+            42,
+            318,
+            9,
+            12,
+        );
+        assert_eq!(top, 1368);
+        assert_eq!(y, 1368 - 318 - 9);
+    }
+
+    #[test]
+    fn v21036_popup_anchor_uses_anchor_top_in_floating_fallback_mode() {
+        let (top, y) = resolve_above_taskbar_popup_y(
+            false,
+            None,
+            Some(1368), // visible floating status bar
+            Some(1360),
+            42,
+            318,
+            9,
+            12,
+        );
+        assert_eq!(top, 1368);
+        assert_eq!(y, 1368 - 318 - 9);
+    }
+
+    #[test]
+    fn v21036_popup_anchor_falls_back_to_probe_then_legacy_bar_height() {
+        // Embedded panel missing -> probe taskbar top.
+        let (top, y) = resolve_above_taskbar_popup_y(
+            true,
+            None,
+            Some(0),
+            Some(1368),
+            42,
+            318,
+            9,
+            12,
+        );
+        assert_eq!(top, 1368);
+        assert_eq!(y, 1368 - 318 - 9);
+
+        // Embedded panel reports bogus non-positive rect -> probe taskbar top.
+        let (top, y) = resolve_above_taskbar_popup_y(
+            true,
+            Some(0),
+            Some(0),
+            Some(1368),
+            42,
+            318,
+            9,
+            12,
+        );
+        assert_eq!(top, 1368);
+        assert_eq!(y, 1368 - 318 - 9);
+
+        // Floating anchor unavailable -> probe taskbar top.
+        let (top, y) = resolve_above_taskbar_popup_y(
+            false,
+            None,
+            None,
+            Some(1368),
+            42,
+            318,
+            9,
+            12,
+        );
+        assert_eq!(top, 1368);
+        assert_eq!(y, 1368 - 318 - 9);
+
+        // Both surface and probe unavailable -> legacy bar_height fallback, clamped to margin.
+        let (top, y) = resolve_above_taskbar_popup_y(
+            true,
+            None,
+            Some(0),
+            None,
+            42,
+            318,
+            9,
+            12,
+        );
+        assert_eq!(top, 42);
+        assert_eq!(y, 12);
     }
 }

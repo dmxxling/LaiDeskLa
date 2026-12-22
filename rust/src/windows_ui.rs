@@ -39,7 +39,9 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -89,16 +91,18 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW,
     DrawIconEx, EnumChildWindows, FindWindowW, GetClassNameW, GetClientRect,
-    GetCursorPos, GetDlgCtrlID, GetDlgItem, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsChild,
-    IsWindow, IsWindowVisible, KillTimer, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage,
-    RegisterClassW, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, CS_DBLCLKS,
-    CS_HREDRAW, CS_VREDRAW, DI_NORMAL, ES_AUTOHSCROLL, EVENT_OBJECT_REORDER,
-    EVENT_SYSTEM_FOREGROUND, GWLP_WNDPROC, GWL_EXSTYLE, GW_HWNDPREV, HTCLIENT, HWND_TOPMOST,
-    LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LWA_ALPHA, MB_ICONERROR, MB_ICONWARNING,
-    MB_OK, MB_YESNO, MINMAXINFO, MSG, SM_CXSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOREDRAW, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNA,
+    GetCursorPos, GetDlgCtrlID, GetDlgItem, GetForegroundWindow, GetMessageW, GetParent,
+    GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, IsChild, IsWindow, IsWindowVisible, KillTimer, MessageBoxW, MoveWindow,
+    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetParent, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, UpdateLayeredWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, DI_NORMAL,
+    ES_AUTOHSCROLL, EVENT_OBJECT_REORDER, EVENT_SYSTEM_FOREGROUND, GWLP_WNDPROC, GWL_EXSTYLE,
+    GWL_STYLE, GW_CHILD, GW_HWNDNEXT, GW_HWNDPREV, HTCLIENT, HWND_TOP, HWND_TOPMOST,
+    LBS_HASSTRINGS,
+    LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LWA_ALPHA, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO,
+    MINMAXINFO, MSG, SM_CXSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW,
+    SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNA,
     SW_SHOWNORMAL, ULW_ALPHA, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE,
     WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
     WM_CTLCOLORSTATIC, WM_DESTROY, WM_DISPLAYCHANGE, WM_DRAWITEM, WM_ENDSESSION, WM_ERASEBKGND,
@@ -300,6 +304,9 @@ const WM_INITMENUPOPUP: u32 = 0x0117;
 const MK_SHIFT: usize = 0x0004;
 const MK_CONTROL: usize = 0x0008;
 const CLASS_BAR: &str = "LaiDeskLaRustTopBarV22";
+/// v2.10.35: disposable taskbar-left status-bar surface embedded as a
+/// `WS_CHILD` of Explorer's `Shell_TrayWnd` (same window proc as the bar).
+const CLASS_TASKBAR_PANEL: &str = "LaiDeskLaRustTaskbarPanelV21035";
 const CLASS_BOX: &str = "LaiDeskLaRustFenceBoxV22";
 const CLASS_SETTINGS: &str = "LaiDeskLaRustSettingsV25";
 const CLASS_SEARCH: &str = "LaiDeskLaRustSearchV26";
@@ -685,7 +692,9 @@ pub fn run(
     let screen_height =
         unsafe { GetSystemMetrics(windows_sys::Win32::UI::WindowsAndMessaging::SM_CYSCREEN) }
             .max(600);
-    let bottom = work_area_bottom(width);
+    let work_bottom_raw = work_area_bottom(width);
+    let taskbar_top_raw = unsafe { probe_taskbar().map(|probe| probe.rect.1) };
+    let bottom = monitor_bar::resolve_layout_bottom(work_bottom_raw, taskbar_top_raw);
     let bar_height = scale(BAR_HEIGHT_DIP, dpi);
     let root = config.partition_root_or_default();
     if let Some(issue) = config.load_issue() {
@@ -702,6 +711,10 @@ pub fn run(
     );
     log_error(&format!("startup: primary DPI={dpi}"));
     log_error(&format!("startup: primary screen={width}x{screen_height}"));
+    log_error(&format!(
+        "startup: layout bottom={bottom} work_area_bottom={work_bottom_raw} taskbar_top={taskbar_top_raw:?} gap_guard_px={}",
+        bottom - work_bottom_raw
+    ));
     let first_run_started = Instant::now();
     match config.ensure_first_run(&root) {
         Ok(created) if !created.is_empty() => {
@@ -1435,8 +1448,20 @@ unsafe fn message_loop(startup_origin: Instant) -> Result<(), String> {
         "startup: Explorer desktop view embedded={embedded}"
     ));
     startup_log(startup_origin, "partition boxes embedded in desktop view");
-    ShowWindow(bar, if show_bar { SW_SHOWNA } else { SW_HIDE });
-    InvalidateRect(bar, null(), 1);
+    // v2.10.35: in embedded taskbar-left mode the visible surface is the child
+    // panel under Shell_TrayWnd; the top-level anchor bar stays hidden.
+    let startup_surface = if taskbar_left && taskbar_embed_active() {
+        if IsWindowVisible(bar) != 0 {
+            ShowWindow(bar, SW_HIDE);
+        }
+        taskbar_surface_hwnd(bar)
+    } else {
+        bar
+    };
+    if (IsWindowVisible(startup_surface) != 0) != show_bar {
+        ShowWindow(startup_surface, if show_bar { SW_SHOWNA } else { SW_HIDE });
+    }
+    InvalidateRect(startup_surface, null(), 1);
     if !edit.is_null() {
         let (show_search, taskbar_left_now) = {
             let s = state().lock().unwrap();
@@ -1457,7 +1482,7 @@ unsafe fn message_loop(startup_origin: Instant) -> Result<(), String> {
     }
     // Force the first paint now so the bar (and visible boxes) appear before
     // any deferred work runs; icons load asynchronously on their own worker.
-    UpdateWindow(bar);
+    UpdateWindow(startup_surface);
     let visible_boxes = {
         let s = state().lock().unwrap();
         s.boxes
@@ -2217,6 +2242,11 @@ unsafe fn refresh_taskbar_left_theme() -> bool {
 /// a stale layered/non-layered frame (which could hide the bar on the way
 /// back to taskbar-left).
 unsafe fn apply_taskbar_left_layer(hwnd: HWND, enabled: bool) -> bool {
+    if !enabled {
+        // v2.10.35: leaving taskbar-left / hiding the bar also removes the
+        // embedded child panel under Shell_TrayWnd.
+        cleanup_taskbar_panel("layer-off");
+    }
     let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
     let mut changed = false;
     if enabled {
@@ -2281,6 +2311,101 @@ static TASKBAR_HOOK_REORDER: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_WINEVENT_BAR: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_LEFT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TASKBAR_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+/// v2.10.35: embedded taskbar-left surface (child of `Shell_TrayWnd`) and the
+/// Explorer taskbar handle it was attached to. The top-level `bar` window stays
+/// alive as the hidden message anchor (timers / tray / TaskbarCreated).
+static TASKBAR_PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
+static TASKBAR_PANEL_TRAY: AtomicIsize = AtomicIsize::new(0);
+/// Consecutive 250 ms ticks where a visible sibling still covered the embedded
+/// panel even after re-raising it (fallback-to-floating safety switch).
+static TASKBAR_PANEL_OCCLUDED_STREAK: AtomicU32 = AtomicU32::new(0);
+const TASKBAR_PANEL_OCCLUDED_FALLBACK_TICKS: u32 = 3;
+/// Set when persistent occlusion forces the floating fallback; cleared on the
+/// next explicit mode/position apply so a later retry can embed again.
+static TASKBAR_EMBED_FORCE_FLOATING: AtomicBool = AtomicBool::new(false);
+/// v2.10.35 safe switch: `LAIDESKLA_TASKBAR_EMBED=0` keeps the v2.10.33
+/// floating-topmost taskbar-left bar (no SetParent) for real-device rescue.
+unsafe fn taskbar_embed_enabled() -> bool {
+    match std::env::var("LAIDESKLA_TASKBAR_EMBED") {
+        Ok(value) => !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+        Err(_) => true,
+    }
+}
+
+/// v2.10.35: live embedded panel handle, or null when the surface is not
+/// embedded (top mode / floating fallback / Explorer restart destroyed it).
+unsafe fn taskbar_panel_alive() -> HWND {
+    let panel = TASKBAR_PANEL_HWND.load(Ordering::Acquire) as HWND;
+    if !panel.is_null() && IsWindow(panel) != 0 {
+        panel
+    } else {
+        null_mut()
+    }
+}
+
+/// v2.10.35: true when the visible taskbar-left surface is the embedded child
+/// of `Shell_TrayWnd` (so no topmost z-order fighting is needed).
+unsafe fn taskbar_embed_active() -> bool {
+    let panel = taskbar_panel_alive();
+    if panel.is_null() {
+        return false;
+    }
+    let tray = TASKBAR_PANEL_TRAY.load(Ordering::Acquire) as HWND;
+    !tray.is_null() && IsWindow(tray) != 0 && GetParent(panel) == tray
+}
+
+/// v2.10.35: the window that actually shows the taskbar-left status bar —
+/// embedded panel while alive, otherwise the anchor/bar (floating fallback).
+unsafe fn taskbar_surface_hwnd(anchor: HWND) -> HWND {
+    let panel = taskbar_panel_alive();
+    if !panel.is_null() {
+        panel
+    } else {
+        anchor
+    }
+}
+
+/// v2.10.35: top-level owner used for menus / settings / toggle actions even
+/// when the input came from the embedded child panel.
+unsafe fn taskbar_anchor_hwnd(fallback: HWND) -> HWND {
+    let bar = state().lock().unwrap().bar_hwnd;
+    if !bar.is_null() && IsWindow(bar) != 0 {
+        bar
+    } else {
+        fallback
+    }
+}
+
+/// v2.10.35: shows/hides the current taskbar-left visible surface (embedded
+/// child panel when alive; otherwise the anchor/bar).
+unsafe fn set_taskbar_surface_visible(anchor: HWND, visible: bool) {
+    if taskbar_embed_active() {
+        let panel = taskbar_surface_hwnd(anchor);
+        if visible && IsWindowVisible(anchor) != 0 {
+            ShowWindow(anchor, SW_HIDE);
+        }
+        if (IsWindowVisible(panel) != 0) != visible {
+            ShowWindow(panel, if visible { SW_SHOWNA } else { SW_HIDE });
+        }
+    } else if (IsWindowVisible(anchor) != 0) != visible {
+        ShowWindow(anchor, if visible { SW_SHOWNA } else { SW_HIDE });
+    }
+}
+
+unsafe fn invalidate_taskbar_surface(anchor: HWND) {
+    let taskbar_left = {
+        let s = state().lock().unwrap();
+        s.config.top_bar_on_taskbar_left()
+    };
+    let surface = if taskbar_left {
+        taskbar_surface_hwnd(anchor)
+    } else {
+        anchor
+    };
+    if !surface.is_null() && IsWindow(surface) != 0 {
+        InvalidateRect(surface, null(), 0);
+    }
+}
 
 unsafe fn shell_tray_window() -> HWND {
     let cached = TASKBAR_TRAY_HWND.load(Ordering::Relaxed) as HWND;
@@ -2438,6 +2563,11 @@ unsafe fn tray_is_above_bar(hwnd: HWND, tray: HWND) -> bool {
 /// Cheap enough for the 250 ms timer (a short Z-order walk, no messages sent
 /// while any state lock is held — callers never hold one).
 unsafe fn ensure_taskbar_left_on_top(hwnd: HWND, reason: &str) -> bool {
+    // v2.10.35: embedded in Shell_TrayWnd -> same z-order/composition layer as
+    // the taskbar; never fight for topmost (this was the v2.10.18–33 workaround).
+    if taskbar_embed_active() {
+        return false;
+    }
     if hwnd.is_null() || IsWindow(hwnd) == 0 {
         return false;
     }
@@ -2517,6 +2647,416 @@ static BAR_POS_SWITCH_COUNT: AtomicU64 = AtomicU64::new(0);
 static LAST_BAR_PLACE_AVAIL: AtomicI32 = AtomicI32::new(0);
 static LAST_BAR_PLACE_FALLBACK: Mutex<&'static str> = Mutex::new("none");
 
+// ---------------------------------------------------------------------------
+// v2.10.35: embed the taskbar-left status bar as a real child of
+// Shell_TrayWnd (no topmost popup fighting the taskbar).
+// ---------------------------------------------------------------------------
+
+unsafe fn window_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    if len <= 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+}
+
+unsafe fn taskbar_panel_rect_screen(panel: HWND) -> (i32, i32, i32, i32) {
+    let mut rc: RECT = zeroed();
+    if GetWindowRect(panel, &mut rc) == 0 {
+        return (0, 0, 0, 0);
+    }
+    (rc.left, rc.top, rc.right, rc.bottom)
+}
+
+/// Direct children of `tray` ABOVE `panel` in sibling z-order that are visible
+/// and overlap `panel_rect` (screen coords). `GW_CHILD` is the topmost child,
+/// walking `GW_HWNDNEXT` goes downward, so the first match is the top occluder.
+unsafe fn taskbar_siblings_above(
+    tray: HWND,
+    panel: HWND,
+    panel_rect: (i32, i32, i32, i32),
+) -> Vec<(String, (i32, i32, i32, i32))> {
+    let mut above = Vec::new();
+    let mut cur = GetWindow(tray, GW_CHILD);
+    let mut guard = 0;
+    let (pl, pt, pr, pb) = panel_rect;
+    while !cur.is_null() && cur != panel && guard < 256 {
+        if IsWindowVisible(cur) != 0 {
+            let mut rc: RECT = zeroed();
+            if GetWindowRect(cur, &mut rc) != 0 {
+                let rect = (rc.left, rc.top, rc.right, rc.bottom);
+                if rect.2 > rect.0
+                    && rect.3 > rect.1
+                    && rect.0 < pr
+                    && rect.2 > pl
+                    && rect.1 < pb
+                    && rect.3 > pt
+                {
+                    above.push((window_class_name(cur), rect));
+                }
+            }
+        }
+        cur = GetWindow(cur, GW_HWNDNEXT);
+        guard += 1;
+    }
+    above
+}
+
+unsafe fn log_taskbar_panel_zorder(tray: HWND, panel: HWND, tag: &str) {
+    let mut cur = GetWindow(tray, GW_CHILD);
+    let mut list = Vec::new();
+    let mut panel_index: i32 = -1;
+    let mut index = 0;
+    let mut guard = 0;
+    while !cur.is_null() && guard < 256 {
+        if cur == panel {
+            panel_index = index;
+        }
+        let mut rc: RECT = zeroed();
+        GetWindowRect(cur, &mut rc);
+        list.push(format!(
+            "{}{}({},{},{},{})",
+            if IsWindowVisible(cur) != 0 { "V:" } else { "h:" },
+            window_class_name(cur),
+            rc.left,
+            rc.top,
+            rc.right,
+            rc.bottom
+        ));
+        cur = GetWindow(cur, GW_HWNDNEXT);
+        index += 1;
+        guard += 1;
+    }
+    log_error(&format!(
+        "taskbar-embed zorder tag={tag} tray=0x{:x} panel=0x{:x} panel_index={} children={}",
+        tray as usize,
+        panel as usize,
+        panel_index,
+        list.join(" | ")
+    ));
+}
+
+/// Destroys the embedded taskbar-left child panel (if any). Safe to call in
+/// top mode / startup / on exit. The top-level anchor `bar` is never touched.
+unsafe fn cleanup_taskbar_panel(reason: &str) {
+    let panel = TASKBAR_PANEL_HWND.load(Ordering::Acquire) as HWND;
+    TASKBAR_PANEL_OCCLUDED_STREAK.store(0, Ordering::Release);
+    LAST_PRESENT.lock().unwrap().take();
+    if let Ok(mut cache) = LAST_TASKBAR_PLAN.lock() {
+        *cache = None;
+    }
+    TASKBAR_PRESENT_DIRTY.store(true, Ordering::Release);
+    if !panel.is_null() && IsWindow(panel) != 0 {
+        // Keep TASKBAR_PANEL_HWND pointing at the panel across DestroyWindow so
+        // the panel branch of topbar_proc recognises WM_DESTROY and does NOT
+        // run the app-wide cleanup; that branch clears the handle itself.
+        DestroyWindow(panel);
+        log_error(&format!(
+            "taskbar-embed panel-destroyed panel=0x{:x} reason={reason}",
+            panel as usize
+        ));
+    }
+    if TASKBAR_PANEL_HWND.load(Ordering::Acquire) == panel as isize {
+        TASKBAR_PANEL_HWND.store(0, Ordering::Release);
+    }
+    TASKBAR_PANEL_TRAY.store(0, Ordering::Release);
+}
+
+/// Creates (or returns the live) embedded child panel under `tray`.
+/// Style contract: top-level popup is converted to `WS_CHILD | WS_CLIPSIBLINGS`
+/// BEFORE `SetParent`; extended style is `WS_EX_LAYERED | WS_EX_NOACTIVATE |
+/// WS_EX_TOOLWINDOW` with **no** `WS_EX_TOPMOST` (a topmost bit is meaningless
+/// for a child and was the source of the z-order fight).
+unsafe fn ensure_taskbar_panel_created(tray: HWND) -> Option<HWND> {
+    let existing = taskbar_panel_alive();
+    if !existing.is_null() {
+        if GetParent(existing) == tray {
+            return Some(existing);
+        }
+        cleanup_taskbar_panel("parent-changed");
+    }
+    let instance = GetModuleHandleW(null());
+    if instance.is_null() {
+        return None;
+    }
+    // Lazy registration: unit/settings harnesses may not run message_loop.
+    let _ = register_class(instance, CLASS_TASKBAR_PANEL, Some(topbar_proc));
+    let ex = WS_EX_LAYERED | WS_EX_NOACTIVATE_U32 | WS_EX_TOOLWINDOW;
+    let class = wide(CLASS_TASKBAR_PANEL);
+    let title = wide("");
+    let panel = CreateWindowExW(
+        ex,
+        class.as_ptr(),
+        title.as_ptr(),
+        WS_POPUP | 0x0200_0000, // WS_CLIPCHILDREN
+        0,
+        0,
+        1,
+        1,
+        null_mut_hwnd(),
+        null_mut(),
+        instance,
+        null(),
+    );
+    if panel.is_null() {
+        let error = std::io::Error::last_os_error();
+        log_error(&format!(
+            "taskbar-embed create-failed exstyle=0x{ex:08x} error={error}"
+        ));
+        return None;
+    }
+    let style = GetWindowLongPtrW(panel, GWL_STYLE) as u32;
+    let child_style = (style & !WS_POPUP) | WS_CHILD | 0x0400_0000; // WS_CLIPSIBLINGS
+    SetWindowLongPtrW(panel, GWL_STYLE, child_style as isize);
+    let previous = SetParent(panel, tray);
+    if GetParent(panel) != tray {
+        let error = std::io::Error::last_os_error();
+        log_error(&format!(
+            "taskbar-embed setparent-failed panel=0x{:x} tray=0x{:x} prev=0x{:x} child_style=0x{child_style:08x} error={error}",
+            panel as usize, tray as usize, previous as usize
+        ));
+        let _ = DestroyWindow(panel);
+        return None;
+    }
+    TASKBAR_PANEL_HWND.store(panel as isize, Ordering::Release);
+    TASKBAR_PANEL_TRAY.store(tray as isize, Ordering::Release);
+    let ex_now = GetWindowLongPtrW(panel, GWL_EXSTYLE) as u32;
+    log_error(&format!(
+        "taskbar-embed panel-created panel=0x{:x} tray=0x{:x} style_before=0x{style:08x} style_after=0x{child_style:08x} exstyle=0x{ex_now:08x} child={} layered={} topmost={} noactivate={}",
+        panel as usize, tray as usize,
+        (child_style & WS_CHILD != 0) as u8,
+        (ex_now & WS_EX_LAYERED != 0) as u8,
+        (ex_now & WS_EX_TOPMOST != 0) as u8,
+        (ex_now & WS_EX_NOACTIVATE_U32 != 0) as u8
+    ));
+    Some(panel)
+}
+
+/// Re-raises the embedded panel above any overlapping visible sibling (the
+/// Win11 XAML content bridge) and reports whether it is clear. Throttled logs;
+/// after `TASKBAR_PANEL_OCCLUDED_FALLBACK_TICKS` consecutive occluded checks
+/// the caller falls back to the floating topmost surface.
+unsafe fn ensure_taskbar_panel_order(anchor: HWND, reason: &str) -> bool {
+    let panel = taskbar_panel_alive();
+    if panel.is_null() {
+        return false;
+    }
+    let tray = GetParent(panel);
+    if tray.is_null() || IsWindow(tray) == 0 {
+        return false;
+    }
+    let pr = taskbar_panel_rect_screen(panel);
+    let occluders = taskbar_siblings_above(tray, panel, pr);
+    if occluders.is_empty() {
+        if TASKBAR_PANEL_OCCLUDED_STREAK.swap(0, Ordering::AcqRel) > 0 {
+            log_error(&format!(
+                "taskbar-embed occluded=0 source={reason} panel=0x{:x}",
+                panel as usize
+            ));
+        }
+        return true;
+    }
+    SetWindowPos(
+        panel,
+        HWND_TOP,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+    );
+    let after = taskbar_siblings_above(tray, panel, pr);
+    if after.is_empty() {
+        TASKBAR_PANEL_OCCLUDED_STREAK.store(0, Ordering::Release);
+        log_error(&format!(
+            "taskbar-embed raised=1 source={reason} panel=0x{:x} anchor=0x{:x} occluders={}",
+            panel as usize,
+            anchor as usize,
+            occluders
+                .iter()
+                .map(|(c, _)| c.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
+        return true;
+    }
+    let streak = TASKBAR_PANEL_OCCLUDED_STREAK.fetch_add(1, Ordering::AcqRel) + 1;
+    log_error(&format!(
+        "taskbar-embed occluded=1 source={reason} streak={streak} panel=0x{:x} above={}",
+        panel as usize,
+        after
+            .iter()
+            .map(|(c, r)| format!("{c}({},{},{},{})", r.0, r.1, r.2, r.3))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    ));
+    false
+}
+
+/// Tries to attach/position the layered child panel inside a taskbar-shaped
+/// parent (`tray`, normally `Shell_TrayWnd` at `taskbar_rect`). Returns false on
+/// any failure; the caller then uses the legacy floating bar.
+unsafe fn embed_bar_in_taskbar_into(
+    anchor: HWND,
+    tray: HWND,
+    taskbar_rect: (i32, i32, i32, i32),
+    geo: &monitor_bar::TaskbarLeftGeometry,
+    dpi: u32,
+) -> bool {
+    let Some(panel) = ensure_taskbar_panel_created(tray) else {
+        return false;
+    };
+    let mut origin: POINT = POINT { x: 0, y: 0 };
+    if ClientToScreen(tray, &mut origin) == 0 {
+        log_error("taskbar-embed client-origin-failed");
+        cleanup_taskbar_panel("client-origin-failed");
+        return false;
+    }
+    let (cx, cy, cw, ch) = monitor_bar::taskbar_embed_child_rect((origin.x, origin.y), geo);
+    let mut tray_client: RECT = zeroed();
+    GetClientRect(tray, &mut tray_client);
+    let positioned = SetWindowPos(
+        panel,
+        HWND_TOP,
+        cx,
+        cy,
+        cw,
+        ch,
+        SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+    ) != 0;
+    if !positioned {
+        let error = std::io::Error::last_os_error();
+        log_error(&format!(
+            "taskbar-embed setwindowpos-failed panel=0x{:x} child=({cx},{cy},{cw},{ch}) error={error}",
+            panel as usize
+        ));
+        cleanup_taskbar_panel("setwindowpos-failed");
+        return false;
+    }
+    let mut wr: RECT = zeroed();
+    GetWindowRect(panel, &mut wr);
+    let mut cr: RECT = zeroed();
+    GetClientRect(panel, &mut cr);
+    let rect_ok = (wr.left, wr.top, wr.right, wr.bottom)
+        == (geo.x, geo.y, geo.x + geo.width, geo.y + geo.height);
+    let work_bottom = state().lock().unwrap().work_bottom;
+    log_error(&format!(
+        "topbar-geo mode=taskbar-left embed=child dpi={dpi} taskbar=({},{},{},{}) tray_client=({},{}) tray_origin=({},{}) child_rect=({cx},{cy},{cw},{ch}) child_screen=({},{},{},{}) child_client=({},{}) rect_ok={} gap_bottom_px={} work_bottom={work_bottom} workarea_gap_px={} panel=0x{:x} tray=0x{:x} style=0x{:08x} exstyle=0x{:08x}",
+        taskbar_rect.0, taskbar_rect.1, taskbar_rect.2, taskbar_rect.3,
+        tray_client.right - tray_client.left,
+        tray_client.bottom - tray_client.top,
+        origin.x, origin.y,
+        wr.left, wr.top, wr.right, wr.bottom,
+        cr.right - cr.left, cr.bottom - cr.top,
+        rect_ok as u8,
+        taskbar_rect.3 - wr.bottom,
+        taskbar_rect.1 - work_bottom,
+        panel as usize, tray as usize,
+        GetWindowLongPtrW(panel, GWL_STYLE) as u32,
+        GetWindowLongPtrW(panel, GWL_EXSTYLE) as u32
+    ));
+    if !rect_ok && ((wr.top - geo.y).abs() > 2 || (wr.left - geo.x).abs() > 2) {
+        log_error(&format!(
+            "taskbar-embed rect-mismatch want=({},{},{},{}) got=({},{},{},{}) fallback=floating",
+            geo.x, geo.y, geo.x + geo.width, geo.y + geo.height,
+            wr.left, wr.top, wr.right, wr.bottom
+        ));
+        cleanup_taskbar_panel("rect-mismatch");
+        return false;
+    }
+    let pr = taskbar_panel_rect_screen(panel);
+    let occluders = taskbar_siblings_above(tray, panel, pr);
+    if !occluders.is_empty() {
+        SetWindowPos(
+            panel,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+        );
+    }
+    log_taskbar_panel_zorder(tray, panel, "place");
+    let after = taskbar_siblings_above(tray, panel, pr);
+    if !after.is_empty() {
+        TASKBAR_PANEL_OCCLUDED_STREAK.store(1, Ordering::Release);
+        log_error(&format!(
+            "taskbar-embed occluded=1 source=place panel=0x{:x} above={} fallback=floating",
+            panel as usize,
+            after
+                .iter()
+                .map(|(c, r)| format!("{c}({},{},{},{})", r.0, r.1, r.2, r.3))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        ));
+        cleanup_taskbar_panel("occluded-by-sibling");
+        return false;
+    }
+    if IsWindowVisible(anchor) != 0 {
+        ShowWindow(anchor, SW_HIDE);
+    }
+    // Embedded: no topmost z-order fighting, no WinEvent hooks.
+    uninstall_taskbar_winevent_hook();
+    LAST_PRESENT.lock().unwrap().take();
+    TASKBAR_PRESENT_DIRTY.store(true, Ordering::Release);
+    InvalidateRect(panel, null(), 0);
+    UpdateWindow(panel);
+    true
+}
+
+unsafe fn embed_bar_in_taskbar(
+    anchor: HWND,
+    probe: &TaskbarProbe,
+    geo: &monitor_bar::TaskbarLeftGeometry,
+    dpi: u32,
+) -> bool {
+    embed_bar_in_taskbar_into(anchor, probe.hwnd, probe.rect, geo, dpi)
+}
+
+/// v2.10.33 legacy placement: floating `WS_EX_TOPMOST` popup above the
+/// taskbar. Kept as the automatic fallback when embedding is unavailable
+/// (`LAIDESKLA_TASKBAR_EMBED=0`, SetParent failure, or persistent occlusion).
+unsafe fn place_bar_taskbar_left_floating(
+    hwnd: HWND,
+    probe: &TaskbarProbe,
+    geo: &monitor_bar::TaskbarLeftGeometry,
+    available: i32,
+    dpi: u32,
+) -> bool {
+    let style_changed = apply_taskbar_left_layer(hwnd, true);
+    let positioned = SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        geo.x,
+        geo.y,
+        geo.width,
+        geo.height,
+        SWP_NOACTIVATE | SWP_FRAMECHANGED,
+    ) != 0;
+    if !positioned || style_changed || IsWindowVisible(hwnd) == 0 {
+        ShowWindow(hwnd, SW_SHOWNA);
+    }
+    *LAST_PRESENT.lock().unwrap() = None;
+    TASKBAR_PRESENT_DIRTY.store(true, Ordering::Release);
+    install_taskbar_winevent_hook(hwnd);
+    log_error(&format!(
+        "topbar-position mode=taskbar-left embed=floating hwnd=0x{:x} rect=({},{},{},{}) taskbar=({},{},{},{}) icon_left={:?} avail_w={} row1_h={} row2_h={} dpi={dpi} light={} layered=alpha1 style_changed={} positioned={} layout={}",
+        hwnd as usize,
+        geo.x, geo.y, geo.width, geo.height,
+        probe.rect.0, probe.rect.1, probe.rect.2, probe.rect.3,
+        probe.icon_left, available, geo.row1_h, geo.row2_h,
+        TASKBAR_LIGHT.load(Ordering::Relaxed) as u8,
+        style_changed as u8, positioned as u8,
+        state().lock().unwrap().config.taskbar_left_layout()
+    ));
+    let _ = ensure_taskbar_left_on_top(hwnd, "place");
+    repaint_taskbar_left(hwnd);
+    true
+}
+
 unsafe fn place_bar_taskbar_left(hwnd: HWND, dpi: u32) -> bool {
     ui_watchdog::stage_enter(ui_watchdog::STAGE_TASKBAR_LEFT_PLACE);
     log_error(&format!(
@@ -2529,6 +3069,7 @@ unsafe fn place_bar_taskbar_left(hwnd: HWND, dpi: u32) -> bool {
         if let Ok(mut reason) = LAST_BAR_PLACE_FALLBACK.lock() {
             *reason = "taskbar-unsupported";
         }
+        cleanup_taskbar_panel("taskbar-unsupported");
         log_error(&format!(
             "topbar-position mode=taskbar-left fallback=top reason=taskbar-unsupported dpi={dpi}"
         ));
@@ -2540,54 +3081,66 @@ unsafe fn place_bar_taskbar_left(hwnd: HWND, dpi: u32) -> bool {
     if let Ok(mut reason) = LAST_BAR_PLACE_FALLBACK.lock() {
         *reason = "none";
     }
-    let style_changed = apply_taskbar_left_layer(hwnd, true);
-    let positioned = SetWindowPos(
-        hwnd,
-        HWND_TOPMOST,
-        geo.x,
-        geo.y,
-        geo.width,
-        geo.height,
-        SWP_NOACTIVATE | SWP_FRAMECHANGED,
-    ) != 0;
-    // v2.10.28: the layered style was just (re)applied and the window moved
-    // into the taskbar. Show it explicitly when the style changed or it was
-    // hidden so the switch back from 顶部 always presents the new surface.
-    if !positioned || style_changed || IsWindowVisible(hwnd) == 0 {
-        ShowWindow(hwnd, SW_SHOWNA);
+    let embed_enabled = taskbar_embed_enabled()
+        && !TASKBAR_EMBED_FORCE_FLOATING.load(Ordering::Acquire);
+    if embed_enabled && embed_bar_in_taskbar(hwnd, &probe, &geo, dpi) {
+        TASKBAR_EMBED_FORCE_FLOATING.store(false, Ordering::Release);
+        // Defensive: taskbar-left must never leave a top AppBar reservation
+        // behind (e.g. after an early recovery fallback registered one).
+        let (was_registered, old_w, old_h, callback) = {
+            let s = state().lock().unwrap();
+            (
+                s.appbar_registered,
+                s.screen_width,
+                s.bar_height,
+                s.appbar_callback,
+            )
+        };
+        if was_registered {
+            win32_host::remove_appbar(hwnd, old_w, old_h, callback);
+            {
+                let mut s = state().lock().unwrap();
+                s.appbar_registered = false;
+                s.layout = DesktopLayout::primary(old_w, 0, s.work_bottom, s.dpi);
+            }
+            log_error("taskbar-embed removed-stale-appbar=1");
+        }
+        // Snapshot under one short lock: two state().lock() temporaries inside
+        // one format! argument list would both live to the end of the statement
+        // and the second lock would self-deadlock the UI thread.
+        let (work_bottom, appbar_registered, layout) = {
+            let s = state().lock().unwrap();
+            (
+                s.work_bottom,
+                s.appbar_registered,
+                s.config.taskbar_left_layout().to_owned(),
+            )
+        };
+        log_error(&format!(
+            "topbar-position mode=taskbar-left embed=child hwnd=0x{:x} panel=0x{:x} rect=({},{},{},{}) taskbar=({},{},{},{}) icon_left={:?} avail_w={} row1_h={} row2_h={} dpi={dpi} light={} layered=alpha1 appbar_registered={} work_bottom={work_bottom} workarea_gap_px={} layout={}",
+            hwnd as usize,
+            taskbar_panel_alive() as usize,
+            geo.x, geo.y, geo.width, geo.height,
+            probe.rect.0, probe.rect.1, probe.rect.2, probe.rect.3,
+            probe.icon_left, available, geo.row1_h, geo.row2_h,
+            TASKBAR_LIGHT.load(Ordering::Relaxed) as u8,
+            appbar_registered as u8,
+            probe.rect.1 - work_bottom,
+            layout
+        ));
+        ui_stage_log_exit(ui_watchdog::STAGE_TASKBAR_LEFT_PLACE, "result=placed-embedded");
+        log_error("ui-stage stage=taskbar-left-place phase=exit result=placed-embedded");
+        return true;
     }
-    // v2.10.21: zero-latency Z-order hook right after placement (fresh layer
-    // state forces one real present).
-    *LAST_PRESENT.lock().unwrap() = None;
-    TASKBAR_PRESENT_DIRTY.store(true, Ordering::Release);
-    install_taskbar_winevent_hook(hwnd);
+    let reason = if embed_enabled { "embed-failed" } else { "embed-disabled" };
     log_error(&format!(
-        "topbar-position mode=taskbar-left hwnd=0x{:x} rect=({},{},{},{}) taskbar=({},{},{},{}) icon_left={:?} avail_w={} row1_h={} row2_h={} dpi={dpi} light={} layered=alpha1 style_changed={} positioned={} layout={}",
-        hwnd as usize,
-        geo.x,
-        geo.y,
-        geo.width,
-        geo.height,
-        probe.rect.0,
-        probe.rect.1,
-        probe.rect.2,
-        probe.rect.3,
-        probe.icon_left,
-        available,
-        geo.row1_h,
-        geo.row2_h,
-        TASKBAR_LIGHT.load(Ordering::Relaxed) as u8,
-        style_changed as u8,
-        positioned as u8,
-        state().lock().unwrap().config.taskbar_left_layout()
+        "taskbar-embed fallback=floating reason={reason} dpi={dpi} hwnd=0x{:x}",
+        hwnd as usize
     ));
-    // Z-order + full repaint right after placement (the first paint may run
-    // while the taskbar is mid-activation).
-    let _ = ensure_taskbar_left_on_top(hwnd, "place");
-    repaint_taskbar_left(hwnd);
-    ui_stage_log_exit(ui_watchdog::STAGE_TASKBAR_LEFT_PLACE, "result=placed");
-    log_error("ui-stage stage=taskbar-left-place phase=exit result=placed");
-    true
+    let placed = place_bar_taskbar_left_floating(hwnd, &probe, &geo, available, dpi);
+    ui_stage_log_exit(ui_watchdog::STAGE_TASKBAR_LEFT_PLACE, "result=placed-floating");
+    log_error("ui-stage stage=taskbar-left-place phase=exit result=placed-floating");
+    placed
 }
 
 /// Applies the configured status-bar position immediately (settings combo):
@@ -2658,6 +3211,9 @@ unsafe fn apply_top_bar_position(hwnd: HWND) -> Result<(), String> {
     }
     ui_watchdog::stage_enter(ui_watchdog::STAGE_APPLY_POSITION);
     if taskbar_left {
+        // Explicit position apply: allow the embedded path to retry after an
+        // earlier occlusion fallback.
+        TASKBAR_EMBED_FORCE_FLOATING.store(false, Ordering::Release);
         if registered {
             win32_host::remove_appbar(hwnd, old_width, old_height, callback);
             appbar_registered = false;
@@ -2741,8 +3297,19 @@ unsafe fn apply_top_bar_position(hwnd: HWND) -> Result<(), String> {
     // changes; a mode switch that re-applied the layered style or placement
     // already showed the window explicitly above.
     let want_visible = show_bar && !hidden;
-    if (IsWindowVisible(hwnd) != 0) != want_visible {
-        ShowWindow(hwnd, if want_visible { SW_SHOWNA } else { SW_HIDE });
+    // v2.10.35: in embedded taskbar-left mode the visible surface is the child
+    // panel under Shell_TrayWnd; the top-level anchor stays hidden (messages,
+    // timers, tray icon only).
+    let surface = if taskbar_left && taskbar_embed_active() {
+        if IsWindowVisible(hwnd) != 0 {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        taskbar_surface_hwnd(hwnd)
+    } else {
+        hwnd
+    };
+    if (IsWindowVisible(surface) != 0) != want_visible {
+        ShowWindow(surface, if want_visible { SW_SHOWNA } else { SW_HIDE });
     }
     let (edit, show_search) = {
         let s = state().lock().unwrap();
@@ -2759,9 +3326,9 @@ unsafe fn apply_top_bar_position(hwnd: HWND) -> Result<(), String> {
         );
     }
     let _ = ensure_embedded(true);
-    InvalidateRect(hwnd, null(), 0);
+    InvalidateRect(surface, null(), 0);
     if want_visible {
-        UpdateWindow(hwnd);
+        UpdateWindow(surface);
     }
     let snapshot = current_geometry(hwnd);
     {
@@ -2786,11 +3353,13 @@ unsafe fn apply_top_bar_position(hwnd: HWND) -> Result<(), String> {
     let avail_w = LAST_BAR_PLACE_AVAIL.load(Ordering::Relaxed);
     BAR_POS_SWITCH_COUNT.fetch_add(1, Ordering::Relaxed);
     log_error(&format!(
-        "bar-pos-switch from={from} to={to} applied={} avail_w={avail_w} fallback={fallback} taskbar_left_placed={} appbar_registered={} visible={}",
+        "bar-pos-switch from={from} to={to} applied={} avail_w={avail_w} fallback={fallback} taskbar_left_placed={} appbar_registered={} visible={} embed={} panel=0x{:x}",
         applied as u8,
         placed_taskbar as u8,
         appbar_registered as u8,
-        (IsWindowVisible(hwnd) != 0) as u8
+        (IsWindowVisible(surface) != 0) as u8,
+        if taskbar_embed_active() { "child" } else { "floating-or-top" },
+        taskbar_panel_alive() as usize
     ));
     ui_stage_log_exit(ui_watchdog::STAGE_APPLY_POSITION, "result=ok");
     Ok(())
@@ -2896,8 +3465,16 @@ unsafe fn reconfigure_primary_geometry(
     state().lock().unwrap().appbar_registered = appbar_registered;
 
     if !hwnd.is_null() {
+        let surface = if taskbar_left && taskbar_embed_active() {
+            if IsWindowVisible(hwnd) != 0 {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            taskbar_surface_hwnd(hwnd)
+        } else {
+            hwnd
+        };
         ShowWindow(
-            hwnd,
+            surface,
             if show_bar && !hidden {
                 SW_SHOWNA
             } else {
@@ -2965,7 +3542,12 @@ unsafe fn reconfigure_primary_geometry(
     }
     let _ = ensure_embedded(true)?;
     if !hwnd.is_null() {
-        InvalidateRect(hwnd, null(), 0);
+        let surface = if taskbar_left && taskbar_embed_active() {
+            taskbar_surface_hwnd(hwnd)
+        } else {
+            hwnd
+        };
+        InvalidateRect(surface, null(), 0);
     }
     // Arm the echo window *after* the rebuild, so the display/work-area
     // notifications it produced are recognised as self-triggered.
@@ -3112,7 +3694,7 @@ unsafe fn check_fullscreen_and_shell_layer(hwnd: HWND) {
         s.fullscreen_hidden = fullscreen;
     }
     if transition && show_bar {
-        ShowWindow(hwnd, if fullscreen { SW_HIDE } else { SW_SHOWNA });
+        set_taskbar_surface_visible(hwnd, !fullscreen);
     }
     if foreground_changed || transition {
         if (transition && !fullscreen) || (foreground_changed && is_shell_desktop) {
@@ -3120,7 +3702,7 @@ unsafe fn check_fullscreen_and_shell_layer(hwnd: HWND) {
                 log_error(&format!("foreground-change embed refresh: {error}"));
             }
         }
-        InvalidateRect(hwnd, null(), 0);
+        invalidate_taskbar_surface(hwnd);
     }
     // v2.10.17 §8: keep the taskbar-left bar glued to the taskbar's left blank
     // area (taskbar resize / DPI / icon growth) and follow taskbar visibility.
@@ -3139,26 +3721,56 @@ unsafe fn check_fullscreen_and_shell_layer(hwnd: HWND) {
         ui_watchdog::stage_enter(ui_watchdog::STAGE_TASKBAR_LEFT_PLACE);
         let probe_started = Instant::now();
         if let Some((probe, geo, _available)) = taskbar_left_geometry_now(hwnd, dpi) {
+            let surface = taskbar_surface_hwnd(hwnd);
+            let surface_valid = !surface.is_null() && IsWindow(surface) != 0;
             let mut cur: RECT = zeroed();
-            GetWindowRect(hwnd, &mut cur);
-            if cur.left != geo.x
+            if surface_valid {
+                GetWindowRect(surface, &mut cur);
+            }
+            let rect_mismatch = !surface_valid
+                || cur.left != geo.x
                 || cur.top != geo.y
                 || (cur.right - cur.left) != geo.width
-                || (cur.bottom - cur.top) != geo.height
-                || IsWindowVisible(probe.hwnd) == 0 && IsWindowVisible(hwnd) != 0
+                || (cur.bottom - cur.top) != geo.height;
+            let parent_mismatch = taskbar_embed_active()
+                && TASKBAR_PANEL_TRAY.load(Ordering::Acquire) as HWND != probe.hwnd;
+            if rect_mismatch
+                || parent_mismatch
+                || (IsWindowVisible(probe.hwnd) == 0
+                    && surface_valid
+                    && IsWindowVisible(surface) != 0)
             {
                 let _ = place_bar_taskbar_left(hwnd, dpi);
-                InvalidateRect(hwnd, null(), 0);
+                let fresh = taskbar_surface_hwnd(hwnd);
+                InvalidateRect(fresh, null(), 0);
             }
+            let surface = taskbar_surface_hwnd(hwnd);
             if IsWindowVisible(probe.hwnd) == 0 {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-            } else if IsWindowVisible(hwnd) == 0 {
-                let _ = ShowWindow(hwnd, SW_SHOWNA);
-                repaint_taskbar_left(hwnd);
+                if IsWindowVisible(surface) != 0 {
+                    let _ = ShowWindow(surface, SW_HIDE);
+                }
+            } else if IsWindowVisible(surface) == 0 {
+                let _ = ShowWindow(surface, SW_SHOWNA);
+                repaint_taskbar_left(surface);
             }
-            // v2.10.18: clicking the taskbar raises Shell_TrayWnd above our
-            // topmost bar; put the bar back on top and force a full repaint.
-            let _ = ensure_taskbar_left_on_top(hwnd, "timer");
+            if taskbar_embed_active() {
+                // v2.10.35: embedded child in Shell_TrayWnd's own window tree.
+                // Only verify sibling z-order above it (Win11 XAML content
+                // bridge); never fight the taskbar for topmost.
+                if !ensure_taskbar_panel_order(hwnd, "timer")
+                    && TASKBAR_PANEL_OCCLUDED_STREAK.load(Ordering::Acquire)
+                        >= TASKBAR_PANEL_OCCLUDED_FALLBACK_TICKS
+                {
+                    log_error("taskbar-embed fallback=floating reason=occluded-by-sibling");
+                    TASKBAR_EMBED_FORCE_FLOATING.store(true, Ordering::Release);
+                    cleanup_taskbar_panel("occluded-fallback");
+                    let _ = place_bar_taskbar_left(hwnd, dpi);
+                }
+            } else {
+                // Legacy floating surface: clicking the taskbar raises
+                // Shell_TrayWnd above our topmost bar; put it back on top.
+                let _ = ensure_taskbar_left_on_top(hwnd, "timer");
+            }
         }
         let probe_ms = probe_started.elapsed().as_millis();
         if probe_ms >= 50 {
@@ -3207,7 +3819,23 @@ unsafe fn refresh_all() {
         let s = state().lock().unwrap();
         (s.root.clone(), s.work_bottom, s.dpi, s.screen_width)
     };
-    let bottom = work_area_bottom(width);
+    let work_bottom_raw = work_area_bottom(width);
+    // v2.10.35: keep the native zones flush with the bottom-docked taskbar top
+    // (close any stale work-area gap; never shrink for auto-hide).
+    let taskbar_top_raw = probe_taskbar().map(|probe| probe.rect.1);
+    let bottom = monitor_bar::resolve_layout_bottom(work_bottom_raw, taskbar_top_raw);
+    if bottom != work_bottom_raw {
+        static WORKAREA_GAP_LOG_MS: AtomicU64 = AtomicU64::new(0);
+        let now = ui_watchdog::now_ms();
+        let last = WORKAREA_GAP_LOG_MS.load(Ordering::Relaxed);
+        if last == 0 || now.saturating_sub(last) >= 5_000 {
+            WORKAREA_GAP_LOG_MS.store(now, Ordering::Relaxed);
+            log_error(&format!(
+                "layout-bottom gap-guard work_area_bottom={work_bottom_raw} taskbar_top={bottom} delta_px={} source=refresh_all",
+                bottom - work_bottom_raw
+            ));
+        }
+    }
     let layout_changed = bottom != old_bottom;
     if layout_changed {
         let mut s = state().lock().unwrap();
@@ -3576,6 +4204,47 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     if let Some(result) = win32_shell::handle_menu_message(msg, wp, lp) {
         return result as LRESULT;
     }
+    // v2.10.35: embedded taskbar-left panel (child of Shell_TrayWnd) shares this
+    // window proc for paint / mouse input, but is disposable: Explorer restart
+    // destroys it with its parent and MUST NOT run the app-wide WM_DESTROY
+    // cleanup below (the top-level anchor `bar` keeps the process alive).
+    if TASKBAR_PANEL_HWND.load(Ordering::Acquire) == hwnd as isize {
+        match msg {
+            WM_DESTROY => {
+                let _ = TASKBAR_PANEL_HWND.compare_exchange(
+                    hwnd as isize,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                TASKBAR_PANEL_TRAY.store(0, Ordering::Release);
+                TASKBAR_PANEL_OCCLUDED_STREAK.store(0, Ordering::Release);
+                LAST_PRESENT.lock().unwrap().take();
+                if let Ok(mut cache) = LAST_TASKBAR_PLAN.lock() {
+                    *cache = None;
+                }
+                TASKBAR_PRESENT_DIRTY.store(true, Ordering::Release);
+                log_error(&format!(
+                    "taskbar-embed panel-destroyed panel=0x{:x} reason=window-destroyed (anchor kept)",
+                    hwnd as usize
+                ));
+                return 0;
+            }
+            WM_WINDOWPOSCHANGED
+            | WM_ACTIVATEAPP
+            | WM_DPICHANGED_MESSAGE
+            | WM_DISPLAYCHANGE
+            | WM_SETTINGCHANGE
+            | WM_POWERBROADCAST_MESSAGE
+            | WM_WTSSESSION_CHANGE_MESSAGE
+            | WM_DEVICECHANGE_MESSAGE
+            | WM_TIMER
+            | WM_MONITOR_UPDATE => {
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            _ => {}
+        }
+    }
     if TASKBAR_CREATED_MESSAGE.get().copied() == Some(msg) && msg != 0 {
         // `TaskbarCreated` can also arrive while our own AppBar registration
         // settles. A genuine Explorer restart destroys the desktop view the
@@ -3629,6 +4298,16 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             s.shell_recovery_pending = true;
             s.shell_recovery_attempts = 0;
         }
+        // v2.10.35: the old Shell_TrayWnd (and our embedded child panel with
+        // it) is gone; forget stale handles/caches and let the recovery pass
+        // re-create the panel under the new taskbar.
+        TASKBAR_TRAY_HWND.store(0, Ordering::Release);
+        TASKBAR_EMBED_FORCE_FLOATING.store(false, Ordering::Release);
+        cleanup_taskbar_panel("taskbarcreated");
+        log_error(&format!(
+            "taskbar-embed taskbarcreated panel_reset=1 anchor=0x{:x} shell_recovery_pending=1",
+            hwnd as usize
+        ));
         PostMessageW(hwnd, WM_DEFER_SHELL_RECOVERY, 0, 0);
         return 0;
     }
@@ -3638,7 +4317,7 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             s.config.show_topbar() && !s.fullscreen_hidden
         };
         if show_bar {
-            ShowWindow(hwnd, SW_SHOWNA);
+            set_taskbar_surface_visible(hwnd, true);
         }
         refresh_all();
         if let Err(error) = ensure_embedded(true) {
@@ -3746,12 +4425,13 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 let mut client = pt;
                 let _ = ScreenToClient(hwnd, &mut client);
                 let zone = taskbar_left_snapshot(hwnd).plan.hit(client.x, client.y);
+                let owner = taskbar_anchor_hwnd(hwnd);
                 match zone {
                     Some(monitor_bar::TaskbarLeftHit::Zone(block)) => {
-                        show_taskbar_left_zone_menu(hwnd, pt.x, pt.y, block)
+                        show_taskbar_left_zone_menu(owner, pt.x, pt.y, block)
                     }
                     _ => show_taskbar_left_menu(
-                        hwnd,
+                        owner,
                         pt.x,
                         (pt.y - scale(30, dpi)).max(0),
                         dividers_shown,
@@ -3880,10 +4560,13 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     let _ = ClientToScreen(hwnd, &mut anchor);
                     // v2.10.24: right-click on a zone chip / big button opens
                     // the exact same partition menu as the top bar.
+                    // v2.10.35: menus/actions are owned by the top-level anchor
+                    // even when the click arrived on the embedded child panel.
+                    let owner = taskbar_anchor_hwnd(hwnd);
                     match taskbar_left_snapshot(hwnd).plan.hit(x, y) {
                         Some(monitor_bar::TaskbarLeftHit::Zone(block)) => {
                             show_taskbar_left_zone_menu(
-                                hwnd,
+                                owner,
                                 anchor.x,
                                 (anchor.y - scale(30, dpi)).max(0),
                                 block,
@@ -3891,7 +4574,7 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         }
                         _ => {
                             show_taskbar_left_menu(
-                                hwnd,
+                                owner,
                                 anchor.x,
                                 (anchor.y - scale(30, dpi)).max(0),
                                 dividers_shown,
@@ -4074,7 +4757,12 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             // v2.10.17 §8: taskbar-left bar is a compact 2-row surface — repaint
             // the whole small window instead of the top-bar plan rectangle.
             if taskbar_left {
-                InvalidateRect(hwnd, null(), 0);
+                // v2.10.35: repaint the embedded child panel when it is the
+                // visible surface; fall back to the anchor when floating.
+                let surface = taskbar_surface_hwnd(hwnd);
+                if !surface.is_null() && IsWindow(surface) != 0 {
+                    InvalidateRect(surface, null(), 0);
+                }
             } else {
                 // v2.10.0: flicker fix — invalidate only the monitor readout
                 // rectangle with bErase = FALSE (the bar paints in a GDI memory
@@ -4286,6 +4974,9 @@ unsafe extern "system" fn topbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             // while IFolderView2/IShellFolder are still valid, before the
             // host windows are destroyed below.
             shell_host::shutdown();
+            // v2.10.35: remove the embedded taskbar child panel (if still alive)
+            // before the anchor/top-level bar is destroyed.
+            cleanup_taskbar_panel("exit");
             // Joins the sampling thread: PDH query and nvmlShutdown before process exit.
             drop(monitor);
             if session_notifications {
@@ -7390,10 +8081,6 @@ unsafe fn present_taskbar_left(hwnd: HWND) {
         }
         std::ptr::copy_nonoverlapping(canvas.pixels.as_ptr(), dib.bits, len);
         GdiFlush();
-        let pt_dst = POINT {
-            x: wr.left,
-            y: wr.top,
-        };
         let size = SIZE {
             cx: snap.width,
             cy: snap.height,
@@ -7405,10 +8092,14 @@ unsafe fn present_taskbar_left(hwnd: HWND) {
             SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
+        // v2.10.35: keep the current window position (pptDst = NULL). For an
+        // embedded child of Shell_TrayWnd, a screen-coordinate pptDst would be
+        // misinterpreted as parent-client coordinates and shift the panel by
+        // the taskbar's screen offset; SetWindowPos positions the panel.
         UpdateLayeredWindow(
             hwnd,
             null_mut(),
-            &pt_dst,
+            null(),
             &size,
             dib.dc,
             &pt_src,
@@ -8203,19 +8894,64 @@ enum PopupPlacement {
 }
 
 /// Vertical y (physical px) for a popup of `height` anchored at `placement`.
-unsafe fn popup_anchor_y(placement: PopupPlacement, height: i32, dpi: u32, bar_height: i32) -> i32 {
+unsafe fn popup_anchor_y(
+    kind: &str,
+    placement: PopupPlacement,
+    height: i32,
+    dpi: u32,
+    bar_height: i32,
+) -> i32 {
     let margin = scale(8, dpi);
     match placement {
         PopupPlacement::BelowTopBar => bar_height + scale(4, dpi),
         PopupPlacement::AboveTaskbar => {
-            let bar = state().lock().unwrap().bar_hwnd;
-            let mut wr: RECT = zeroed();
-            let top = if !bar.is_null() && GetWindowRect(bar, &mut wr) != 0 {
-                wr.top
-            } else {
-                bar_height
+            let gap = scale(6, dpi);
+            let anchor = state().lock().unwrap().bar_hwnd;
+            let embedded = taskbar_embed_active();
+            let rect_top = |hwnd: HWND| -> Option<i32> {
+                if hwnd.is_null() || IsWindow(hwnd) == 0 {
+                    return None;
+                }
+                let mut wr: RECT = zeroed();
+                (GetWindowRect(hwnd, &mut wr) != 0).then_some(wr.top)
             };
-            (top - height - scale(6, dpi)).max(margin)
+            // v2.10.36: in embedded mode `bar_hwnd` is the hidden top-level
+            // anchor (rect top ≈ 0), so read the visible child panel instead.
+            let panel_top = if embedded {
+                let surface = taskbar_surface_hwnd(anchor);
+                if !surface.is_null() && surface != anchor {
+                    rect_top(surface)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let anchor_top = if embedded { None } else { rect_top(anchor) };
+            let preferred_ok = if embedded {
+                matches!(panel_top, Some(top) if top > 0)
+            } else {
+                matches!(anchor_top, Some(top) if top > 0)
+            };
+            let probe_top = if preferred_ok {
+                None
+            } else {
+                probe_taskbar().map(|probe| probe.rect.1)
+            };
+            let (surface_top, y) = monitor_bar::resolve_above_taskbar_popup_y(
+                embedded,
+                panel_top,
+                anchor_top,
+                probe_top,
+                bar_height,
+                height,
+                gap,
+                margin,
+            );
+            log_error(&format!(
+                "popup-anchor kind={kind} placement=above-taskbar surface_top={surface_top} y={y} height={height}"
+            ));
+            y
         }
     }
 }
@@ -8399,7 +9135,7 @@ unsafe fn show_traffic_popup(anchor_x: i32, placement: PopupPlacement) {
     let margin = scale(8, dpi);
     let max_x = (screen_width - width - margin).max(margin);
     let x = (anchor_x - width / 2).clamp(margin, max_x);
-    let y = popup_anchor_y(placement, height, dpi, bar_height);
+    let y = popup_anchor_y("traffic", placement, height, dpi, bar_height);
     let existing = state().lock().unwrap().traffic_popup_hwnd;
     if !existing.is_null() && IsWindow(existing) != 0 {
         SetWindowPos(
@@ -8741,7 +9477,7 @@ unsafe fn show_gpu_popup(anchor_x: i32, placement: PopupPlacement) {
     let margin = scale(8, dpi);
     let max_x = (screen_width - width - margin).max(margin);
     let x = (anchor_x - width / 2).clamp(margin, max_x);
-    let y = popup_anchor_y(placement, height, dpi, bar_height);
+    let y = popup_anchor_y("gpu", placement, height, dpi, bar_height);
     let existing = state().lock().unwrap().gpu_popup_hwnd;
     if !existing.is_null() && IsWindow(existing) != 0 {
         SetWindowPos(
@@ -9086,7 +9822,7 @@ unsafe fn show_disk_popup(anchor_x: i32, placement: PopupPlacement) {
     let margin = scale(8, dpi);
     let max_x = (screen_width - width - margin).max(margin);
     let x = (anchor_x - width / 2).clamp(margin, max_x);
-    let y = popup_anchor_y(placement, height, dpi, bar_height);
+    let y = popup_anchor_y("disk", placement, height, dpi, bar_height);
     let existing = state().lock().unwrap().disk_popup_hwnd;
     if !existing.is_null() && IsWindow(existing) != 0 {
         SetWindowPos(
@@ -9501,7 +10237,7 @@ unsafe fn show_cpu_popup(anchor_x: i32, placement: PopupPlacement) {
     let margin = scale(8, dpi);
     let max_x = (screen_width - width - margin).max(margin);
     let x = (anchor_x - width / 2).clamp(margin, max_x);
-    let y = popup_anchor_y(placement, height, dpi, bar_height);
+    let y = popup_anchor_y("cpu", placement, height, dpi, bar_height);
     let existing = state().lock().unwrap().cpu_popup_hwnd;
     if !existing.is_null() && IsWindow(existing) != 0 {
         SetWindowPos(
@@ -10512,20 +11248,23 @@ unsafe fn toggle_bar(hwnd: HWND) {
                 "config save after toggling taskbar-left bar: {error}"
             ));
         }
-        ShowWindow(
-            hwnd,
-            if show && !fullscreen_hidden {
-                SW_SHOWNA
+        let visible_now = show && !fullscreen_hidden;
+        if appbar_registered {
+            ShowWindow(hwnd, if visible_now { SW_SHOWNA } else { SW_HIDE });
+        } else {
+            // v2.10.35: show/hide the actual surface (embedded child panel or bar).
+            set_taskbar_surface_visible(hwnd, visible_now);
+        }
+        if visible_now && !appbar_registered {
+            if taskbar_embed_active() {
+                let _ = ensure_taskbar_panel_order(hwnd, "toggle-bar");
             } else {
-                SW_HIDE
-            },
-        );
-        if show && !fullscreen_hidden && !appbar_registered {
-            let _ = ensure_taskbar_left_on_top(hwnd, "toggle-bar");
-            repaint_taskbar_left(hwnd);
+                let _ = ensure_taskbar_left_on_top(hwnd, "toggle-bar");
+            }
+            repaint_taskbar_left(taskbar_surface_hwnd(hwnd));
         }
         let _ = ensure_embedded(true);
-        InvalidateRect(hwnd, null(), 0);
+        invalidate_taskbar_surface(hwnd);
         let snapshot = current_geometry(hwnd);
         {
             let mut s = state().lock().unwrap();
@@ -15107,8 +15846,13 @@ unsafe fn set_topbar_option(hwnd: HWND, key: &str, enabled: bool) {
 
 unsafe fn invalidate_topbar() {
     let bar = settings_state().bar_hwnd;
-    if !bar.is_null() {
+    if !bar.is_null() && IsWindow(bar) != 0 {
         InvalidateRect(bar, null(), 0);
+    }
+    // v2.10.35: taskbar-left embedded surface is the child panel.
+    let panel = taskbar_panel_alive();
+    if !panel.is_null() {
+        InvalidateRect(panel, null(), 0);
     }
 }
 
@@ -17112,6 +17856,26 @@ mod settings_window_tests {
                         monitor_bar::taskbar_left_available_width(probe.rect, probe.icon_left, 96)
                             >= monitor_bar::taskbar_dip_px(140, 96).max(120)
                     });
+                    // v2.10.35: the visible taskbar-left surface is the embedded
+                    // child panel when available, else the floating test_bar.
+                    let surface_visible = || -> bool {
+                        let s = taskbar_surface_hwnd(test_bar);
+                        !s.is_null() && IsWindow(s) != 0 && IsWindowVisible(s) != 0
+                    };
+                    let surface_layered = || -> bool {
+                        let s = taskbar_surface_hwnd(test_bar);
+                        !s.is_null()
+                            && IsWindow(s) != 0
+                            && (GetWindowLongPtrW(s, GWL_EXSTYLE) as u32 & layer_bit) != 0
+                    };
+                    let surface_rect = || -> RECT {
+                        let s = taskbar_surface_hwnd(test_bar);
+                        let mut rc: RECT = zeroed();
+                        if !s.is_null() && IsWindow(s) != 0 {
+                            GetWindowRect(s, &mut rc);
+                        }
+                        rc
+                    };
                     assert_eq!(settings_state().config.top_bar_position(), "top");
                     // 1) top → taskbar-left
                     click_pos(settings_layout::ZONE_POSITION_SEG_RIGHT);
@@ -17121,16 +17885,45 @@ mod settings_window_tests {
                         settings_layout::ZONE_POSITION_SEG_RIGHT
                     ));
                     assert_eq!(*BAR_POSITION_LAST.lock().unwrap(), Some("taskbar-left"));
-                    assert!(IsWindow(test_bar) != 0 && IsWindowVisible(test_bar) != 0);
+                    assert!(
+                        IsWindow(test_bar) != 0 && surface_visible(),
+                        "taskbar-left must show its surface (embedded panel or floating bar)"
+                    );
                     if probe_ok {
                         assert!(
                             !settings_state().appbar_registered,
                             "taskbar-left must drop the top AppBar"
                         );
                         assert!(
-                            (GetWindowLongPtrW(test_bar, GWL_EXSTYLE) as u32 & layer_bit) != 0,
-                            "taskbar-left must set WS_EX_LAYERED"
+                            surface_layered(),
+                            "taskbar-left surface must carry WS_EX_LAYERED"
                         );
+                        if let Some(panel) = Some(taskbar_panel_alive()).filter(|p| !p.is_null()) {
+                            // v2.10.35: embedded as WS_CHILD of Shell_TrayWnd, no topmost.
+                            let tray = probe_taskbar().map(|p| p.hwnd).unwrap_or(null_mut());
+                            assert!(
+                                GetParent(panel) == tray,
+                                "embedded taskbar panel must be a child of Shell_TrayWnd"
+                            );
+                            let style = GetWindowLongPtrW(panel, GWL_STYLE) as u32;
+                            let ex = GetWindowLongPtrW(panel, GWL_EXSTYLE) as u32;
+                            assert!((style & WS_CHILD) != 0, "panel must be WS_CHILD");
+                            assert!((style & WS_POPUP) == 0, "panel must not be WS_POPUP");
+                            assert!((ex & WS_EX_LAYERED) != 0, "panel must be layered");
+                            assert!((ex & WS_EX_TOPMOST) == 0, "panel must not be topmost");
+                            assert!(
+                                IsWindowVisible(test_bar) == 0,
+                                "top-level anchor bar must be hidden while embedded"
+                            );
+                            let prc = surface_rect();
+                            let trc = probe_taskbar().unwrap().rect;
+                            assert!(
+                                prc.bottom <= trc.3 + 2 && prc.top >= trc.1 - 2,
+                                "embedded panel outside taskbar band: ({},{},{},{}) taskbar=({},{},{},{})",
+                                prc.left, prc.top, prc.right, prc.bottom,
+                                trc.0, trc.1, trc.2, trc.3
+                            );
+                        }
                     }
                     // 2) taskbar-left → top
                     click_pos(settings_layout::ZONE_POSITION_SEGMENT);
@@ -17140,6 +17933,10 @@ mod settings_window_tests {
                         settings_layout::ZONE_POSITION_SEGMENT
                     ));
                     assert_eq!(*BAR_POSITION_LAST.lock().unwrap(), Some("top"));
+                    assert!(
+                        taskbar_panel_alive().is_null(),
+                        "leaving taskbar-left must destroy the embedded panel"
+                    );
                     assert!(
                         (GetWindowLongPtrW(test_bar, GWL_EXSTYLE) as u32 & layer_bit) == 0,
                         "top must clear WS_EX_LAYERED"
@@ -17152,35 +17949,25 @@ mod settings_window_tests {
                         settings_layout::ZONE_POSITION_SEG_RIGHT
                     ));
                     assert_eq!(*BAR_POSITION_LAST.lock().unwrap(), Some("taskbar-left"));
-                    assert!(IsWindow(test_bar) != 0 && IsWindowVisible(test_bar) != 0);
-                    let mut rc: RECT = zeroed();
-                    GetWindowRect(test_bar, &mut rc);
+                    assert!(IsWindow(test_bar) != 0 && surface_visible());
+                    let rc: RECT = surface_rect();
                     assert!(
                         rc.right > rc.left && rc.bottom > rc.top,
-                        "test bar pushed off-screen: ({},{},{},{})",
-                        rc.left,
-                        rc.top,
-                        rc.right,
-                        rc.bottom
+                        "taskbar-left surface pushed off-screen: ({},{},{},{})",
+                        rc.left, rc.top, rc.right, rc.bottom
                     );
                     if probe_ok {
                         assert!(!settings_state().appbar_registered);
                         assert!(
-                            (GetWindowLongPtrW(test_bar, GWL_EXSTYLE) as u32 & layer_bit) != 0,
-                            "second switch back must re-apply WS_EX_LAYERED"
+                            surface_layered(),
+                            "second switch back must keep the surface WS_EX_LAYERED"
                         );
                         let probe = probe_taskbar().unwrap();
                         assert!(
                             rc.bottom <= probe.rect.3 + 2 && rc.top >= probe.rect.1 - 2,
-                            "test bar not inside the taskbar band: ({},{},{},{}) taskbar=({},{},{},{})",
-                            rc.left,
-                            rc.top,
-                            rc.right,
-                            rc.bottom,
-                            probe.rect.0,
-                            probe.rect.1,
-                            probe.rect.2,
-                            probe.rect.3
+                            "taskbar-left surface not inside the taskbar band: ({},{},{},{}) taskbar=({},{},{},{})",
+                            rc.left, rc.top, rc.right, rc.bottom,
+                            probe.rect.0, probe.rect.1, probe.rect.2, probe.rect.3
                         );
                     }
                     // 4) taskbar-left → top again
@@ -17232,7 +18019,7 @@ mod settings_window_tests {
                         ));
                         assert_eq!(*BAR_POSITION_LAST.lock().unwrap(), Some("taskbar-left"));
                         assert!(
-                            IsWindowVisible(test_bar) != 0,
+                            surface_visible(),
                             "hidden bar must become visible after choosing a position"
                         );
                         // Back to 顶部 while already visible (normal toggle).
@@ -17258,6 +18045,90 @@ mod settings_window_tests {
                         );
                         assert_eq!(settings_state().config.top_bar_position(), "top");
                     }
+                    // 6) v2.10.35: deterministic embedding check against a
+                    // taskbar-shaped parent window (independent of whether the
+                    // CI session exposes the real Shell_TrayWnd). Proves the
+                    // layer/child/parent/geometry contract and the taskbar-left
+                    // paint path on the embedded panel.
+                    {
+                        let fake_tray = CreateWindowExW(
+                            0,
+                            wide("STATIC").as_ptr(),
+                            wide("fake-tray").as_ptr(),
+                            WS_POPUP | WS_VISIBLE,
+                            60,
+                            80,
+                            800,
+                            72,
+                            null_mut_hwnd(),
+                            null_mut(),
+                            instance,
+                            null(),
+                        );
+                        assert!(!fake_tray.is_null(), "fake tray not created");
+                        let mut trc: RECT = zeroed();
+                        GetWindowRect(fake_tray, &mut trc);
+                        let geo = monitor_bar::TaskbarLeftGeometry {
+                            x: trc.left + 9,
+                            y: trc.top,
+                            width: 300,
+                            height: trc.bottom - trc.top,
+                            row1_y: trc.top,
+                            row1_h: (trc.bottom - trc.top) / 2,
+                            row2_y: trc.top + (trc.bottom - trc.top) / 2,
+                            row2_h: trc.bottom - trc.top - (trc.bottom - trc.top) / 2,
+                        };
+                        update_config(|document| {
+                            document.set_top_bar_position("taskbar-left");
+                            document.set_show_topbar(true);
+                        })
+                        .unwrap();
+                        let ok = embed_bar_in_taskbar_into(
+                            test_bar,
+                            fake_tray,
+                            (trc.left, trc.top, trc.right, trc.bottom),
+                            &geo,
+                            96,
+                        );
+                        assert!(ok, "embed into taskbar-shaped parent failed");
+                        let panel = taskbar_panel_alive();
+                        assert!(!panel.is_null(), "embedded panel handle missing");
+                        assert_eq!(GetParent(panel), fake_tray, "panel parent mismatch");
+                        let pstyle = GetWindowLongPtrW(panel, GWL_STYLE) as u32;
+                        let pex = GetWindowLongPtrW(panel, GWL_EXSTYLE) as u32;
+                        assert!((pstyle & WS_CHILD) != 0, "panel must be WS_CHILD");
+                        assert!((pstyle & WS_POPUP) == 0, "panel must not be WS_POPUP");
+                        assert!((pex & layer_bit) != 0, "panel must be WS_EX_LAYERED");
+                        assert!((pex & WS_EX_TOPMOST) == 0, "panel must not be WS_EX_TOPMOST");
+                        let mut prc: RECT = zeroed();
+                        GetWindowRect(panel, &mut prc);
+                        assert_eq!(
+                            (prc.left, prc.top, prc.right, prc.bottom),
+                            (geo.x, geo.y, geo.x + geo.width, geo.y + geo.height),
+                            "embedded panel screen rect must equal the taskbar-left geometry"
+                        );
+                        assert!(IsWindowVisible(panel) != 0, "embedded panel not visible");
+                        assert_eq!(
+                            IsWindowVisible(test_bar),
+                            0,
+                            "anchor must be hidden while embedded"
+                        );
+                        assert!(taskbar_embed_active(), "taskbar_embed_active must be true");
+                        // Repaint the embedded panel through the shared taskbar-left
+                        // paint path (present_taskbar_left on the child window).
+                        InvalidateRect(panel, null(), 0);
+                        UpdateWindow(panel);
+                        cleanup_taskbar_panel("test-fake-tray");
+                        assert!(taskbar_panel_alive().is_null());
+                        assert!(!taskbar_embed_active());
+                        update_config(|document| {
+                            document.set_top_bar_position("top");
+                            document.set_show_topbar(true);
+                        })
+                        .unwrap();
+                        DestroyWindow(fake_tray);
+                        pump_messages(20);
+                    }
                     // Cleanup: drop any AppBar registration + test window.
                     let (registered, screen_width, bar_height, appbar_callback) = {
                         let s = settings_state();
@@ -17278,6 +18149,7 @@ mod settings_window_tests {
                         settings_state().appbar_registered = false;
                     }
                     settings_state().bar_hwnd = null_mut();
+                    cleanup_taskbar_panel("test-cleanup");
                     DestroyWindow(test_bar);
                     pump_messages(40);
                     assert_eq!(settings_state().config.top_bar_position(), "top");
